@@ -152,12 +152,16 @@ class ClientReleaseTests(unittest.TestCase):
         notice = folder / 'NOTICE.txt'
         notice.write_bytes(b'embedded credit')
         (folder / 'LicenseClient.zan').write_bytes(b'private source')
+        (folder / 'NOTICE-Helper.zan').write_bytes(b'private source')
+        (folder / 'LICENSE-driver.dll').write_bytes(b'private library')
+        self.assertTrue(zan_sdk.is_notice(folder / 'LICENSE-driver.md'))
         record = release_client.notices(self.sdk, self.lock, self.root, '1' * 40)
         self.assertEqual(record['additionalNotices'], [
             dict(path='packages/Example/src/sub/NOTICE.txt', sha256=sha256(notice.read_bytes()).hexdigest())])
         data = (self.root / 'THIRD-PARTY-NOTICES.txt').read_bytes()
         self.assertIn(b'embedded credit', data)
         self.assertNotIn(b'private source', data)
+        self.assertNotIn(b'private library', data)
         notice.write_bytes(b' ')
         with self.assertRaisesRegex(ValueError, 'empty SDK notice'):
             release_client.notices(self.sdk, self.lock, self.root, '1' * 40)

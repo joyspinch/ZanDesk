@@ -21,7 +21,7 @@ SDK_SOURCE = ('VERSION', 'LICENSE', 'src/runtime', 'src/accel', 'stdlib',
 
 def is_notice(path):
     return bool(re.fullmatch(r'(?:LICEN[CS]E|COPYRIGHT|COPYING|NOTICE|PATENTS|AUTHORS)'
-                             r'(?:[-_][\w.-]+)?(?:\.(?:txt|md|rst))?', path.name, re.I))
+                             r'(?:[-_][\w-]+)?(?:\.(?:txt|md|rst))?', path.name, re.I))
 
 
 def encoded(value):

@@ -8,8 +8,13 @@ from pathlib import Path
 import plistlib
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED, ZIP_STORED
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import client_inventory
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -182,12 +187,18 @@ def assemble(matrix):
                     for os in ('windows', 'linux')}
     servers = checked_inputs(matrix / 'server/packages', set(server_names.values()))
     deps = json.loads(files[DEPS])
+    platforms = json.loads(source['platforms.lock.json'])
     require(deps['revision'] == revision and deps['sdk'] == sdk and deps['availablePackages']
             and client['sdkSHA256'] == meta['sdkSHA256'] and server['go'] == meta['go']
             and client.get('go', meta['go']) == meta['go']  # Older clients did not record test Go.
             and deps['noticesSHA256'] == digest(files[NOTICES])
-            and json.loads(files['platforms.lock.json']) == json.loads(source['platforms.lock.json']),
+            and json.loads(files['platforms.lock.json']) == platforms,
             'build metadata or toolchain mismatch')
+    # Preserve reassembly of older builds that predate the inventory lock.
+    if 'clientInventory' in platforms:
+        inventory = platforms['clientInventory']
+        require(client.get('reader') == inventory['reader'], 'client reader mismatch')
+        client_inventory.validate(deps, {name: files[name] for name in client_inventory.BINARIES}, inventory)
     meta['inputSHA256'] = {k: digest(v) for k, v in {**files, **servers}.items()}
     result = {**common, 'RELEASE.json': encode(meta), **{k: files[k] for k in SIDE | MOBILE_MAC}}
     for name in MOBILE_MAC:

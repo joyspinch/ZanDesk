@@ -6,6 +6,7 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import client_inventory
 from package_release import (DEPS, NOTICES, archive, check_amd64, check_client,
                              check_config, digest, require, source_files)
 
@@ -26,6 +27,11 @@ def package(exe, revision, output):
     check_amd64(files[exe.name], True)
     if client:
         check_client(files[exe.name])
+        lock = json.loads(source['platforms.lock.json'])['clientInventory']
+        client_inventory.validate(info, {exe.name: (folder / exe.name).read_bytes()}, lock)
+        # The version resource and optional signature change the digest. Check
+        # the outgoing program's imports again, retaining the raw build record.
+        client_inventory.inspect(client_inventory.reader(lock['reader']), exe.name, files[exe.name], lock)
     data = archive(files, {exe.name})
     with output.open('xb') as stream:
         stream.write(data)

@@ -16,6 +16,7 @@ import zan_sdk
 import android_client
 import linux_client
 import package_windows
+import client_inventory as inventory
 
 
 def sample_pe(timestamp, pe=160):
@@ -144,6 +145,85 @@ class ClientReleaseTests(unittest.TestCase):
             env = release_client.environment(self.sdk, self.root)
         self.assertNotIn('unlocked', env.values())
         self.assertEqual(env['GOPROXY'], 'off')
+
+    def test_nested_notices_and_empty_sdk_license(self):
+        folder = self.sdk / 'packages/Example/src/sub'
+        folder.mkdir(parents=True)
+        notice = folder / 'NOTICE.txt'
+        notice.write_bytes(b'embedded credit')
+        (folder / 'LicenseClient.zan').write_bytes(b'private source')
+        record = release_client.notices(self.sdk, self.lock, self.root, '1' * 40)
+        self.assertEqual(record['additionalNotices'], [
+            dict(path='packages/Example/src/sub/NOTICE.txt', sha256=sha256(notice.read_bytes()).hexdigest())])
+        data = (self.root / 'THIRD-PARTY-NOTICES.txt').read_bytes()
+        self.assertIn(b'embedded credit', data)
+        self.assertNotIn(b'private source', data)
+        notice.write_bytes(b' ')
+        with self.assertRaisesRegex(ValueError, 'empty SDK notice'):
+            release_client.notices(self.sdk, self.lock, self.root, '1' * 40)
+        (self.sdk / 'LICENSE').write_bytes(b'')
+        with self.assertRaisesRegex(ValueError, 'empty SDK license'):
+            release_client.notices(self.sdk, self.lock, self.root, '1' * 40)
+
+    def test_compiler_input_scope_and_stability(self):
+        source = self.root / 'source'
+        manifest = self.root / 'desktop.deps'
+        app = [source / name for name in ('client/Desktop.zan', 'client/DeskSession.zan', 'helper/MouseOutput.zan')]
+        paths = app + [self.sdk / name for name in ('packages/Example/src/A.zan', 'stdlib/IO.zan',
+                                                    'src/runtime/Runtime.zan', 'src/accel/Fast.zan')]
+        outside = self.root / 'foreign.zan'
+        for path in paths + [outside]:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'fixture')
+
+        def check(values):
+            manifest.write_text(''.join(str(p) + '\n' for p in values), encoding='utf8')
+            return inventory.compiler_inputs(manifest, source, self.sdk)
+
+        result = check(paths)
+        self.assertEqual(result, check(reversed(paths)))
+        self.assertEqual(result['packages']['Example']['files'], 1)
+        self.assertEqual(set(result['groups']), {'application', 'stdlib', 'runtime', 'accel'})
+        self.assertNotIn(str(self.root), str(result))
+        for bad in ([], app, paths[1:], paths + [paths[0]], paths + [outside], paths + [self.sdk / 'LICENSE'],
+                    paths + ['../outside.zan'], paths + [source / 'client/missing.zan']):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(bad)
+
+    def test_reader_pin_and_dependency_drift(self):
+        path = self.root / 'llvm-readobj.exe'
+        path.write_bytes(b'test')
+        lock = dict(version='19.1.5', sha256=sha256(path.read_bytes()).hexdigest())
+        with patch.object(inventory.shutil, 'which', return_value=str(path)), \
+                patch.object(inventory.subprocess, 'check_output', return_value='LLVM version 19.1.5\n') as run:
+            self.assertEqual(inventory.reader(lock), path.resolve())
+            run.return_value = 'LLVM version 19.1.50\n'
+            with self.assertRaisesRegex(ValueError, 'version'):
+                inventory.reader(lock)
+            path.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                inventory.reader(lock)
+            self.assertEqual(run.call_count, 2)
+
+        lock = {'neededLibraries': {'android': ['libc.so']}}
+        output = b'Format: elf64-littleaarch64\nNeededLibraries [\n  libc.so\n]\n'
+        apk = self.root / 'ZanDesk.apk'
+        with ZipFile(apk, 'w') as z:
+            z.writestr('lib/arm64-v8a/libmain.so', b'native')
+            z.writestr('classes.dex', b'dex')
+        with patch.object(inventory.subprocess, 'run') as run:
+            run.return_value.stdout = output
+            run.return_value.stderr = b''
+            record = inventory.inspect(path, apk.name, apk.read_bytes(), lock)
+            self.assertEqual(run.call_args.kwargs['input'], b'native')
+            self.assertEqual(record['sha256'], sha256(b'native').hexdigest())
+            for bad in (b'', output * 2, output.replace(b'libc.so', b'libc.so\n  unexpected.so'),
+                        output.replace(b'elf64-littleaarch64', b'elf64-x86-64')):
+                run.return_value.stdout = bad
+                with self.assertRaises(ValueError):
+                    inventory.inspect(path, apk.name, apk.read_bytes(), lock)
+            with self.assertRaisesRegex(ValueError, 'native payload'):
+                inventory.inspect(path, 'ZanDesk-x64.apk', apk.read_bytes(), lock)
 
     def test_linux_link_inputs(self):
         lines = ['# zan-runtime-v1 x86_64-unknown-linux-gnu cpu=x86-64 features=']

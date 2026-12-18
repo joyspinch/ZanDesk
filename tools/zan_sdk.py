@@ -19,6 +19,11 @@ SDK_SOURCE = ('VERSION', 'LICENSE', 'src/runtime', 'src/accel', 'stdlib',
               'toolchain/macos', 'toolchain/ios')
 
 
+def is_notice(path):
+    return bool(re.fullmatch(r'(?:LICEN[CS]E|COPYRIGHT|COPYING|NOTICE|PATENTS|AUTHORS)'
+                             r'(?:[-_][\w.-]+)?(?:\.(?:txt|md|rst))?', path.name, re.I))
+
+
 def encoded(value):
     return (json.dumps(value, sort_keys=True, indent=2) + '\n').encode()
 
@@ -87,13 +92,15 @@ def prepare(repo, llvm, out, lock):
             for path in files(repo / tree):
                 rel = path.relative_to(repo / tree)
                 if tree == 'packages':
-                    if len(rel.parts) < 2 or rel.parts[1] not in ('zan.pkg', 'LICENSE', 'src', 'skins'):
+                    if len(rel.parts) < 2:
                         continue
-                    if path.name != 'LICENSE' and path.suffix not in (
+                    if rel.parts[1] not in ('zan.pkg', 'src', 'skins') and not (len(rel.parts) == 2 and is_notice(path)):
+                        continue
+                    if not is_notice(path) and path.suffix not in (
                             '.pkg', '.zan', '.css', '.html', '.js', '.json', '.manifest',
                             '.bundle', '.a', '.dll', '.dylib', '.so', '.txt'):
                         continue
-                elif path.suffix not in ('.a', '.o'):
+                elif path.suffix not in ('.a', '.o') and not is_notice(path):
                     continue
                 dest = sdk / tree / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)

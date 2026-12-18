@@ -16,8 +16,9 @@ from zipfile import ZipFile
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_client
+import client_inventory
 from go_toolchain import select_go
-from zan_sdk import ROOT, LOCK, encoded, verify
+from zan_sdk import ROOT, LOCK, encoded, files, is_notice, verify
 
 
 APPLE = ('macos-arm64', 'macos-x64', 'ios')
@@ -81,7 +82,7 @@ def windows_client(data):
     return data[:pe+8] + bytes(4) + data[pe+12:]
 
 
-def notices(sdk, lock, stage, revision):
+def notices(sdk, lock, stage, revision, *, reader=None, outputs=None):
     # This deliberately inventories all available packages, including unused ones.
     packages, licenses = [], {}
     for folder in sorted((sdk / 'packages').iterdir()):
@@ -97,12 +98,29 @@ def notices(sdk, lock, stage, revision):
         packages.append(fields)
     if not packages:
         raise ValueError('missing Zan packages')
-    notice = b'Zan SDK\n' + (sdk / 'LICENSE').read_bytes()
+    sdk_license = (sdk / 'LICENSE').read_bytes()
+    if not sdk_license.strip():
+        raise ValueError('empty SDK license')
+    notice = b'Zan SDK\n' + sdk_license
     for text, names in licenses.items():
         notice += b'\n\n' + ', '.join(names).encode() + b'\n\n' + text
+    extra = []
+    for path in files(sdk):
+        if not is_notice(path) or path == sdk / 'LICENSE':
+            continue
+        if path.name == 'LICENSE' and path.parent.parent == sdk / 'packages':
+            continue
+        relative = path.relative_to(sdk).as_posix()
+        text = path.read_bytes()
+        if not text.strip():
+            raise ValueError('empty SDK notice')
+        extra.append(dict(path=relative, sha256=sha256(text).hexdigest()))
+        notice += b'\n\n' + relative.encode() + b'\n\n' + text
+    metadata = dict(revision=revision, sdk=lock, availablePackages=packages, additionalNotices=extra,
+                    noticesSHA256=sha256(notice).hexdigest(), reader=reader, buildOutputs=outputs)
     (stage / 'THIRD-PARTY-NOTICES.txt').write_bytes(notice)
-    (stage / 'DEPENDENCIES.json').write_bytes(encoded(dict(
-        revision=revision, sdk=lock, availablePackages=packages, noticesSHA256=sha256(notice).hexdigest())))
+    (stage / 'DEPENDENCIES.json').write_bytes(encoded(metadata))
+    return metadata
 
 
 def run(out, sdk, target):
@@ -124,13 +142,16 @@ def run(out, sdk, target):
                 raise ValueError('unexpected Zan compiler version')
             bash = Path(shutil.which('git.exe')).parents[1] / 'bin/bash.exe'
             stage.mkdir()
-            report['step'] = 'notices'
-            notices(sdk, lock, stage, revision)
             steps = TARGETS[target] if target != 'all' else sum(TARGETS.values(), ())
             if 'desktop' in steps:
                 report['step'] = 'go-toolchain'
                 report['go'] = select_go(source, env)
             platforms = json.loads((source / 'platforms.lock.json').read_bytes())
+            report['step'] = 'verify-reader'
+            inventory = platforms['clientInventory']
+            reader = client_inventory.reader(inventory['reader'])
+            report['reader'] = inventory['reader']
+            outputs = {}
             mobile_env = env.copy()
             if 'android' in steps:
                 report['step'] = 'android-toolchain'
@@ -138,8 +159,14 @@ def run(out, sdk, target):
                 android_client.prepare(temp, mobile_env, platforms['android'], lock['sourceRevision'], repo)
             for step in steps:
                 report['step'] = step
-                subprocess.run([bash, 'build.sh', step], cwd=source,
-                               env=mobile_env if step in ANDROID else env, check=True)
+                step_env = (mobile_env if step in ANDROID else env).copy()
+                if step in OUTPUTS:
+                    step_env['ZANDESK_DEPS_FILE'] = f'build/{step}.deps'
+                subprocess.run([bash, 'build.sh', step], cwd=source, env=step_env, check=True)
+                if step in OUTPUTS:
+                    report['step'] = 'compiler-inputs-' + step
+                    inputs = client_inventory.compiler_inputs(source / step_env['ZANDESK_DEPS_FILE'], source, sdk)
+                    outputs[OUTPUTS[step]] = dict(compilerInputs=inputs)
             build = source / 'build'
             if 'linux-objects' in steps:
                 report['step'] = 'link-linux'
@@ -152,14 +179,14 @@ def run(out, sdk, target):
                                           (source / 'VERSION').read_text().strip())
             if 'android' in steps or 'linux-objects' in steps:
                 (stage / 'platforms.lock.json').write_bytes(encoded(
-                    {k: v for k, v in platforms.items() if target in (k, 'all')}))
+                    {k: v for k, v in platforms.items() if target in (k, 'all') or k == 'clientInventory'}))
             if 'ios' in steps:
                 report['step'] = 'check-apple'
                 subprocess.run([sys.executable, '-I', 'tests/apple.py', 'build'], cwd=source, env=env, check=True)
-            report['step'] = 'verify-output'
             for step, name in OUTPUTS.items():
                 if step not in steps:
                     continue
+                report['step'] = 'verify-output-' + step
                 path = build / name
                 if step in ('desktop', 'linux-objects'):
                     data = path.read_bytes()
@@ -172,7 +199,14 @@ def run(out, sdk, target):
                     (stage / name).write_bytes(windows_client(data))
                 else:
                     path.rename(stage / name)
+                report['step'] = 'inspect-' + step
+                outputs[name]['native'] = client_inventory.inspect(reader, name, (stage / name).read_bytes(), inventory)
+            report['step'] = 'notices'
+            metadata = notices(sdk, lock, stage, revision, reader=inventory['reader'], outputs=outputs)
+            client_inventory.validate(metadata, {name: (stage / name).read_bytes() for name in outputs}, inventory)
             report['step'] = 'recheck-sdk'
+            if client_inventory.reader(inventory['reader']) != reader:
+                raise ValueError('llvm-readobj changed during build')
             verify(sdk, lock)
             checks = ''.join(f'{sha256(path.read_bytes()).hexdigest()}  {path.name}\n'
                              for path in sorted(stage.iterdir()))

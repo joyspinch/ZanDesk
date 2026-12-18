@@ -150,6 +150,44 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'endpoints'):
             bundle.assemble(self.matrix)
 
+    def test_native_and_compiler_inventory_bound_to_outputs(self):
+        reader = {'version': 'fixture', 'sha256': 'a' * 64}
+        libs = {system: ['test'] for system in ('apple', 'windows', 'android', 'linux')}
+        self.source['platforms.lock.json'] = self.clients['platforms.lock.json'] = bundle.encode(
+            dict(clientInventory=dict(reader=reader, neededLibraries=libs)))
+        status = self.matrix / 'client/status.json'
+        status.write_bytes(bundle.encode(dict(json.loads(status.read_bytes()), reader=reader)))
+        deps = json.loads(self.clients[bundle.DEPS])
+        deps.update(reader=reader, availablePackages=[dict(name='Example')], buildOutputs={})
+        group = dict(files=1, pathsSHA256='0' * 64)
+        for name, (_, fmt, member) in bundle.client_inventory.BINARIES.items():
+            binary = bundle.client_inventory.native(name, self.clients[name])
+            deps['buildOutputs'][name] = dict(
+                native=dict(member=member, format=fmt, sha256=bundle.digest(binary), neededLibraries=['test']),
+                compilerInputs=dict(groups=dict(application=group, stdlib=group), packages=dict(Example=group)))
+
+        def assemble():
+            self.clients[bundle.DEPS] = bundle.encode(deps)
+            write_inputs(self.inputs, self.clients)
+            return bundle.assemble(self.matrix)
+
+        self.assertTrue(assemble())
+        record = deps['buildOutputs']['ZanDesk.apk']
+        record['native']['neededLibraries'] = ['changed']
+        with self.assertRaisesRegex(ValueError, 'native inventory'):
+            assemble()
+        record['native']['neededLibraries'] = ['test']
+        record['compilerInputs']['packages']['unknown'] = group
+        with self.assertRaisesRegex(ValueError, 'unknown client'):
+            assemble()
+        del record['compilerInputs']['packages']['unknown']
+        self.clients['ZanDesk.exe'] += b'changed'
+        with self.assertRaisesRegex(ValueError, 'native inventory'):
+            assemble()
+        del deps['buildOutputs']['ZanDesk.ipa']
+        with self.assertRaisesRegex(ValueError, 'incomplete client'):
+            assemble()
+
     def test_restore_rejects_corruption_and_extra_entries(self):
         data = bundle.assemble(self.matrix)
         good = bundle.digest(data)

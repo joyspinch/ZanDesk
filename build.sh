@@ -14,7 +14,9 @@ suffix=
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) suffix=.exe;; esac
 compile() { "$compiler" --auto-stdlib "${flags[@]}" "$@"; }
 client() {
-    compile client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan client/Frames*.zan client/Pairing.zan client/PeerLink.zan \
+    local deps=()
+    if [[ -n ${ZANDESK_DEPS_FILE:-} ]]; then deps=(--emit-deps "$ZANDESK_DEPS_FILE"); fi
+    compile "${deps[@]}" client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan client/Frames*.zan client/Pairing.zan client/PeerLink.zan \
         helper/MouseOutput.zan --embed VERSION=desk-version.txt --embed config/app.json=client-defaults.json --embed client/DeskWindow.html=desk-window.html --embed client/assistance.svg=assistance.svg --embed icons/ZanDesk.png=desk-logo.png "$@"
 }
 server() {

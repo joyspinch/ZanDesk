@@ -17,6 +17,18 @@
       "lib/d8.jar": "e0c2803fbf9a1258051c3202daad46a2e00f33a0eb91258ac9fd373df0a832ce"
     }
   },
+  "clientInventory": {
+    "reader": {
+      "version": "19.1.5",
+      "sha256": "6fc5e20ec6b23fbb98f757b6e61224f96bcebd0f544efae423def6e27ecfc426"
+    },
+    "neededLibraries": {
+      "android": ["libEGL.so", "libGLESv2.so", "libaaudio.so", "libandroid.so", "libc.so", "libdl.so", "liblog.so", "libm.so"],
+      "apple": ["/usr/lib/libSystem.B.dylib"],
+      "linux": ["ld-linux-x86-64.so.2", "libc.so.6", "libgcc_s.so.1", "libm.so.6"],
+      "windows": ["ADVAPI32.dll", "GDI32.dll", "IMM32.dll", "IPHLPAPI.DLL", "KERNEL32.dll", "OLEAUT32.dll", "SHELL32.dll", "USER32.dll", "WINMM.dll", "WS2_32.dll", "dwmapi.dll", "msvcrt.dll", "ole32.dll"]
+    }
+  },
   "linux": {
     "binutils": "2.42-4ubuntu2.11",
     "g++-13": "13.3.0-6ubuntu2~24.04.1",

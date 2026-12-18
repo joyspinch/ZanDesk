@@ -185,7 +185,15 @@ python -I tools/release_client.py --target android --out build/android-run-01
 
 `tests/client_compatibility.py` 需要本地 Git 包含 `828aab8` 和当前 HEAD。它用锁定的 SDK 分别编译两个提交的会话代码，配合测试用的合成画面和模拟输入，在 `127.0.0.1` 上交换共享端和查看端角色。请与 `build.sh test` 错开运行，两个测试均占用回环 UDP 47001。此项验证覆盖双方拒绝、同意观看、单独授权键鼠、撤权、恢复观看和结束。新版共享端还会验证暂停期间停止采集。移动端、实际桌面及安装包升级另行验收。
 
-`tools/release_client.py` 从 ZanDesk 的 HEAD 提取源码，使用临时运行库缓存，编译前后校验 SDK。`--target apple` 交叉构建两个 macOS 架构和通用 iPhone/iPad 包，`--target windows` 运行本地回归并生成未加版本资源的 Windows 客户端。`--target all` 为默认选项，依次编译 Windows、Apple、Linux 和 Android 共七个目标。查看 `status.json` 定位失败阶段。全部所选目标通过后在 `artifacts` 生成文件和 `SHA256SUMS`。`DEPENDENCIES.json` 记录快照提供的全部包，可能包含未链接的组件。许可说明随附在同一目录。正式签名和真机验收需单独进行。
+`tools/release_client.py` 从 ZanDesk 的 HEAD 提取源码，使用临时运行库缓存，编译前后校验 SDK。`--target apple` 交叉构建两个 macOS 架构和通用 iPhone/iPad 包，`--target windows` 运行本地回归并生成未加版本资源的 Windows 客户端。`--target all` 为默认选项，依次编译 Windows、Apple、Linux 和 Android 共七个目标。查看 `status.json` 定位失败阶段。全部所选目标通过后在 `artifacts` 生成文件和 `SHA256SUMS`。正式签名和真机验收需单独进行。
+
+客户端发布还需要 PATH 中的 `llvm-readobj.exe`。`platforms.lock.json` 的 `clientInventory` 记录当前使用的 LLVM 19.1.5 工具摘要和各平台直接导入的动态库清单。工具、目标格式或导入库不符时发布停止。变更依赖时请复核新旧差异及许可，再更新锁文件。离线合包和恢复无需 LLVM。
+
+`DEPENDENCIES.json` 的 `availablePackages` 列出快照内全部包及其版本和许可。`buildOutputs` 按客户端产物分别记录以下信息。
+
+- `compilerInputs` 来自同次编译的 `--emit-deps`。记录编译器载入的 Zan 包、标准库等各组文件数和相对路径清单的 SHA-256。绝对路径和原始清单仅存于临时目录。编译器及链接器可能裁剪未用代码。
+- `native` 来自 `llvm-readobj --needed-libs`。它记录原生程序的格式、SHA-256 和直接导入的动态库。Mac、iOS 和 Android 检查归档内的程序或 `libmain.so`，Windows 记录加版本和签名前的原始程序，便携包另复查最终 EXE 导入表。
+- `THIRD-PARTY-NOTICES.txt` 随清单提供 SDK 和包许可，`additionalNotices` 索引快照内检测到的额外许可及声明文件。仍需单独核实静态库成员、运行时按需加载的库、嵌入资源及源文件内的声明。
 
 `--target linux` 要求项目和输出目录可通过 WSL 的 `Ubuntu` 发行版访问。使用 Ubuntu 24.04 x64、Python 3、g++-13、binutils、Xvfb、xauth 和 x11-utils。`platforms.lock.json` 记录链接工具和开发库版本，可用 `wsl -d Ubuntu --exec python3 -I tools/linux_client.py versions` 比对。脚本使用快照中的源码预编译运行库，核对参与链接的文件摘要，在 Ubuntu 上动态链接和精简二进制，再使用临时用户目录、回环地址和独立虚拟屏幕检查窗口启动。`artifacts/ZanDesk` 是未压缩的 Linux 程序，复制到 Linux 后需保留可执行权限。
 

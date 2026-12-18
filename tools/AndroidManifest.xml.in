@@ -1,0 +1,17 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.zan.app"
+    android:versionCode="@CODE@" android:versionName="@VERSION@">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="Zan App" android:icon="@mipmap/ic_launcher" android:hasCode="true"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen" android:allowBackup="false"
+        android:usesCleartextTraffic="false">
+        <activity android:name="android.app.NativeActivity" android:exported="true"
+            android:configChanges="orientation|keyboardHidden|screenSize">
+            <meta-data android:name="android.app.lib_name" android:value="main" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

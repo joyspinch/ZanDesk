@@ -225,4 +225,4 @@ ZAN_GUI_BACKEND=cpu "$out/ZanDesk"
 
 `bash build.sh test` 在 `build/test/` 重编统一服务端和 `-O0` 客户端测试，运行合成 JPEG 编解码、UDP 端点隔离、邀请续租与注销、固定 ID 重连、同号校验、随机密码轮换、旧密码失效、四种模拟丢包回退、输入法提交和功能键映射、连续 5 次验证失败停用、重新邀请、停服直连、乱序重组、丢确认重试、重复输入去重、双向剪贴板、文件确认和拒收、固定密码、局域网发现及手动直连、键鼠授权与撤销测试。Windows 另用 `ZANDESK_INPUT_TEST` 编译适配器的模拟系统调用测试。需要 Python 3 标准库。测试使用临时目录、回环端口、模拟输入和合成像素，不采集用户桌面。
 
-Android 构建还需要 Python 3.9+、JDK 17+、Android SDK Platform 和 Build Tools。通过 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指向 SDK，Windows 默认查找 `%LOCALAPPDATA%\Android\Sdk`。`tools/android_shell.py` 将 `client/DeskAndroidEditor.java` 编译为 Android 系统输入框适配器并与 Zan 应用壳静态合并，SDK 原文件保持不变。Android 包使用 SDK 调试签名，SDK 模板还声明媒体和旧版存储权限，本应用不调用这些权限。
+Android 构建还需要 Python 3.9+、JDK 17+、Android SDK Platform 和 Build Tools。通过 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指向 SDK，Windows 默认查找 `%LOCALAPPDATA%\Android\Sdk`。`tools/android_shell.py` 将 `client/DeskAndroidEditor.java` 编译为 Android 系统输入框适配器并与 Zan 应用壳静态合并，SDK 原文件保持不变。Android 预览包使用 SDK 调试签名。构建时以应用清单替代 SDK 通用清单，要求 Android 9 以上，仅声明网络权限，不请求媒体或存储权限。生成图标另需 Pillow 9.1 以上。

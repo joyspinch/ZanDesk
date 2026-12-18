@@ -3,13 +3,17 @@ from io import BytesIO
 from pathlib import Path
 import plistlib
 import struct
+import sys
 from zipfile import ZipFile
 
 from PIL import Image
 
 build = Path(__file__).resolve().parents[1] / 'build'
-release = build / 'release'
 icons = build.parent / 'icons'
+version = (build.parent / 'VERSION').read_text().strip()
+release = build / 'release'
+if len(sys.argv) > 1:
+    build = release = Path(sys.argv[1]).resolve()
 
 
 def check_app(archive, root, exe, original, cpu):
@@ -17,6 +21,7 @@ def check_app(archive, root, exe, original, cpu):
     assert len(set(archive.namelist())) == len(archive.namelist())
     info = plistlib.loads(archive.read(root + 'Info.plist'))
     assert info['CFBundleIdentifier'] == 'dev.zan.zandesk'
+    assert info['CFBundleShortVersionString'] == version
     assert info['CFBundlePackageType'] == 'APPL'
     assert info['CFBundleExecutable'] == 'ZanDesk'
     assert (archive.getinfo(root + exe).external_attr >> 16) & 0o777 == 0o755

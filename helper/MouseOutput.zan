@@ -381,7 +381,7 @@ public class MouseOutput {
         return true;
     }
 
-    private static bool MacStroke(int code, int[] points, int count) {
+    private static bool MacStroke(int code, int[]? points, int count) {
         lock (MouseOutput.inputLock) {
             MouseOutput output = new MouseOutput();
             try { return output.Open() && output.SendMacKey(code, points, count); }
@@ -389,7 +389,7 @@ public class MouseOutput {
         }
     }
 
-    private bool SendMacKey(int code, int[] points, int count) {
+    private bool SendMacKey(int code, int[]? points, int count) {
         nint create = Interop.Symbol(this.cg, "CGEventCreateKeyboardEvent");
         nint flags = Interop.Symbol(this.cg, "CGEventSetFlags");
         nint unicode = Interop.Symbol(this.cg, "CGEventKeyboardSetUnicodeString");
@@ -401,7 +401,7 @@ public class MouseOutput {
         int pos = 0;
         do {
             int n = 0;
-            while (pos < count && n < 19) {
+            while (points != null && pos < count && n < 19) {
                 int cp = points[pos++];
                 if (cp > 65535) {
                     cp -= 65536;

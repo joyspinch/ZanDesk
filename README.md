@@ -174,11 +174,17 @@ Windows x64 主机使用 `zan-sdk.lock.json` 锁定本地构建输入。首次�
 python -I tools/zan_sdk.py --llvm "C:\LLVM\bin\LLVM-C.dll" --out build/zan-0.2.22
 python -I tests/release_client.py
 python -I tools/release_client.py --target apple --out build/apple-run-01
+python -I tools/release_client.py --target linux --out build/linux-run-01
+python -I tools/release_client.py --target android --out build/android-run-01
 ```
 
 快照保存在 `build/zan-0.2.22/sdk`，其他位置可通过 `ZANDESK_SDK` 指定。运行库、加速库、标准库和 Apple 链接文件取自锁定的 Git 提交。编译器、GUI 生成器、LLVM、MinGW 与 Zan 包按实际文件哈希校验。准备和构建均要求新输出目录。升级时可使用 `--candidate` 在独立目录生成候选锁，经比对及回归后更新仓库锁。保留旧快照供回退，禁止将私有工具链装入应用包。
 
-`tools/release_client.py` 从 ZanDesk 的 HEAD 提取源码，使用临时运行库缓存，编译前后校验 SDK。`--target apple` 交叉构建两个 macOS 架构和通用 iPhone/iPad 包，`--target windows` 运行本地回归并生成未加版本资源的 Windows 客户端，省略参数时依次执行两组。查看 `status.json` 定位失败阶段。全部所选目标通过后在 `artifacts` 生成文件和 `SHA256SUMS`。`DEPENDENCIES.json` 记录快照提供的全部包，可能包含未链接的组件。Apple 产物的许可说明随附在同一目录。签名和真机验收需单独进行。
+`tools/release_client.py` 从 ZanDesk 的 HEAD 提取源码，使用临时运行库缓存，编译前后校验 SDK。`--target apple` 交叉构建两个 macOS 架构和通用 iPhone/iPad 包，`--target windows` 运行本地回归并生成未加版本资源的 Windows 客户端。`--target all` 为默认选项，依次编译 Windows、Apple、Linux 和 Android 共七个目标。查看 `status.json` 定位失败阶段。全部所选目标通过后在 `artifacts` 生成文件和 `SHA256SUMS`。`DEPENDENCIES.json` 记录快照提供的全部包，可能包含未链接的组件。许可说明随附在同一目录。正式签名和真机验收需单独进行。
+
+`--target linux` 要求项目和输出目录可通过 WSL 的 `Ubuntu` 发行版访问。使用 Ubuntu 24.04 x64、Python 3、g++-13、binutils、Xvfb、xauth 和 x11-utils。`platforms.lock.json` 记录链接工具和开发库版本，可用 `wsl -d Ubuntu --exec python3 -I tools/linux_client.py versions` 比对。脚本使用快照中的源码预编译运行库，核对参与链接的文件摘要，在 Ubuntu 上动态链接和精简二进制，再使用临时用户目录、回环地址和独立虚拟屏幕检查窗口启动。`artifacts/ZanDesk` 是未压缩的 Linux 程序，复制到 Linux 后需保留可执行权限。
+
+`--target android` 使用 Android Platform 35、Build Tools 36.1.0、Pillow 12.1.0 和 `JAVA_HOME` 下的 JDK 25.0.1。按 `platforms.lock.json` 校验关键文件。通过 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指定 SDK，另需相邻 `../zan-lang` 仓库中的锁定提交，可用 `ZANDESK_ZAN_REPO` 指定其他路径。脚本从该提交读取两个架构的链接库和应用壳，检查最终 APK 内的原生入口、资源、合并的 DEX、版本、权限、禁用备份和明文流量设置、v2 签名。每次构建只在临时目录生成一把调试密钥，两个架构共用，结束时随目录清理。不同构建之间无法依靠该临时签名覆盖升级。
 
 ## Windows 发布
 
@@ -218,28 +224,7 @@ Apple 打包使用 Python 3.9+，iOS 另需 Pillow 9.1+。`tools/package_apple.p
 
 Linux 客户端包在 Ubuntu 24.04 x64 构建，要求 glibc 2.38 及以上、中文字体和 X11。解压后运行 `./ZanDesk.sh`，脚本从应用目录读取配置并选用 CPU 绘制。默认 GL 后端在本次 Xvfb 测试中出现过空白窗口。
 
-Linux 本机构建使用支持 `-Oz` 的新版 `zanc2`、`python3` 和 `--link-mode shared --no-pkg-gen`。旧版 Linux 编译器使用 `-Os` 时实测在创建控件阶段崩溃，不能用来打发布包。Windows 工具链默认的 Linux 静态交叉链接产物不能加载 X11 共享库。本次客户端包用新版编译器生成对象，在 Ubuntu 上动态链接。复现时先在项目根目录的 Git Bash 执行以下命令。
-
-```bash
-mkdir -p build/linux-new
-export ZANC=../zan-lang/build/zanc2.exe
-"$ZANC" --auto-stdlib --publish -Oz --no-pkg-gen --target linux-x64 -c \
-    client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan client/Frames*.zan client/Pairing.zan client/PeerLink.zan \
-    helper/MouseOutput.zan --embed VERSION=desk-version.txt --embed config/app.json=client-defaults.json --embed client/DeskWindow.html=desk-window.html --embed client/assistance.svg=assistance.svg --embed icons/ZanDesk.png=desk-logo.png -o build/linux-new/gui.o
-"$ZANC" --target linux-x64 -c -O2 --no-stdlib ../zan-lang/src/runtime/Core/*.zan -o build/linux-new/core.o
-```
-
-然后在 Ubuntu 的同一项目目录中执行以下命令。`rt` 需指向已构建的 Linux x64 原生 SDK 运行库目录。
-
-```bash
-rt=../zan-lang/build/gui-linux-native
-out=build/linux-new
-g++ -no-pie -Wl,--gc-sections -Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc \
-    "$out/gui.o" "$out/core.o" "$rt"/{zanrt_mem,zanrt_file,zanrt_decimal,zanrt_io_mt,zanrt_sync,zanrt_crash,zan_inflate}.o \
-    "$rt"/{libzantimer,libzancrypto}.a -lpthread -lm -ldl -o "$out/ZanDesk.symbols"
-strip -o "$out/ZanDesk" "$out/ZanDesk.symbols"
-ZAN_GUI_BACKEND=cpu "$out/ZanDesk"
-```
+Linux 本机构建使用支持 `-Oz` 的新版 `zanc2`、`python3` 和 `--link-mode shared --no-pkg-gen`。旧版 Linux 编译器使用 `-Os` 时实测在创建控件阶段崩溃，不能用来打发布包。Windows 工具链默认的 Linux 静态交叉链接产物不能加载 X11 共享库。跨平台构建请按前文运行 `--target linux`，内部通过 `bash build.sh linux-objects` 和 `tools/linux_client.py` 完成编译、链接和验证。
 
 `bash build.sh server` 需要 Go 1.24 或更高版本。`bash build.sh test-accounts` 还需要 Python 的 `cryptography` 包，在临时目录中用回环 HTTPS 证书测试设备列表、登录同步和证书校验。
 

@@ -1,0 +1,18 @@
+/build/
+/_scratch/
+/logs/
+/log/
+*.log
+
+# Account service runtime data
+accounts.db*
+privkey.pem
+/accounts/accounts
+/accounts/accounts.exe
+
+/data/
+ZanDesk.db*
+fullchain.pem
+
+tls-key.pem
+/accounts/data/

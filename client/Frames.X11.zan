@@ -1,0 +1,204 @@
+#if LINUX
+using System;
+using Zan.Drawing;
+using Zan.Drawing.Imaging;
+
+public partial class Frames {
+    [DllImport("crt", EntryPoint = "free")]
+    private static extern void FreeX11Reply(nint reply);
+
+    private static bool TryX11(bool capture, out ImageBuffer image) {
+        image = null;
+        string display = Environment.GetEnvironmentVariable("DISPLAY");
+        if (display == null || !display.StartsWith(":")) return false;
+        string wayland = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
+        if ((wayland != null && wayland.Length > 0) || Environment.GetEnvironmentVariable("XDG_SESSION_TYPE") == "wayland") return false;
+
+        nint xcb = 0;
+        nint randr = 0;
+        nint connection = 0;
+        nint disconnect = 0;
+        try {
+            xcb = Interop.Load("libxcb.so.1");
+            if (xcb == 0) return false;
+            randr = Interop.Load("libxcb-randr.so.0");
+            if (randr == 0) return false;
+            nint connect = Interop.Symbol(xcb, "xcb_connect");
+            disconnect = Interop.Symbol(xcb, "xcb_disconnect");
+            nint connectionError = Interop.Symbol(xcb, "xcb_connection_has_error");
+            nint getSetup = Interop.Symbol(xcb, "xcb_get_setup");
+            nint getImage = Interop.Symbol(xcb, "xcb_get_image");
+            nint imageReply = Interop.Symbol(xcb, "xcb_get_image_reply");
+            if (connect == 0 || disconnect == 0 || connectionError == 0 || getSetup == 0 || getImage == 0 || imageReply == 0) return false;
+
+            int[] screen = new int[1];
+            nint displayName = Marshal.StringToHGlobalUtf8(display);
+            if (displayName == 0) return false;
+            try {
+                connection = NativeMemory.InvokeWithCC<nint>("c", connect, displayName, (nint)screen);
+            } finally {
+                Marshal.FreeHGlobal(displayName);
+            }
+            if (connection == 0 || NativeMemory.InvokeWithCC<int>("c", connectionError, connection) != 0) return false;
+            nint setup = NativeMemory.InvokeWithCC<nint>("c", getSetup, connection);
+            uint root = 0;
+            uint visual = 0;
+            if (!Frames.ReadX11Screen(setup, screen[0], out root, out visual)) return false;
+
+            int x = 0;
+            int y = 0;
+            int width = 0;
+            int height = 0;
+            if (!Frames.ReadX11Monitor(randr, connection, root, out x, out y, out width, out height)) return false;
+            if (!capture) return true;
+
+            // XCB delivers protocol errors as failed replies, including a monitor resize race.
+            const int ZPixmap = 2;
+            uint cookie = NativeMemory.InvokeWithCC<uint>("c", getImage, connection, ZPixmap, root, x, y, width, height, 0x00FFFFFFU);
+            nint reply = NativeMemory.InvokeWithCC<nint>("c", imageReply, connection, cookie, (nint)0);
+            if (reply == 0) return false;
+            try {
+                if (Frames.X11Byte(reply, 1) != 24 || Frames.X11UInt(reply, 8) != visual
+                    || Frames.X11UInt(reply, 4) != (uint)(width * height)) return false;
+                image = Frames.ResizeX11Image(reply + (nint)32, width, height);
+                return image != null;
+            } finally {
+                Frames.FreeX11Reply(reply);
+            }
+        } catch (Exception error) {
+            return false;
+        } finally {
+            if (connection != 0) NativeMemory.InvokeVoidWithCC("c", disconnect, connection);
+            if (randr != 0) Interop.Unload(randr);
+            if (xcb != 0) Interop.Unload(xcb);
+        }
+    }
+
+    private static int X11Byte(nint data, int offset) {
+        return (int)NativeMemory.At<byte>(data + (nint)offset, 0L);
+    }
+
+    private static int X11UShort(nint data, int offset) {
+        return (int)NativeMemory.At<ushort>(data + (nint)offset, 0L);
+    }
+
+    private static uint X11UInt(nint data, int offset) {
+        return NativeMemory.At<uint>(data + (nint)offset, 0L);
+    }
+
+    // Walk the variable-sized screen/depth lists in the XCB setup reply.
+    private static bool ReadX11Screen(nint setup, int index, out uint root, out uint visual) {
+        root = 0;
+        visual = 0;
+        if (setup == 0 || index < 0) return false;
+        int end = 8 + Frames.X11UShort(setup, 6) * 4;
+        if (end < 40 || index >= Frames.X11Byte(setup, 28) || Frames.X11Byte(setup, 30) != 0) return false;
+        int offset = 40 + ((Frames.X11UShort(setup, 24) + 3) & ~3);
+        int formatCount = Frames.X11Byte(setup, 29);
+        if (offset + formatCount * 8 > end) return false;
+        bool packed = false;
+        for (int i = 0; i < formatCount; i++, offset += 8) {
+            if (Frames.X11Byte(setup, offset) == 24) {
+                packed = Frames.X11Byte(setup, offset + 1) == 32 && Frames.X11Byte(setup, offset + 2) == 32;
+            }
+        }
+        if (!packed) return false;
+
+        for (int screen = 0; screen <= index; screen++) {
+            if (offset + 40 > end) return false;
+            bool selected = screen == index;
+            if (selected) {
+                if (Frames.X11Byte(setup, offset + 38) != 24) return false;
+                root = Frames.X11UInt(setup, offset);
+                visual = Frames.X11UInt(setup, offset + 32);
+            }
+            int depthCount = Frames.X11Byte(setup, offset + 39);
+            offset += 40;
+            for (int depth = 0; depth < depthCount; depth++) {
+                if (offset + 8 > end) return false;
+                int visualCount = Frames.X11UShort(setup, offset + 2);
+                bool matchDepth = selected && Frames.X11Byte(setup, offset) == 24;
+                offset += 8;
+                if (offset + visualCount * 24 > end) return false;
+                for (int i = 0; i < visualCount; i++, offset += 24) {
+                    if (matchDepth && Frames.X11UInt(setup, offset) == visual) {
+                        const int TrueColor = 4;
+                        return root != 0 && Frames.X11Byte(setup, offset + 4) == TrueColor
+                            && Frames.X11UInt(setup, offset + 8) == 0x00FF0000U
+                            && Frames.X11UInt(setup, offset + 12) == 0x0000FF00U
+                            && Frames.X11UInt(setup, offset + 16) == 0x000000FFU;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool ReadX11Monitor(nint randr, nint connection, uint root, out int x, out int y, out int width, out int height) {
+        x = 0;
+        y = 0;
+        width = 0;
+        height = 0;
+        nint versionRequest = Interop.Symbol(randr, "xcb_randr_query_version");
+        nint versionReply = Interop.Symbol(randr, "xcb_randr_query_version_reply");
+        nint monitorsRequest = Interop.Symbol(randr, "xcb_randr_get_monitors");
+        nint monitorsReply = Interop.Symbol(randr, "xcb_randr_get_monitors_reply");
+        if (versionRequest == 0 || versionReply == 0 || monitorsRequest == 0 || monitorsReply == 0) return false;
+
+        // These XCB cookies contain only a uint32 sequence number and use its C ABI.
+        uint versionCookie = NativeMemory.InvokeWithCC<uint>("c", versionRequest, connection, 1U, 5U);
+        nint version = NativeMemory.InvokeWithCC<nint>("c", versionReply, connection, versionCookie, (nint)0);
+        if (version == 0) return false;
+        try {
+            if (Frames.X11UInt(version, 8) != 1U || Frames.X11UInt(version, 12) < 5U) return false;
+        } finally {
+            Frames.FreeX11Reply(version);
+        }
+
+        uint monitorCookie = NativeMemory.InvokeWithCC<uint>("c", monitorsRequest, connection, root, 1);
+        nint monitors = NativeMemory.InvokeWithCC<nint>("c", monitorsReply, connection, monitorCookie, (nint)0);
+        if (monitors == 0) return false;
+        try {
+            long end = 32L + (long)Frames.X11UInt(monitors, 4) * 4L;
+            uint count = Frames.X11UInt(monitors, 12);
+            if (end > 1048576L || count == 0U || (long)count * 24L > end - 32L) return false;
+            int offset = 32;
+            for (uint i = 0U; i < count; i++) {
+                if (offset + 24 > end) return false;
+                int outputs = Frames.X11UShort(monitors, offset + 6);
+                int next = offset + 24 + outputs * 4;
+                if (next > end) return false;
+                if (Frames.X11Byte(monitors, offset + 4) != 0 || count == 1U) {
+                    x = (int)(short)Frames.X11UShort(monitors, offset + 8);
+                    y = (int)(short)Frames.X11UShort(monitors, offset + 10);
+                    width = Frames.X11UShort(monitors, offset + 12);
+                    height = Frames.X11UShort(monitors, offset + 14);
+                    // Cap the raw XCB reply at 8K UHD before requesting any pixels.
+                    return x >= 0 && y >= 0 && width > 0 && height > 0 && (long)width * (long)height <= 33177600L;
+                }
+                offset = next;
+            }
+            return false;
+        } finally {
+            Frames.FreeX11Reply(monitors);
+        }
+    }
+
+    private static ImageBuffer ResizeX11Image(nint pixels, int sourceWidth, int sourceHeight) {
+        int width = 0;
+        int height = 0;
+        Frames.Fit(sourceWidth, sourceHeight, Frames.MaxWidth, Frames.MaxHeight, out width, out height);
+        ImageBuffer image = new ImageBuffer(width, height);
+        if (image.IsEmpty) return null;
+        try {
+            const int AreaFilter = 2;
+            if (ImageCodec.ResizeArgb(pixels, sourceWidth, sourceHeight, image.Pixels, width, height, AreaFilter)) return image;
+        } catch (Exception error) {
+            image.Dispose();
+            throw;
+        }
+        image.Dispose();
+        return null;
+    }
+}
+#endif

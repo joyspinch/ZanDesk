@@ -1,0 +1,215 @@
+using System;
+using System.IO;
+using System.Platform;
+using Zan.Json;
+using Zan.Net;
+using Zan.Net.Sockets;
+
+class Room {
+    public string host;
+    public int hostPort;
+    public string guest = "";
+    public int guestPort;
+    public long expires;
+}
+
+// One receive loop owns the table. No media, control or arbitrary payload forwarding.
+class Rendezvous {
+    Dict<string, Room> rooms = new Dict<string, Room>();
+    const string ConfigFile = "config/server.json";
+    const string ErrorLog = "ZanDeskServer.error.log";
+    const int JsonNumber = 2;
+    string host = "127.0.0.1";
+    int port = 8765;
+    int capacity = 1024;
+    int rate = 500;
+    int inviteSeconds = 300;
+    int pairSeconds = 20;
+
+    static int Limit(JsonDoc cfg, string name, int max) {
+        int slot = cfg.Get(0, name);
+        double n = cfg.DoubleAt(slot, 0.0);
+        if (cfg.KindAt(slot) != Rendezvous.JsonNumber || !(n >= 1 && n <= max) || n != (int)n) {
+            throw new ArgumentException("Invalid config: " + name + " must be an integer between 1 and " + Convert.ToString(max));
+        }
+        return (int)n;
+    }
+
+    void Load(JsonDoc cfg) {
+        host = cfg.Str(0, "host", "");
+        if (IPAddress.ParseIPv4(host) < 0) { throw new ArgumentException("Invalid bind address (host must be an IPv4 address)"); }
+        port = Rendezvous.Limit(cfg, "port", 65535);
+        capacity = Rendezvous.Limit(cfg, "maxRooms", 65536);
+        rate = Rendezvous.Limit(cfg, "requestsPerSecond", 100000);
+        inviteSeconds = Rendezvous.Limit(cfg, "inviteSeconds", 3600);
+        pairSeconds = Rendezvous.Limit(cfg, "pairSeconds", 60);
+    }
+
+    static bool HasConfig(string path) {
+        // A directory named app.json is an invalid explicit config.
+        return File.Exists(path) || Directory.Exists(path);
+    }
+
+    void LoadConfig(string exeDir) {
+        string path = Path.GetFullPath(Rendezvous.ConfigFile);
+        if (!Rendezvous.HasConfig(path)) {
+            path = Path.Combine(exeDir, Rendezvous.ConfigFile);
+            if (!Rendezvous.HasConfig(path)) { return; }
+        }
+        try {
+            JsonDoc.ParseScoped(File.ReadAllText(path), this.Load);
+        } catch (Exception ex) {
+            throw new IOException("Configuration " + path + ": " + ex.Message);
+        }
+    }
+
+    static void ReportStartupError(string exeDir, string error) {
+        string message = "ZanDesk Server startup failed: " + error;
+        Console.ErrorWriteLine(message);
+        try {
+            File.WriteAllText(Path.Combine(exeDir, Rendezvous.ErrorLog), message + "\n");
+        } catch (Exception logError) {
+            Console.ErrorWriteLine(logError.Message);
+            #if WINDOWS
+            // Installed executables can be in a read-only directory.
+            string temp = Path.GetTempPath();
+            if (temp != "") {
+                try {
+                    File.WriteAllText(Path.Combine(temp, Rendezvous.ErrorLog), message + "\n");
+                } catch (Exception tempError) { Console.ErrorWriteLine(tempError.Message); }
+            }
+            #endif
+        }
+    }
+
+    void Sweep(long now) {
+        List<string> keys = rooms.Keys;
+        for (int i = keys.Count - 1; i >= 0; i--) {
+            string key = keys[i];
+            Room room = rooms[key];
+            if (now >= room.expires) { rooms.Remove(key); }
+        }
+    }
+
+    // ZD, version, role, 16-byte invitation digest.
+    // Requests: 1 = share, 2 = view, 6 = unregister.
+    // Replies: 3 = waiting, 4 = peer with IPv4:port, 5 = not found, 7 = tag occupied.
+    void Handle(nint udp, byte[] b, string ip, int fromPort, long now) {
+        int role = b[3];
+        if (b[0] != 90 || b[1] != 68 || b[2] != 1 || (role != 1 && role != 2 && role != 6)) { return; }
+        string tag = Convert.ToHexString(b, 4, 16);
+        Room room = null;
+        bool found = rooms.TryGetValue(tag, out room);
+        if (found && now >= room.expires) {
+            rooms.Remove(tag);
+            found = false;
+        }
+        bool share = role == 1;
+        if (!found) {
+            if (role == 6) { return; }
+            if (!share) {
+                b[3] = 5;
+                Socket.SendTo(udp, b, 20, ip, fromPort);
+                return;
+            }
+            if (rooms.Count >= capacity) { return; }
+            room = new Room();
+            room.host = ip;
+            room.hostPort = fromPort;
+            rooms[tag] = room;
+        }
+        bool owner = ip == room.host && fromPort == room.hostPort;
+        if (role == 6) {
+            if (owner) { rooms.Remove(tag); }
+            return;
+        }
+        if (share != owner) {
+            if (share && room.guestPort == 0) {
+                b[3] = 7;
+                Socket.SendTo(udp, b, 20, ip, fromPort);
+            }
+            return;
+        }
+        if (!share) {
+            if (room.guestPort == 0) {
+                room.guest = ip;
+                room.guestPort = fromPort;
+                room.expires = now + pairSeconds * 1000;
+            } else if (room.guest != ip || room.guestPort != fromPort) { return; }
+        }
+        if (room.guestPort == 0) {
+            room.expires = now + inviteSeconds * 1000;
+            b[3] = 3;
+            Socket.SendTo(udp, b, 20, ip, fromPort);
+            return;
+        }
+        long addr = IPAddress.ParseIPv4(share ? room.guest : room.host);
+        int peerPort = share ? room.guestPort : room.hostPort;
+        if (addr < 0) { return; }
+        b[3] = 4;
+        for (int i = 0; i < 4; i++) { b[20 + i] = (byte)((addr >> (24 - i * 8)) & 255); }
+        b[24] = (byte)(peerPort >> 8);
+        b[25] = (byte)(peerPort & 255);
+        Socket.SendTo(udp, b, 26, ip, fromPort);
+    }
+
+    async void Run() {
+        string endpoint = host + ":" + Convert.ToString(port);
+        Socket.Initialize();
+        nint udp = Socket.CreateUdp();
+        if (udp < 0) {
+            throw new IOException("Cannot create UDP socket for " + endpoint + " (socket error " + Convert.ToString(Socket.LastSocketError()) + ")");
+        }
+        try {
+            #if WINDOWS
+            // Winsock SO_REUSEADDR can let two UDP listeners bind the same port.
+            const int SOL_SOCKET = 65535;
+            const int SO_EXCLUSIVEADDRUSE = -5;
+            byte[] enabled = new byte[4];
+            enabled[0] = 1;
+            if (Pal.Network.SetSocketOption(udp, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, enabled, enabled.Length) != 0) {
+                int error = Pal.Network.GetLastSocketError();
+                throw new IOException("Cannot set exclusive UDP bind for " + endpoint + " (socket error " + Convert.ToString(error) + ")");
+            }
+            #endif
+            if (Socket.SetNonBlocking(udp) != 0) {
+                throw new IOException("Cannot set nonblocking UDP for " + endpoint + " (socket error " + Convert.ToString(Socket.LastSocketError()) + ")");
+            }
+            if (Socket.Bind(udp, host, port) != 0) {
+                throw new IOException("Cannot bind UDP " + endpoint + " (socket error " + Convert.ToString(Socket.LastSocketError()) + ")");
+            }
+            Console.WriteLine("ZanDesk UDP " + endpoint);
+            byte[] b = new byte[64];
+            long second = -1;
+            int count = 0;
+            while (true) {
+                if (!Socket.IsReadable(udp)) { await Socket.ReadReady(udp); }
+                int n = Socket.RecvFromInto(udp, b, b.Length);
+                if (n != 20) { continue; }
+                string ip = Socket.PeerIp();
+                int fromPort = Socket.PeerPort();
+                long now = Stopwatch.GetMilliseconds();
+                if (now / 1000 != second) {
+                    second = now / 1000;
+                    count = 0;
+                    this.Sweep(now);
+                }
+                if (count >= rate || fromPort < 1) { continue; }
+                count++;
+                this.Handle(udp, b, ip, fromPort, now);
+            }
+        } finally { Socket.Close(udp); }
+    }
+
+    static async void Main() {
+        string exeDir = Path.GetDirectoryName(Environment.ProcessPath);
+        try {
+            Rendezvous service = new Rendezvous();
+            service.LoadConfig(exeDir);
+            await service.Run();
+        } catch (Exception ex) {
+            Rendezvous.ReportStartupError(exeDir, ex.Message);
+            Environment.Exit(1);
+        }
+    }
+}

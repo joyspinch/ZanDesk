@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+compiler=${ZANC:-zanc2}
+python=${PYTHON:-python3}
+out=${OUT_DIR:-build/release}
+flags=(--publish -Oz --strip)
+if [[ ${1:-desktop} == test ]]; then
+    out=build/test
+    flags=(-O0)
+fi
+mkdir -p "$out"
+suffix=
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) suffix=.exe;; esac
+compile() { "$compiler" --auto-stdlib "${flags[@]}" "$@"; }
+client() {
+    compile client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan client/Frames*.zan client/Pairing.zan client/PeerLink.zan \
+        helper/MouseOutput.zan --embed config/app.json=client-defaults.json --embed client/DeskWindow.html=desk-window.html --embed client/assistance.svg=assistance.svg --embed icons/ZanDesk.png=desk-logo.png "$@"
+}
+server() {
+    (cd accounts && go build -trimpath -ldflags="-s -w" -o "../$out/ZanDeskServer$suffix" .)
+}
+case "${1:-desktop}" in
+    server|accounts) server ;;
+    test-accounts)
+        out=build/test
+        mkdir -p "$out"
+        server
+        (cd accounts && go test ./...)
+        "$compiler" --auto-stdlib -O0 client/Pairing.zan client/DeviceStore.zan client/DeviceRequest.zan tests/DeviceTest.zan -o "$out/DeviceTest$suffix"
+        "$python" -E tests/devices.py "$out/DeviceTest$suffix" "$out/ZanDeskServer$suffix" ;;
+    desktop)
+        if [[ -n "$suffix" ]]; then client --subsystem windows --icon icons/ZanDesk.ico -o "$out/ZanDesk.exe"
+        elif [[ $(uname -s) == Linux ]]; then client --no-pkg-gen --link-mode shared -o "$out/ZanDesk"
+        else client -o "$out/ZanDesk"
+        fi ;;
+    android|android-x64)
+        arch=arm64
+        name=ZanDesk
+        if [[ $1 == android-x64 ]]; then arch=x64; name=ZanDesk-x64; fi
+        shell="build/apk-shell-$arch"
+        "$python" -I tools/android_shell.py "$compiler" "$shell"
+        export ZAN_APK_SHELL="$shell"
+        client client/DeskAndroidInput.zan --target "android-$arch" --apk-package dev.zan.zandesk --apk-label ZanDesk \
+            --emit-apk "$out/$name.apk" -o "$out/$name.so" ;;
+    ios)
+        client --target ios-arm64 --ipa-bundle-id dev.zan.zandesk --ipa-name ZanDesk \
+            --icon icons/ZanDesk.png --emit-ipa build/ZanDesk-raw.ipa -o build/ZanDeskIos
+        "$python" -I tools/package_apple.py ios build/ZanDesk-raw.ipa "$out/ZanDesk.ipa" ;;
+    macos-arm64|macos-x64)
+        client --target "$1" -o "build/ZanDesk-$1-bin"
+        "$python" -I tools/package_apple.py "$1" "build/ZanDesk-$1-bin" "$out/ZanDesk-$1.zip" ;;
+    test)
+        server
+        (cd accounts && go test ./...)
+        if [[ -n "$suffix" ]]; then
+            compile -D ZANDESK_INPUT_TEST helper/MouseOutput.zan tests/InputTest.zan -o "$out/InputTest$suffix"
+            "$out/InputTest$suffix"
+        fi
+        compile client/Pairing.zan client/PeerLink.zan client/AssistTools.zan tests/LinkTest.zan -o "$out/LinkTest$suffix"
+        compile -D ZANDESK_LAN_TEST client/Pairing.zan client/PeerLink.zan client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan tests/SessionTest.zan -o "$out/SessionTest$suffix"
+        compile client/Frames*.zan tests/FramesTest.zan -o "$out/FramesTest$suffix"
+        "$out/FramesTest$suffix"
+        "$python" -I tests/run.py
+        "$python" -I tests/fallback.py "$out/ZanDeskServer$suffix" "$out/SessionTest$suffix"
+        "$python" -I tests/server_start.py "$out/ZanDeskServer$suffix" ;;
+    *) printf 'Usage: bash build.sh [desktop|server|test-accounts|android|android-x64|ios|macos-arm64|macos-x64|test]\n' >&2; exit 2 ;;
+esac

@@ -1,0 +1,246 @@
+using System;
+using System.IO;
+using Zan.Json;
+using Zan.Net;
+using Zan.Security.Cryptography;
+
+public class AssistedDevice {
+    public string id;
+    public string note;
+    public string presence = "";
+    public AssistedDevice(string id, string note) { this.id = id; this.note = note; }
+    // The first eight digits are the public ID. Only the full key identifies a history row.
+    public string Display() {
+        return id.Substring(0, 4) + " " + id.Substring(4, 4);
+    }
+}
+
+// The same bounded snapshot format is used for local history and cloud responses.
+public class DeviceList {
+    public const int Limit = 100;
+    public List<AssistedDevice> rows = new List<AssistedDevice>();
+
+    public int Find(string id) {
+        for (int i = 0; i < rows.Count; i++) { if (rows[i].id == id) { return i; } }
+        return -1;
+    }
+
+    public string Caption(AssistedDevice device) {
+        string label = "ID  " + device.Display();
+        foreach (AssistedDevice other in rows) {
+            if (other.id != device.id && other.Display() == device.Display()) { return label + "  ·  同号设备"; }
+        }
+        return label;
+    }
+
+    public void Seen(string id) {
+        if (!Pairing.Digits(id, 16)) { return; }
+        int at = this.Find(id);
+        string note = at >= 0 ? rows[at].note : "";
+        if (at >= 0) { rows.RemoveAt(at); }
+        rows.Insert(0, new AssistedDevice(id, note));
+        if (rows.Count > DeviceList.Limit) { rows.RemoveAt(rows.Count - 1); }
+    }
+
+    public static bool ValidNote(string value) {
+        if (value == null || value.Length > 120) { return false; }
+        for (int i = 0; i < value.Length; i++) {
+            int c = value[i] & 255;
+            if (c < 32 || c == 127) { return false; }
+        }
+        return true;
+    }
+
+    public void Read(JsonDoc doc) {
+        int array = doc.Get(0, "devices");
+        int count = doc.Count(array);
+        if (doc.KindAt(array) != 4 || count > DeviceList.Limit) { throw new IOException("Invalid device list"); }
+        int item = doc.FirstChild(array);
+        for (int i = 0; i < count; i++) {
+            string id = doc.Str(item, "id", "");
+            string note = doc.Str(item, "note", "");
+            if (!Pairing.Digits(id, 16) || !DeviceList.ValidNote(note) || this.Find(id) >= 0) {
+                throw new IOException("Invalid device");
+            }
+            AssistedDevice row = new AssistedDevice(id, note);
+            row.presence = doc.Str(item, "presence", "");
+            rows.Add(row);
+            item = doc.NextSibling(item);
+        }
+    }
+
+    public string Json() {
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject().WritePropertyName("devices").WriteStartArray();
+        foreach (AssistedDevice d in rows) {
+            w.WriteStartObject().WriteProperty("id", d.id).WriteProperty("note", d.note).WriteEndObject();
+        }
+        return w.WriteEndArray().WriteEndObject().ToJson();
+    }
+}
+
+public class DeviceStore {
+    // Local routing hints are never part of the DeviceList import format.
+    private string scope = "";
+    private List<string> keys = new List<string>();
+    private List<string> addresses = new List<string>();
+    private string folder;
+    private bool writable;
+    public DeviceList local = new DeviceList();
+    public string id = "";
+    public string warning = "";
+
+    public DeviceStore(string folder, bool canShare) {
+        this.folder = folder;
+        if (folder == "") { warning = "无法访问本机存储，记录仅在本次运行有效。"; return; }
+        try {
+            Directory.CreateDirectory(folder);
+            if (canShare) {
+                string path = Path.Combine(folder, "device-id");
+                if (!File.Exists(path)) {
+                    try { this.Write("device-id", Pairing.Number(16), false); }
+                    catch (Exception) { if (!File.Exists(path)) { throw new IOException("Device ID unavailable"); } }
+                }
+                string value = File.ReadAllText(path).Trim();
+                if (Pairing.Digits(value, 16)) { id = value; }
+                else { warning = "无法读取本机设备 ID，本次共享不会发送 ID。"; }
+            }
+            string history = Path.Combine(folder, "history.json");
+            if (File.Exists(history)) {
+                DeviceList saved = new DeviceList();
+                JsonDoc.ParseScoped(File.ReadAllText(history), saved.Read);
+                local = saved;
+            }
+            writable = true;
+            this.SelectAccount("", "");
+        } catch (Exception) { warning = "无法读取本机记录，原文件已保留。新记录仅在本次运行有效。"; }
+    }
+
+    private void Write(string name, string text, bool replace) {
+        string path = Path.Combine(folder, name);
+        string tmp = path + "." + Pairing.Number(12) + ".tmp";
+        try {
+            File.WriteAllText(tmp, text);
+            File.Move(tmp, path, replace);
+        } finally { if (File.Exists(tmp)) { File.Delete(tmp); } }
+    }
+
+    private string PinFile(string address) {
+        return "server-" + Convert.ToHexString(Sha256.Hash(address), 0, 16) + ".pin";
+    }
+
+    // A damaged pin must not silently downgrade a pinned address to CA-only TLS.
+    public string ReadPin(string address) {
+        if (folder == "") { return "!"; }
+        try {
+            string path = Path.Combine(folder, this.PinFile(address));
+            if (!File.Exists(path)) { return ""; }
+            string value = File.ReadAllText(path).Trim();
+            if (DeviceRequest.ValidPin(value)) { return value; }
+        } catch (Exception) {}
+        return "!";
+    }
+
+    public bool SavePin(string address, string value) {
+        if (!writable || !DeviceRequest.ValidPin(value)) { return false; }
+        try { this.Write(this.PinFile(address), value, true); return true; }
+        catch (Exception) { return false; }
+    }
+
+    public void SelectAccount(string endpoint, string user) {
+        keys.Clear(); addresses.Clear();
+        scope = Convert.ToHexString(Sha256.Hash(endpoint.ToLower() + "/" + user.ToLower()), 0, 16);
+        if (!writable) { return; }
+        try {
+            string path = Path.Combine(folder, "lan-" + scope + ".json");
+            if (File.Exists(path)) { JsonDoc.ParseScoped(File.ReadAllText(path), this.ReadAddresses); }
+        } catch (Exception) { keys.Clear(); addresses.Clear(); warning = "本机直连地址读取失败。"; }
+    }
+
+    private void ReadAddresses(JsonDoc doc) {
+        int routes = doc.Get(0, "routes");
+        int at = doc.FirstChild(routes);
+        for (int i = 0; i < doc.Count(routes) && i < DeviceList.Limit; i++) {
+            string key = doc.Str(at, "id", "");
+            string ip = doc.Str(at, "ip", "");
+            if (Pairing.Digits(key, 16) && IPAddress.ParseIPv4(ip) > 0 && IPAddress.IsPrivate(ip) && this.Address(key) == "") {
+                keys.Add(key); addresses.Add(ip);
+            }
+            at = doc.NextSibling(at);
+        }
+    }
+
+    public string Address(string key) {
+        for (int i = 0; i < keys.Count; i++) { if (keys[i] == key) { return addresses[i]; } }
+        return "";
+    }
+
+    public void Remember(string key, string ip) {
+        if (!Pairing.Digits(key, 16) || (ip != "" && (IPAddress.ParseIPv4(ip) <= 0 || !IPAddress.IsPrivate(ip)))) { return; }
+        if (this.Address(key) == ip) { return; }
+        for (int i = keys.Count - 1; i >= 0; i--) {
+            if (keys[i] == key) { keys.RemoveAt(i); addresses.RemoveAt(i); }
+        }
+        if (ip != "") { keys.Insert(0, key); addresses.Insert(0, ip); }
+        if (keys.Count > DeviceList.Limit) { keys.RemoveAt(DeviceList.Limit); addresses.RemoveAt(DeviceList.Limit); }
+        if (!writable) { return; }
+        try {
+            JsonWriter w = new JsonWriter();
+            w.WriteStartObject().WritePropertyName("routes").WriteStartArray();
+            for (int i = 0; i < keys.Count; i++) {
+                w.WriteStartObject().WriteProperty("id", keys[i]).WriteProperty("ip", addresses[i]).WriteEndObject();
+            }
+            this.Write("lan-" + scope + ".json", w.WriteEndArray().WriteEndObject().ToJson(), true);
+        } catch (Exception) { warning = "本机直连地址保存失败。"; }
+    }
+
+    // An independent per-service, per-account installation secret, used only over HTTPS.
+    public string Binding(bool create) {
+        if (!writable || id == "" || scope == "") { return ""; }
+        try {
+            string file = "binding-" + scope + "-" + id;
+            string path = Path.Combine(folder, file);
+            if (!File.Exists(path) && create) { this.Write(file, Pairing.Number(64), false); }
+            if (!File.Exists(path)) { return ""; }
+            string value = File.ReadAllText(path);
+            if (Pairing.Digits(value, 64)) { return value; }
+        } catch (Exception) { warning = "无法访问本机绑定凭据。"; }
+        return "";
+    }
+
+    public void ForgetBinding() {
+        if (!writable || id == "" || scope == "") { return; }
+        try {
+            string path = Path.Combine(folder, "binding-" + scope + "-" + id);
+            if (File.Exists(path)) { File.Delete(path); }
+        } catch (Exception) { warning = "本机绑定凭据清理失败。"; }
+    }
+
+    public string Verifier() {
+        if (!writable || id == "") { return ""; }
+        try {
+            string path = Path.Combine(folder, "control.srp");
+            if (!File.Exists(path)) { return ""; }
+            string record = File.ReadAllText(path);
+            if (Pairing.ValidVerifier(record)) { return record; }
+        } catch (Exception) {}
+        warning = "本机验证文件不可用，已切换到随机密码。";
+        return "";
+    }
+    public bool SaveVerifier(string value) {
+        if (!writable || id == "") { return false; }
+        try {
+            string path = Path.Combine(folder, "control.srp");
+            if (value == "") { if (File.Exists(path)) { File.Delete(path); } }
+            else if (Pairing.ValidVerifier(value)) { this.Write("control.srp", value, true); }
+            else { return false; }
+            return true;
+        } catch (Exception) { return false; }
+    }
+
+    public void Save() {
+        if (!writable) { return; }
+        try { this.Write("history.json", local.Json(), true); }
+        catch (Exception) { warning = "无法写入本机记录，请检查存储空间和目录权限。"; }
+    }
+}

@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>ZanDesk</title>
+    <style>
+        .desk-root {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            background: var(--bg-primary);
+            padding: var(--space-m);
+            gap: var(--space-m);
+        }
+        .desk-column { flex-direction: column; }
+        .desk-shell { width: 100%; max-width: 880px; }
+        .desk-fill { flex: 1; min-width: 0; min-height: 0; }
+        .desk-row { align-items: center; gap: var(--space-s); flex-shrink: 0; }
+        /* ScrollColumn reserves 12 logical pixels for its scrollbar. */
+        .desk-header { gap: var(--space-sm); padding: 0 12px; }
+        .desk-scroll { padding-left: 12px; }
+        .desk-connect-only .desk-shell { max-width: 492px; }
+        .desk-connect-only .desk-tagline { display: none; }
+        .desk-section { gap: var(--space-sm); flex-shrink: 0; }
+        .desk-card {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-primary);
+            border-radius: 14px;
+            padding: var(--space-l);
+            gap: var(--space-m);
+            min-width: 0;
+            flex-shrink: 0;
+        }
+        .desk-entry-card { justify-content: space-between; }
+        .desk-logo { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0; }
+        .desk-art { background: transparent; width: 100%; height: 138px; min-width: 0; flex-shrink: 0; }
+        .desk-brand, .desk-heading { font-size: var(--font-size-huge); font-weight: 700; color: var(--text-primary); }
+        .desk-brand { padding-right: var(--space-xs); min-width: 94px; flex-shrink: 0; }
+        .desk-caption { font-size: var(--font-size-small); color: var(--text-secondary); }
+        .desk-description { font-size: var(--font-size-medium); color: var(--text-secondary); }
+        .desk-safety { gap: var(--space-sm); padding: var(--space-sm) var(--space-xs); }
+        .desk-safety iconview { color: var(--primary-ink); }
+        .desk-fields { gap: var(--space-s); }
+        .desk-label { font-size: var(--font-size-medium); font-weight: 600; }
+        .desk-feedback { color: var(--error-ink); font-size: var(--font-size-small); }
+        .desk-port { width: 86px; flex-shrink: 0; }
+        .desk-paste { flex-shrink: 0; }
+        button.desk-paste { color: var(--primary-ink); }
+        button.desk-cta, input.desk-field, button.desk-paste { height: 40px; border-radius: 8px; }
+        button.desk-cta { box-shadow: none; }
+        .desk-history-link { gap: var(--space-sm); padding: var(--space-sm) var(--space-xs); }
+        .desk-history-link iconview { color: var(--primary-ink); }
+        .desk-list-entry { gap: var(--space-m); padding: var(--space-sm) var(--space-m); background: var(--bg-primary); border-radius: 10px; }
+        .desk-list-entry .desk-fields { gap: var(--space-xs); }
+        .desk-list-card { gap: var(--space-sm); }
+        .desk-list-entry button { color: var(--primary-ink); }
+        .desk-device-heading { font-size: var(--font-size-large); font-weight: 600; }
+        .desk-device-id { font-size: var(--font-size-medium); color: var(--text-secondary); }
+        .desk-account-pane { max-width: 580px; }
+        .desk-notice {
+            color: var(--text-primary);
+            background: var(--bg-tertiary);
+            border-radius: var(--radius-small);
+            padding: var(--space-s) var(--space-sm);
+        }
+        .desk-credentials { gap: var(--space-s); }
+        .desk-secret {
+            background: var(--bg-primary);
+            border-radius: 10px;
+            padding: var(--space-m);
+            gap: var(--space-s);
+            min-width: 0;
+        }
+        .desk-code { font-size: var(--font-size-huge); font-weight: 700; }
+        .desk-secret button { color: var(--primary-ink); }
+        .desk-actions { flex-wrap: wrap; }
+        .desk-root.desk-live { padding: var(--space-s); gap: var(--space-s); }
+        .desk-viewer { width: 100%; gap: var(--space-s); }
+        .desk-toolbar {
+            background: var(--bg-primary);
+            border-radius: var(--radius-medium);
+            padding: var(--space-xs);
+            gap: var(--space-xs);
+            flex-shrink: 0;
+        }
+        .desk-tool-row { gap: var(--space-xs); }
+        .desk-toolbar-label { padding-left: var(--space-xs); }
+        button.desk-selected {
+            background: var(--primary-soft-bg);
+            color: var(--primary);
+        }
+        button.desk-selected:hover { background: var(--bg-hover); }
+        button.desk-selected:active { background: var(--bg-active); }
+        input.desk-remote-text { min-width: 0; }
+        .desk-key-scroll { height: 104px; }
+        .desk-key-grid { flex-shrink: 0; align-items: flex-start; }
+        .desk-image {
+            width: 0;
+            height: 0;
+            min-height: 80px;
+            background: var(--bg-tertiary);
+            color: var(--text-primary);
+            border-radius: var(--radius-medium);
+        }
+        @media (max-width: 639px) {
+            button.desk-tool, input.desk-tool { height: var(--height-medium); }
+        }
+        @media (min-width: 640px) {
+            .desk-root.desk-live { padding: var(--space-m); }
+            .desk-pointer-layout { flex-direction: row; flex-wrap: wrap; }
+            .desk-key-scroll { height: 64px; }
+            .desk-root { padding: var(--space-xl); gap: var(--space-l); }
+            .desk-header { padding-top: var(--space-m); }
+            .desk-card { padding: var(--space-l); }
+            .desk-entry { flex-direction: row; align-items: stretch; gap: var(--space-m); }
+            .desk-entry-card { flex: 1 1 0px; gap: var(--space-l); }
+            .desk-connect-only .desk-entry { flex-direction: column; }
+            .desk-connect-only .desk-entry-card { flex: 0 0 auto; }
+            .desk-credentials { flex-direction: row; }
+            .desk-secret { flex: 1 1 0px; }
+        }
+        @media (min-width: 820px) {
+            .desk-root { gap: var(--space-xl); }
+            .desk-card { padding: var(--space-xl); }
+            .desk-entry { gap: var(--space-l); }
+            .desk-heading, .desk-code { font-size: 24px; }
+            .desk-header { padding-top: var(--space-xl); }
+            .desk-logo { width: 36px; height: 36px; }
+        }
+        @media (max-width: 639px) {
+            .desk-art { display: none; }
+            .desk-history-link iconview { display: none; }
+            .desk-tagline { display: none; }
+            .desk-shell { max-width: 448px; }
+            .desk-header { gap: var(--space-xs); }
+            .desk-entry-card { gap: var(--space-sm); }
+            .desk-card { padding: var(--space-m); }
+        }
+        @media (max-width: 446px) {
+            .desk-brand { display: none; }
+        }
+        @media (max-height: 460px) {
+            .desk-root { padding: var(--space-m); gap: var(--space-sm); }
+            .desk-header { padding-top: 0; }
+            .desk-art { height: 112px; }
+            .desk-key-scroll { height: 56px; }
+            .desk-image { min-height: var(--height-large); }
+        }
+    </style>
+</head>
+<body class="desk-root">
+    <flex id="desk-header" class="desk-row desk-shell desk-header">
+        <flex class="desk-row desk-fill">
+            <img class="desk-logo" src="desk-logo.png" alt="" fit="contain" />
+            <label class="desk-brand">ZanDesk</label>
+            <label class="desk-caption desk-tagline">远程协助</label>
+        </flex>
+        <button id="history-back" class="medium text" icon="arrow-left" data-on-click="history-back">返回首页</button>
+        <button id="settings-toggle" class="medium text" icon="settings" data-on-click="settings">服务器设置</button>
+        <button id="theme" class="medium text" icon="moon" data-on-click="theme">深色模式</button>
+    </flex>
+
+    <scrollcolumn id="setup" class="desk-shell desk-scroll desk-fill">
+        <flex class="desk-column desk-section">
+            <flex class="desk-row desk-actions">
+                <button id="mode-regular" class="medium desk-selected" data-on-click="mode-regular">常规连接</button>
+                <button id="mode-lan" class="medium" data-on-click="mode-lan">局域网直连</button>
+                <flex class="desk-fill"></flex>
+                <button id="password-mode" class="medium text" data-on-click="password-mode">随机密码</button>
+            </flex>
+            <flex id="password-options" class="desk-column desk-card">
+                <label class="desk-label">本机控制密码</label>
+                <label class="desk-caption">默认每次协助后更换。固定密码只在本机验证，可选择单次快捷授权。请勿重复使用账号密码。</label>
+                <input id="fixed-new" class="large desk-field" type="password" inputmode="numeric" placeholder="固定密码 · 12–20 位数字" />
+                <input id="fixed-repeat" class="large desk-field" type="password" inputmode="numeric" placeholder="再次输入固定密码" />
+                <label id="fixed-notice" class="desk-caption desk-notice"></label>
+                <flex class="desk-row desk-actions">
+                    <button class="medium primary" data-on-click="fixed-save">设置固定密码</button>
+                    <button class="medium" data-on-click="fixed-clear">改用随机密码</button>
+                    <button class="medium text" data-on-click="password-mode">完成</button>
+                </flex>
+            </flex>
+            <flex id="server-settings" class="desk-column desk-card">
+                <label class="desk-description">请向对方确认服务器信息。可将“地址:端口”一起粘贴到服务地址栏。</label>
+                <flex class="desk-row">
+                    <flex class="desk-column desk-fields desk-fill">
+                        <label class="desk-label">服务地址</label>
+                        <input id="server-address" class="large desk-field" placeholder="IPv4 地址" />
+                    </flex>
+                    <flex class="desk-column desk-fields desk-port">
+                        <label class="desk-label">端口</label>
+                        <input id="server-port" class="large desk-field" inputmode="numeric" placeholder="端口" />
+                    </flex>
+                </flex>
+                <label id="server-error" class="desk-feedback"></label>
+            </flex>
+            <label id="setup-notice" class="desk-caption desk-notice"></label>
+            <flex class="desk-column desk-section desk-entry">
+                <flex id="share-card" class="desk-column desk-card desk-entry-card">
+                    <flex class="desk-column desk-section">
+                        <label class="desk-heading">我需要帮助</label>
+                        <label class="desk-description">邀请信任的人查看这台电脑的屏幕。</label>
+                    </flex>
+                    <flex id="home-identity" class="desk-column desk-fields">
+                        <label class="desk-caption">本机设备 ID</label>
+                        <flex class="desk-row">
+                            <label id="home-number" class="desk-code desk-fill"></label>
+                            <button class="medium text" data-on-click="copy-local">复制 ID</button>
+                        </flex>
+                    </flex>
+                    <flex id="home-ip" class="desk-column desk-fields">
+                        <flex class="desk-row">
+                            <label class="desk-caption desk-fill">本机内网 IP</label>
+                            <button id="home-next" class="medium text" data-on-click="next-ip">切换地址</button>
+                            <button class="medium text" data-on-click="refresh-ip">刷新</button>
+                        </flex>
+                        <flex class="desk-row">
+                            <label id="home-address" class="desk-label desk-fill"></label>
+                            <button id="home-copy" class="medium text" data-on-click="copy-ip">复制 IP</button>
+                        </flex>
+                    </flex>
+                    <button id="start-host" class="large primary desk-cta" icon="plus" data-on-click="start-host">开启协助</button>
+                    <flex id="quick-share" class="desk-column desk-fields">
+                        <button class="medium desk-cta" data-on-click="start-quick">允许本次直接控制</button>
+                        <label class="desk-caption">5 分钟内首次验证固定密码后，可直接查看屏幕并操作键鼠。</label>
+                    </flex>
+                </flex>
+                <flex id="connect-card" class="desk-column desk-card desk-entry-card">
+                    <flex class="desk-column desk-section">
+                        <label id="connect-heading" class="desk-heading">我要帮助别人</label>
+                        <label id="connection-hint" class="desk-description">请对方开启协助，提供设备 ID 和控制密码。</label>
+                    </flex>
+                    <flex id="lan-fields" class="desk-column desk-fields">
+                        <input id="lan-address" class="large desk-field" placeholder="对方内网 IP · 留空自动发现" />
+                        <label id="lan-error" class="desk-feedback"></label>
+                    </flex>
+                    <flex class="desk-column desk-fields">
+                        <flex class="desk-row">
+                            <label class="desk-label">设备 ID</label>
+                            <label id="invite-error" class="desk-feedback desk-fill"></label>
+                        </flex>
+                        <flex class="desk-row">
+                            <input id="invite-input" class="large desk-field desk-fill" inputmode="numeric" placeholder="8 位数字" />
+                            <button id="paste-code" class="large text desk-paste" data-on-click="paste-code">粘贴</button>
+                        </flex>
+                    </flex>
+                    <flex class="desk-column desk-fields">
+                        <flex class="desk-row">
+                            <label class="desk-label">控制密码</label>
+                            <label id="password-error" class="desk-feedback desk-fill"></label>
+                        </flex>
+                        <flex class="desk-row">
+                            <input id="password-input" class="large desk-field desk-fill" type="password" inputmode="numeric" placeholder="随机或固定密码" />
+                            <button id="paste-password" class="large text desk-paste" data-on-click="paste-password">粘贴</button>
+                        </flex>
+                    </flex>
+                    <button id="start-guest" class="large primary desk-cta" icon="arrow-right" data-on-click="start-guest">请求连接</button>
+                </flex>
+            </flex>
+            <flex class="desk-row desk-history-link">
+                <iconview name="device-desktop" box="20" />
+                <label id="device-summary" class="desk-label desk-fill">协助过的设备</label>
+                <button id="history-open" class="medium text" data-on-click="history-open">设备列表</button>
+                <button id="account-open" class="medium primary text" icon="user" data-on-click="account-open">登录同步</button>
+            </flex>
+            <flex class="desk-row desk-safety">
+                <iconview name="shield-check" box="18" />
+                <label class="desk-caption desk-fill">默认仅在确认后共享屏幕。你可以随时撤销键鼠权限或结束协助。</label>
+            </flex>
+        </flex>
+    </scrollcolumn>
+
+    <scrollcolumn id="history" class="desk-shell desk-scroll desk-fill">
+        <flex class="desk-column desk-section">
+            <label id="history-message" class="desk-caption desk-notice"></label>
+            <flex id="device-list" class="desk-column desk-card desk-list-card">
+                <flex class="desk-row desk-actions">
+                    <label class="desk-heading desk-fill">协助过的设备</label>
+                    <button id="history-refresh" class="medium text" icon="refresh" data-on-click="history-refresh">同步</button>
+                    <button id="history-account" class="medium text" icon="user" data-on-click="account-open">登录同步</button>
+                </flex>
+                <label id="history-scope" class="desk-caption"></label>
+                <label id="history-empty" class="desk-description">还没有记录。成功协助使用新版的电脑后，设备会自动出现在这里。</label>
+                <flex id="device-row-0" class="desk-row desk-list-entry">
+                    <flex class="desk-column desk-fields desk-fill">
+                        <label id="device-note-0" class="desk-device-heading"></label>
+                        <label id="device-id-0" class="desk-device-id"></label>
+                    </flex>
+                    <button id="direct-0" class="medium primary text" data-on-click="device-direct" data-arg="0">重连</button>
+                    <button class="medium text" data-on-click="device-edit" data-arg="0">管理</button>
+                </flex>
+                <flex id="device-row-1" class="desk-row desk-list-entry">
+                    <flex class="desk-column desk-fields desk-fill">
+                        <label id="device-note-1" class="desk-device-heading"></label>
+                        <label id="device-id-1" class="desk-device-id"></label>
+                    </flex>
+                    <button id="direct-1" class="medium primary text" data-on-click="device-direct" data-arg="1">重连</button>
+                    <button class="medium text" data-on-click="device-edit" data-arg="1">管理</button>
+                </flex>
+                <flex id="device-row-2" class="desk-row desk-list-entry">
+                    <flex class="desk-column desk-fields desk-fill">
+                        <label id="device-note-2" class="desk-device-heading"></label>
+                        <label id="device-id-2" class="desk-device-id"></label>
+                    </flex>
+                    <button id="direct-2" class="medium primary text" data-on-click="device-direct" data-arg="2">重连</button>
+                    <button class="medium text" data-on-click="device-edit" data-arg="2">管理</button>
+                </flex>
+                <flex id="device-row-3" class="desk-row desk-list-entry">
+                    <flex class="desk-column desk-fields desk-fill">
+                        <label id="device-note-3" class="desk-device-heading"></label>
+                        <label id="device-id-3" class="desk-device-id"></label>
+                    </flex>
+                    <button id="direct-3" class="medium primary text" data-on-click="device-direct" data-arg="3">重连</button>
+                    <button class="medium text" data-on-click="device-edit" data-arg="3">管理</button>
+                </flex>
+                <flex id="device-pages" class="desk-row">
+                    <label id="page-label" class="desk-caption desk-fill"></label>
+                    <button id="previous-page" class="medium text" data-on-click="previous-page">上一页</button>
+                    <button id="next-page" class="medium text" data-on-click="next-page">下一页</button>
+                </flex>
+                <label class="desk-caption">重连会填好设备 ID 和上次使用的内网 IP。请对方开启协助，随机密码每次更新。</label>
+            </flex>
+            <flex id="device-editor" class="desk-column desk-card">
+                <label class="desk-heading">设备备注</label>
+                <label id="binding-help" class="desk-caption"></label>
+                <button id="unbind-device" class="medium text" data-on-click="unbind-device">解除账号绑定</button>
+                <label id="editing-id" class="desk-device-id"></label>
+                <input id="device-alias" class="large desk-field" placeholder="例如：家里的电脑" />
+                <label id="edit-hint" class="desk-caption">请勿填写密码或设备 ID。留空保存可清除备注。</label>
+                <flex class="desk-row desk-actions">
+                    <button id="device-save" class="large primary" data-on-click="device-save">保存备注</button>
+                    <button class="large text" data-on-click="history-open">取消</button>
+                    <button id="device-remove" class="large text error" data-on-click="device-remove">移除记录</button>
+                </flex>
+            </flex>
+            <flex id="account-pane" class="desk-column desk-card">
+                <label id="account-heading" class="desk-heading">登录同步</label>
+                <label id="account-service" class="desk-caption"></label>
+                <label id="account-description" class="desk-description"></label>
+                <flex id="account-form" class="desk-column desk-section">
+                    <label class="desk-label">服务器（HTTPS 地址或连接码）</label>
+                    <input id="account-server" class="large desk-field" placeholder="IP、域名或完整连接码" />
+                    <label class="desk-caption">自签证书首次登录时，请粘贴管理员提供的连接码。验证成功后本机会记住指纹。</label>
+                    <label class="desk-label">用户名</label>
+                    <input id="account-name" class="large desk-field" placeholder="3–32 位字母、数字或下划线" />
+                    <label class="desk-label">账号密码</label>
+                    <input id="account-password" class="large desk-field" type="password" placeholder="至少 10 个字符，与控制密码不同" />
+                    <flex class="desk-row desk-actions">
+                        <button id="account-login" class="large primary" data-on-click="account-login">登录</button>
+                        <button id="account-register" class="large" data-on-click="account-register">注册新账号</button>
+                    </flex>
+                </flex>
+                <flex id="binding-options" class="desk-column desk-fields">
+                    <label id="binding-hint" class="desk-caption"></label>
+                    <button id="binding-change" class="large" data-on-click="binding-change">绑定本机</button>
+                </flex>
+                <flex id="account-actions" class="desk-row desk-actions">
+                    <button id="account-import" class="large" data-on-click="account-import">导入本机记录</button>
+                    <button id="account-logout" class="large text error" data-on-click="account-logout">退出登录</button>
+                </flex>
+                <button class="medium text" data-on-click="history-open">查看设备列表</button>
+            </flex>
+        </flex>
+    </scrollcolumn>
+
+    <scrollcolumn id="active" class="desk-shell desk-scroll desk-fill">
+        <flex class="desk-column desk-card">
+            <flex class="desk-column desk-fields">
+                <label id="active-title" class="desk-heading"></label>
+                <label id="active-detail" class="desk-description"></label>
+            </flex>
+            <flex id="invite-ip" class="desk-column desk-fields">
+                <flex class="desk-row">
+                    <label class="desk-caption desk-fill">本机内网 IP</label>
+                    <button id="invite-next" class="medium text" data-on-click="next-ip">切换地址</button>
+                    <button class="medium text" data-on-click="refresh-ip">刷新</button>
+                </flex>
+                <flex class="desk-row">
+                    <label id="invite-address" class="desk-label desk-fill"></label>
+                    <button id="invite-copy" class="medium text" data-on-click="copy-ip">复制 IP</button>
+                </flex>
+            </flex>
+            <flex id="invitation" class="desk-column desk-section">
+                <flex class="desk-column desk-credentials">
+                    <flex class="desk-row desk-secret">
+                        <flex class="desk-column desk-fields desk-fill">
+                            <label class="desk-caption">设备 ID</label>
+                            <label id="host-code" class="desk-code"></label>
+                        </flex>
+                        <button id="copy-code" class="large text" data-on-click="copy-code">复制</button>
+                    </flex>
+                    <flex class="desk-row desk-secret">
+                        <flex class="desk-column desk-fields desk-fill">
+                            <label class="desk-caption">控制密码</label>
+                            <label id="host-password" class="desk-code"></label>
+                        </flex>
+                        <button id="show-password" class="large text" data-on-click="show-password">显示</button>
+                        <button id="copy-password" class="large text" data-on-click="copy-password">复制</button>
+                    </flex>
+                </flex>
+            </flex>
+            <label id="active-notice" class="desk-caption desk-notice"></label>
+            <flex class="desk-row desk-actions">
+                <button id="approve-share" class="large primary" data-on-click="approve-share">同意查看屏幕</button>
+                <button id="rotate" class="large" data-on-click="rotate">更换随机密码</button>
+                <button id="stop-session" class="large text error" data-on-click="stop-session">结束协助</button>
+            </flex>
+        </flex>
+    </scrollcolumn>
+
+    <flex id="viewer" class="desk-column desk-viewer desk-fill">
+        <flex class="desk-row desk-actions desk-tool-row">
+            <label id="viewer-hint" class="desk-caption desk-toolbar-label desk-fill"></label>
+            <button id="tools-toggle" class="small text desk-tool" data-on-click="tools-toggle">展开工具</button>
+            <button id="stop-viewer" class="small error desk-tool" data-on-click="stop-session">结束协助</button>
+        </flex>
+        <flex id="host-permission" class="desk-row desk-actions desk-toolbar">
+            <label id="host-permission-note" class="desk-caption desk-toolbar-label desk-fill"></label>
+            <button id="toggle-control" class="small desk-tool" data-on-click="toggle-control">授权键鼠操作</button>
+        </flex>
+        <flex id="tools" class="desk-column desk-toolbar">
+            <flex id="tool-tabs" class="desk-row desk-actions desk-tool-row">
+                <button id="pointer-tab" class="small text desk-tool" data-on-click="tool-tab" data-arg="pointer">鼠标</button>
+                <button id="keyboard-tab" class="small text desk-tool" data-on-click="tool-tab" data-arg="keyboard">键盘</button>
+                <button id="clipboard-tab" class="small text desk-tool" data-on-click="tool-tab" data-arg="clipboard">剪贴板</button>
+            </flex>
+            <flex id="pointer-tools" class="desk-column desk-tool-row desk-pointer-layout">
+                <flex class="desk-row desk-actions desk-tool-row">
+                    <button id="direct-mode" class="small text desk-tool" data-on-click="pointer-mode" data-arg="direct">直接点按</button>
+                    <button id="trackpad-mode" class="small text desk-tool" data-on-click="pointer-mode" data-arg="trackpad">触控板</button>
+                </flex>
+                <flex class="desk-row desk-actions desk-tool-row">
+                    <button class="small text desk-tool" data-on-click="pointer-command" data-arg="left">左键</button>
+                    <button class="small text desk-tool" data-on-click="pointer-command" data-arg="right">右键</button>
+                    <button class="small text desk-tool" data-on-click="pointer-command" data-arg="double">双击</button>
+                    <button class="small text desk-tool" data-on-click="pointer-command" data-arg="up">上滚</button>
+                    <button class="small text desk-tool" data-on-click="pointer-command" data-arg="down">下滚</button>
+                    <button id="drag-toggle" class="small text desk-tool" data-on-click="pointer-command" data-arg="drag">开始拖动</button>
+                </flex>
+                <label id="pointer-hint" class="desk-caption desk-toolbar-label"></label>
+            </flex>
+            <flex id="legacy-tools" class="desk-row desk-actions desk-tool-row">
+                <label class="desk-caption desk-toolbar-label desk-fill">对方使用旧版，支持单击和右击。</label>
+                <button id="click-mode" class="small desk-tool" data-on-click="click-mode">切换为右击</button>
+            </flex>
+            <flex id="keyboard-tools" class="desk-column desk-tool-row">
+                <flex class="desk-row desk-tool-row">
+                    <input id="remote-text" class="small desk-tool desk-remote-text desk-fill" placeholder="本机输入法选词后发送" />
+                    <button id="send-text" class="small desk-tool" data-on-click="send-text">发送文字</button>
+                </flex>
+                <label class="desk-caption desk-toolbar-label">点击画面可打字，Ctrl 与 ⌘ 快捷键自动适配。也可在上方选词后发送，跨设备粘贴请用剪贴板。</label>
+                <scrollcolumn class="desk-key-scroll">
+                    <flex class="desk-row desk-actions desk-tool-row desk-key-grid">
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="323">复制 · Ctrl+C</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="342">粘贴 · Ctrl+V</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="321">全选 · Ctrl+A</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="346">撤销 · Ctrl+Z</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="344">剪切 · Ctrl+X</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="345">重做 · Ctrl+Y</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="339">保存 · Ctrl+S</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="326">查找 · Ctrl+F</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="37">左</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="38">上</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="40">下</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="39">右</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="9">Tab</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="13">Enter</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="8">退格</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="27">Esc</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="46">Delete</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="32">空格</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="36">Home</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="35">End</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="33">PgUp</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="34">PgDn</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="112">F1</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="113">F2</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="114">F3</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="115">F4</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="116">F5</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="117">F6</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="118">F7</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="119">F8</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="120">F9</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="121">F10</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="122">F11</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="123">F12</button>
+                    </flex>
+                </scrollcolumn>
+            </flex>
+            <flex id="clipboard-tools" class="desk-column desk-tool-row">
+                <flex class="desk-row desk-actions desk-tool-row">
+                    <label class="desk-caption desk-toolbar-label desk-fill">点击后读取本机剪贴板并将纯文本发给对方（最多 32 KiB）。</label>
+                    <button id="send-clipboard" class="small desk-tool" data-on-click="send-clipboard">读取并发送</button>
+                </flex>
+                <flex id="file-tools" class="desk-row desk-actions desk-tool-row">
+                    <label id="file-info" class="desk-caption desk-toolbar-label desk-fill"></label>
+                    <button id="file-paste" class="small desk-tool" data-on-click="file-paste">粘贴文件</button>
+                    <button id="file-pick" class="small desk-tool" data-on-click="file-pick">选择文件</button>
+                    <button id="file-send" class="small primary desk-tool" data-on-click="file-send">确认发送</button>
+                    <button id="file-accept" class="small primary desk-tool" data-on-click="file-accept">接收并另存</button>
+                    <button id="file-cancel" class="small text desk-tool" data-on-click="file-cancel">取消</button>
+                </flex>
+                <flex id="clipboard-incoming" class="desk-row desk-actions desk-tool-row">
+                    <label id="clipboard-summary" class="desk-caption desk-toolbar-label desk-fill"></label>
+                    <button id="copy-incoming" class="small desk-tool" data-on-click="incoming-clipboard" data-arg="copy">复制到本机</button>
+                    <button id="ignore-incoming" class="small text desk-tool" data-on-click="incoming-clipboard" data-arg="ignore">忽略</button>
+                </flex>
+            </flex>
+        </flex>
+        <label id="tools-notice" class="desk-caption desk-notice"></label>
+        <img id="remote-image" class="desk-image desk-fill" alt="等待对方画面…" fit="contain" />
+    </flex>
+</body>
+</html>

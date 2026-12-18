@@ -1,0 +1,172 @@
+using System;
+using System.IO;
+using System.Text;
+
+// One explicitly accepted transfer per session. Only the local chooser supplies
+// paths. Each data packet has its own AEAD tag, sequence and checked offset.
+public class FileTransfer {
+    public const int Limit = 67108864;
+    const int Window = 17600;
+    const int Waiting = -2;
+    const int Refused = -1;
+    public bool supported;
+    public string message = "";
+    public string name = "";
+    public int size;
+    public int offset;
+    public int id;
+    public bool sending;
+    public bool accepted;
+    int serial;
+    int lastOffer;
+    int lastReply = -1;
+    int stopId;
+    long expires;
+    long retry;
+    FileStream stream;
+    byte[] block;
+    string temp = "";
+    string destination = "";
+
+    public static bool SafeName(string text) {
+        if (text == null || text.Length < 1 || text.Length > 180 || text.StartsWith(".") || text.EndsWith(".") || text.Trim() != text) { return false; }
+        if (!AssistTools.ValidText(text) || text.Contains("/") || text.Contains("\\") || text.Contains(":") || text.Contains("*") ||
+            text.Contains("?") || text.Contains("\"") || text.Contains("<") || text.Contains(">") || text.Contains("|")) { return false; }
+        for (int i = 0; i + 2 < text.Length; i++) {
+            // Exclude bidirectional overrides, isolates and invisible formatting.
+            if (text[i] == 0xe2 && (text[i + 1] == 0x80 || text[i + 1] == 0x81)) { return false; }
+        }
+        return true;
+    }
+
+    public void Close(string result) {
+        if (stream != null) { try { stream.Close(); } catch (Exception) {} stream = null; }
+        if (temp != "") { try { if (File.Exists(temp)) { File.Delete(temp); } } catch (Exception) {} }
+        temp = ""; destination = ""; block = null;
+        accepted = false; sending = false; id = 0; name = ""; offset = 0; size = 0;
+        message = result;
+    }
+
+    public void Cancel() {
+        if (id == 0) { return; }
+        if (sending) { stopId = id; } else { lastReply = FileTransfer.Refused; retry = 0; }
+        this.Close("已取消文件传输。");
+    }
+
+    public bool Offer(string source) {
+        if (!supported || id != 0 || !FileTransfer.SafeName(Path.GetFileName(source))) { return false; }
+        try {
+            if (!File.Exists(source) || Directory.Exists(source)) { return false; }
+            stream = FileStream.OpenRead(source);
+            long length = stream.Length();
+            if (length < 1 || length > FileTransfer.Limit) { this.Close("请选择 1 字节到 64 MiB 的文件。"); return false; }
+            size = (int)length;
+            name = Path.GetFileName(source);
+            block = Encoding.GetBytes(name);
+            serial++;
+            id = serial;
+            sending = true;
+            retry = 0;
+            expires = Stopwatch.GetMilliseconds() + 90000;
+            message = "等待对方确认接收。";
+            return true;
+        } catch (Exception) { this.Close("无法读取所选文件。"); return false; }
+    }
+
+    public bool Accept(int offer, string path) {
+        if (offer <= 0 || id != offer || sending || accepted || path == null || path == "") { return false; }
+        try {
+            if (File.Exists(path) || Directory.Exists(path) || !FileTransfer.SafeName(Path.GetFileName(path))) {
+                message = "请另选一个尚未使用的文件名。"; return false;
+            }
+            string draft = Path.Combine(Path.GetDirectoryName(path), ".zandesk-" + Pairing.Number(40) + ".part");
+            if (File.Exists(draft)) { return false; }
+            stream = FileStream.OpenWrite(draft);
+            temp = draft;
+            destination = path;
+            accepted = true;
+            retry = 0;
+            expires = Stopwatch.GetMilliseconds() + 15000;
+            lastReply = 0;
+            message = "正在接收文件…";
+            return true;
+        } catch (Exception) { message = "无法写入，请选择其他位置。"; return false; }
+    }
+
+    void Respond(PeerLink link, long now) {
+        link.Send(PeerLink.FileReply, lastOffer, lastReply, 0);
+        retry = now + 400;
+    }
+
+    public void Receive(PeerLink link, int kind, int number, int a, int b, byte[] body, long now) {
+        if (number <= 0 || !supported) { return; }
+        if (kind == PeerLink.FileOffer) {
+            if (number == lastOffer) { this.Respond(link, now); return; }
+            if (number < lastOffer || id != 0 || a < 1 || a > FileTransfer.Limit || b != 0 || body.Length > PeerLink.Header + 180) {
+                link.Send(PeerLink.FileReply, number, FileTransfer.Refused, 0); return;
+            }
+            string title = Encoding.GetString(body, PeerLink.Header, body.Length - PeerLink.Header);
+            if (!FileTransfer.SafeName(title)) { link.Send(PeerLink.FileReply, number, FileTransfer.Refused, 0); return; }
+            name = title; size = a; id = number; lastOffer = number;
+            lastReply = FileTransfer.Waiting;
+            expires = now + 90000;
+            message = "收到文件请求，请核实来源并选择保存位置。";
+            this.Respond(link, now);
+        } else if (kind == PeerLink.FileStop && !sending && id == number) {
+            lastReply = FileTransfer.Refused;
+            this.Close("对方取消了文件传输。");
+        } else if (kind == PeerLink.FileReply && sending && number == id) {
+            if (a == FileTransfer.Refused) { this.Close("对方未接收或取消了传输。"); return; }
+            if (!accepted && a == 0) {
+                accepted = true; block = null; retry = 0; expires = now + 15000; message = "正在发送文件…";
+            } else if (accepted && block != null && a == offset + block.Length) {
+                offset = a; block = null; retry = 0; expires = now + 15000;
+                if (offset == size) { this.Close("文件已送达，对方已保存。"); }
+            }
+        } else if (kind == PeerLink.FileData && number == lastOffer) {
+            if (number != id || sending || !accepted || b != offset) { this.Respond(link, now); return; }
+            int count = Math.Min(PeerLink.Chunk, size - offset);
+            if (a != size || count <= 0 || body.Length != PeerLink.Header + count) { return; }
+            try {
+                if (stream.WriteBytes(body, PeerLink.Header, count) != count) { throw new IOException("Short write"); }
+                offset += count;
+                expires = now + 15000;
+                if (offset == size) {
+                    stream.Flush(); stream.Close(); stream = null;
+                    if (File.GetSize(temp) != size) { throw new IOException("Incomplete write"); }
+                    File.Move(temp, destination, false);
+                    temp = "";
+                    lastReply = size;
+                    this.Close("已保存文件 · " + destination);
+                    this.Respond(link, now);
+                } else if (offset % FileTransfer.Window == 0) { lastReply = offset; this.Respond(link, now); }
+            } catch (Exception) { this.Cancel(); message = "保存失败，请检查可用空间和文件名。"; }
+        }
+    }
+
+    public void Flush(PeerLink link, long now) {
+        if (stopId != 0) { link.Send(PeerLink.FileStop, stopId, 0, 0); stopId = 0; }
+        if (id != 0 && now >= expires) { this.Cancel(); message = "文件传输超时，请核对接收结果。"; }
+        if (now < retry) { return; }
+        if (!sending) {
+            if (id != 0 || (lastOffer > 0 && retry == 0)) { this.Respond(link, now); }
+            return;
+        }
+        if (!accepted) {
+            link.SendTool(PeerLink.FileOffer, id, size, 0, block, 0);
+            retry = now + 1000;
+            return;
+        }
+        try {
+            int n = Math.Min(FileTransfer.Window, size - offset);
+            if (block == null) {
+                block = new byte[n];
+                if (stream.ReadBytes(block, 0, n) != n) { throw new IOException("Short read"); }
+            }
+            for (int i = 0; i < n; i += PeerLink.Chunk) {
+                link.SendTool(PeerLink.FileData, id, size, offset + i, block, i);
+            }
+            retry = now + 250;
+        } catch (Exception) { this.Cancel(); message = "读取文件失败，已取消传输。"; }
+    }
+}

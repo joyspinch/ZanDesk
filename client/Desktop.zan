@@ -1,0 +1,1480 @@
+using System;
+using System.IO;
+using System.Text;
+using Zan.Net;
+using Zan.Drawing;
+using Zan.Drawing.Imaging;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Markup;
+using Zan.Gui.Keymap;
+using Zan.Gui.Widget;
+#if WINDOWS || MACOS || (LINUX && !ANDROID)
+using Zan.Gui.Dialogs;
+#endif
+#if ANDROID
+using Zan.Gui.Platform.Android;
+#endif
+
+public class DeskDesktop : AppLoopParticipant {
+    private const int PollInterval = 50;
+    private const int Waiting = 1;
+    private const int Confirmation = 2;
+    private const int Connected = 3;
+    private const int InviteLength = 8;
+    private const int PasswordLength = 6;
+    private const int TextBytes = 1000;
+    private const int ClipboardBytes = 32768;
+    private const int DoubleTapMs = 300;
+    private const int LongPressMs = 500;
+    private const int PointerCenter = 5000;
+    private const string Title = "ZanDesk";
+    private const string WindowDocument = "desk-window.html";
+
+    private DeskSession session;
+    private DevicePanel devices = new DevicePanel();
+    private int nextPoll;
+    private App window;
+    private Control document;
+    private bool closing;
+    private bool rightMode;
+    private bool showHostPassword;
+    private int previousState;
+    private string initialStatus;
+    private string notice = "";
+    private Label setupNotice;
+    private Label inviteError;
+    private Label passwordError;
+    private Label serverError;
+    private Label activeNotice;
+    private DeskCredentialInput inviteInput;
+    private DeskCredentialInput passwordInput;
+    private Input addressInput;
+    private Control passwordOptions;
+    private DeskCredentialInput fixedNew;
+    private DeskCredentialInput fixedRepeat;
+    private string filePath = "";
+    private string fileHint = "";
+    private int fileSession;
+    private int dialogSession;
+    private int dialogOffer;
+    private bool choosing;
+    private Input lanAddress;
+    private Label lanError;
+    private bool lanMode;
+    private string reconnectId = "";
+    private List<string> localIPs = new List<string>();
+    private int selectedIP;
+    private Input portInput;
+    private Button approve;
+    private Button stop;
+    private Button toggleControl;
+    private Button clickMode;
+    private Button revealPassword;
+    private Button rotate;
+    private Button theme;
+    private Button settingsToggle;
+    private Control serverSettings;
+    private Control setup;
+    private Control active;
+    private Control invitation;
+    private Control viewer;
+    private Label activeTitle;
+    private Label activeDetail;
+    private Label inviteCode;
+    private Label hostPassword;
+    private Label viewerHint;
+    private DeskRemoteImage image;
+    private Control header;
+    private Control hostPermission;
+    private Label hostPermissionNote;
+    private Button toolsToggle;
+    private Button pointerTab;
+    private Button keyboardTab;
+    private Button clipboardTab;
+    private Button directMode;
+    private Button trackpadMode;
+    private Button dragToggle;
+    private Control tools;
+    private Control toolTabs;
+    private Control pointerTools;
+    private Control legacyTools;
+    private Control keyboardTools;
+    private Control clipboardTools;
+    private Control clipboardIncoming;
+    private Label clipboardSummary;
+    private Label pointerHint;
+    private Label toolsNotice;
+    private Input remoteText;
+    private bool toolsOpen;
+    private string toolPanel = "pointer";
+    private string toolFeedback = "";
+    private string observedToolStatus = "";
+    private bool advancedInput;
+    private bool trackpad;
+    private int pointerX = DeskDesktop.PointerCenter;
+    private int pointerY = DeskDesktop.PointerCenter;
+    private bool dragArmed;
+    private int dragX;
+    private int dragY;
+    private bool pressActive;
+    private bool pressMoved;
+    private bool heldRight;
+    private long holdDeadline;
+    private int pressX;
+    private int pressY;
+    private int lastX;
+    private int lastY;
+    private int startX;
+    private int startY;
+    private int wheelRemainder;
+    private int highSurrogate;
+#if ANDROID
+    private bool twoFingers;
+    private int scrollOrigin;
+#endif
+    private long tapDeadline;
+    private int tapX;
+    private int tapY;
+    private int tapLocalX;
+    private int tapLocalY;
+
+    public static void Main() {
+#if ANDROID
+        // Select before App creates the renderer. Continuous GL frames stalled touch dispatch on Android.
+        Environment.SetEnvironmentVariable("ZAN_GUI_BACKEND", "cpu");
+#endif
+        App app = new App(DeskDesktop.Title, 1000, DeskDesktop.MobileDevice() ? 720 : 700);
+        DeskDesktop desktop = new DeskDesktop();
+        AppLoopRegistration timer = null;
+        try {
+            app.SetMinSize(360, 360);
+            Control root = desktop.Build(app);
+            app.SetRootControl(root);
+            desktop.Refresh();
+            timer = app.RegisterLoopParticipant(app, desktop);
+            app.RunLoop(() => {
+                app.RenderChrome(DeskDesktop.Title);
+                int x = 0;
+                int y = 0;
+                int width = 0;
+                int height = 0;
+                app.ContentBounds(out x, out y, out width, out height);
+                int bottom = app.SafeAreaBottom();
+                if (DeskDesktop.MobileDevice() && app.FocusedControl() == desktop.remoteText) {
+                    bottom = Math.Max(bottom, app.KeyboardHeight());
+                }
+                height = Math.Max(0, height - bottom);
+                root.MeasureTree(app, width);
+                root.Arrange(x, y, width, height);
+                root.RenderTree(app);
+            });
+        } finally {
+            if (timer != null) { timer.Invalidate(); }
+            app.SetFrameBody(null);
+            app.SetRootControl(null);
+            desktop.Close();
+        }
+    }
+
+    public DeskDesktop() {
+        session = new DeskSession();
+        initialStatus = session.Status();
+    }
+
+    public int NextDeadline() { return nextPoll; }
+
+    public void Tick(App app, int now) {
+        if (closing || now < nextPoll) { return; }
+        nextPoll = now + (session.State() == 0 ? 175 : DeskDesktop.PollInterval);
+        long clock = (long)Environment.TickCount64;
+        if (tapDeadline != 0 && clock >= tapDeadline) { this.FlushTap(); }
+        if (holdDeadline != 0 && clock >= holdDeadline) {
+            holdDeadline = 0;
+            if (pressActive && !pressMoved && !dragArmed && this.MayUseInputTools()) {
+                this.FlushTap();
+                heldRight = true;
+                session.Click(pointerX, pointerY, true);
+            }
+        }
+        devices.Tick();
+        if (devices.Opened() && passwordOptions.Visible) { this.PasswordOptions(false); }
+        string address = "";
+        string direct = devices.TakeDirect(out address);
+        if (direct != "") {
+            this.SetMode(address != "");
+            lanAddress.SetText(address);
+            inviteInput.SetText(direct.Substring(0, 8));
+            reconnectId = direct;
+            this.ClearGuestPassword();
+            notice = "";
+            passwordInput.Focus();
+        }
+        this.Refresh();
+    }
+
+    private Control Build(App app) {
+        window = app;
+        Html.Install();
+#if ANDROID
+        // Load the native widget rules before the scoped window styles on Android.
+        app.UseAppCss(File.ReadAllText("skins/base.css"));
+#endif
+        HtmlHandlers handlers = new HtmlHandlers();
+        devices.Bind(handlers);
+        handlers.Add("start-host", this.StartHost);
+        handlers.Add("start-quick", () => this.Start(true, true));
+        handlers.Add("copy-local", this.CopyLocal);
+        handlers.Add("start-guest", this.StartGuest);
+        handlers.Add("approve-share", this.Approve);
+        handlers.Add("stop-session", this.Stop);
+        handlers.Add("toggle-control", this.ToggleControl);
+        handlers.Add("copy-ip", this.CopyIP);
+        handlers.Add("next-ip", this.NextIP);
+        handlers.Add("refresh-ip", this.ReadIPs);
+        handlers.Add("copy-code", () => this.CopyCredential(false));
+        handlers.Add("copy-password", () => this.CopyCredential(true));
+        handlers.Add("paste-code", () => this.PasteCredential(false));
+        handlers.Add("paste-password", () => this.PasteCredential(true));
+        handlers.Add("show-password", this.ToggleHostPassword);
+        handlers.Add("rotate", this.Rotate);
+        handlers.Add("password-mode", () => this.PasswordOptions(!passwordOptions.Visible));
+        handlers.Add("fixed-save", () => this.UpdatePassword(false));
+        handlers.Add("fixed-clear", () => this.UpdatePassword(true));
+        handlers.Add("file-paste", () => this.ChooseFile(true, false));
+        handlers.Add("file-pick", () => this.ChooseFile(false, false));
+        handlers.Add("file-accept", () => this.ChooseFile(false, true));
+        handlers.Add("file-send", this.SendFile);
+        handlers.Add("file-cancel", this.CancelFile);
+        handlers.Add("mode-regular", () => this.SetMode(false));
+        handlers.Add("mode-lan", () => this.SetMode(true));
+        handlers.Add("settings", this.ToggleSettings);
+        handlers.Add("theme", this.ToggleTheme);
+        handlers.Add("click-mode", this.ToggleClickMode);
+        handlers.Add("tools-toggle", this.ToggleTools);
+        handlers.AddArg("tool-tab", this.SelectTool);
+        handlers.AddArg("pointer-mode", this.SelectPointerMode);
+        handlers.AddArg("pointer-command", this.PointerCommand);
+        handlers.AddArg("remote-key", this.SendKey);
+        handlers.Add("send-text", this.SendText);
+        handlers.Add("send-clipboard", this.SendClipboard);
+        handlers.AddArg("incoming-clipboard", this.IncomingClipboardAction);
+        if (!File.EmbedExists(DeskDesktop.WindowDocument)) {
+            throw new FileNotFoundException("缺少内嵌窗口设计稿：" + DeskDesktop.WindowDocument);
+        }
+        string markup = File.ReadAllText(DeskDesktop.WindowDocument);
+#if MACOS || IOS
+        markup = markup.Replace("Ctrl+Y", "⌘⇧Z").Replace("Ctrl+", "⌘");
+#endif
+        Control root = Html.LoadWith(app, markup, handlers, "", DeskDesktop.CreateControl);
+
+        document = root;
+        setupNotice = (Label)root.Find("setup-notice");
+        inviteError = (Label)root.Find("invite-error");
+        passwordError = (Label)root.Find("password-error");
+        serverError = (Label)root.Find("server-error");
+        inviteError.Visible = false;
+        passwordError.Visible = false;
+        serverError.Visible = false;
+        activeNotice = (Label)root.Find("active-notice");
+        theme = (Button)root.Find("theme");
+        this.UpdateThemeLabel();
+        settingsToggle = (Button)root.Find("settings-toggle");
+        serverSettings = root.Find("server-settings");
+        serverSettings.Visible = false;
+        setup = root.Find("setup");
+        bool canShare = session.CanHost();
+        Control shareCard = root.Find("share-card");
+        if (shareCard != null) { shareCard.Visible = canShare; }
+        if (!canShare) { DeskDesktop.SetLabel((Label)root.Find("connect-heading"), "连接对方的电脑"); }
+        root.SwitchClass("desk-connect-only", !canShare);
+        active = root.Find("active");
+        invitation = root.Find("invitation");
+        viewer = root.Find("viewer");
+        activeTitle = (Label)root.Find("active-title");
+        activeDetail = (Label)root.Find("active-detail");
+        inviteCode = (Label)root.Find("host-code");
+        hostPassword = (Label)root.Find("host-password");
+        viewerHint = (Label)root.Find("viewer-hint");
+        approve = (Button)root.Find("approve-share");
+        stop = (Button)root.Find("stop-session");
+        toggleControl = (Button)root.Find("toggle-control");
+        revealPassword = (Button)root.Find("show-password");
+        rotate = (Button)root.Find("rotate");
+        clickMode = (Button)root.Find("click-mode");
+        inviteInput = (DeskCredentialInput)root.Find("invite-input");
+        passwordInput = (DeskCredentialInput)root.Find("password-input");
+        inviteInput.Filter = DeskCredentialInput.Normalize;
+        passwordInput.Filter = DeskCredentialInput.Normalize;
+        inviteInput.Change.Add(() => {
+            if (reconnectId != "" && DeskCredentialInput.Normalize(inviteInput.GetText()) != reconnectId.Substring(0, 8)) { reconnectId = ""; }
+            this.SetFeedback(inviteError, "");
+        });
+        passwordInput.Change.Add(() => this.SetFeedback(passwordError, ""));
+        inviteInput.Submit.Add(this.NextCredential);
+        passwordInput.Submit.Add(this.StartGuest);
+        lanAddress = (Input)root.Find("lan-address");
+        lanError = (Label)root.Find("lan-error");
+        lanError.Visible = false;
+        this.SetShown(root.Find("lan-fields"), false);
+        this.SetShown(root.Find("home-ip"), false);
+        this.SetShown(root.Find("invite-ip"), false);
+        lanAddress.Change.Add(() => this.SetFeedback(lanError, ""));
+        lanAddress.Submit.Add(() => inviteInput.Focus());
+        addressInput = (Input)root.Find("server-address");
+        string defaultAddress = session.ServerIp();
+        addressInput.SetText(defaultAddress);
+        portInput = (Input)root.Find("server-port");
+        addressInput.Change.Add(() => this.SetFeedback(serverError, ""));
+        portInput.Change.Add(() => this.SetFeedback(serverError, ""));
+        addressInput.Submit.Add(this.NextServerField);
+        portInput.Submit.Add(this.FinishSettings);
+#if ANDROID
+        ((DeskAndroidInput)inviteInput).Configure("8 位设备 ID", DeskAndroidInput.DigitKeyboard);
+        ((DeskAndroidInput)passwordInput).Configure("随机或固定控制密码", DeskAndroidInput.PasswordKeyboard);
+        ((DeskAndroidInput)lanAddress).Configure("对方内网 IPv4 · 留空自动发现", DeskAndroidInput.AddressKeyboard);
+        ((DeskAndroidInput)addressInput).Configure("服务地址", DeskAndroidInput.AddressKeyboard);
+        ((DeskAndroidInput)portInput).Configure("端口", DeskAndroidInput.DigitKeyboard);
+#endif
+        int defaultPort = session.ServerPort();
+        if (defaultPort > 0) { portInput.SetText(Convert.ToString(defaultPort)); }
+        if (IPAddress.ParseIPv4(defaultAddress) <= 0 || defaultPort < 1 || defaultPort > 65535) {
+            this.SetSettingsShown(true);
+        }
+        header = root.Find("desk-header");
+        hostPermission = root.Find("host-permission");
+        hostPermissionNote = (Label)root.Find("host-permission-note");
+        toolsToggle = (Button)root.Find("tools-toggle");
+        pointerTab = (Button)root.Find("pointer-tab");
+        keyboardTab = (Button)root.Find("keyboard-tab");
+        clipboardTab = (Button)root.Find("clipboard-tab");
+        directMode = (Button)root.Find("direct-mode");
+        trackpadMode = (Button)root.Find("trackpad-mode");
+        dragToggle = (Button)root.Find("drag-toggle");
+        tools = root.Find("tools");
+        toolTabs = root.Find("tool-tabs");
+        pointerTools = root.Find("pointer-tools");
+        legacyTools = root.Find("legacy-tools");
+        keyboardTools = root.Find("keyboard-tools");
+        clipboardTools = root.Find("clipboard-tools");
+        clipboardIncoming = root.Find("clipboard-incoming");
+        clipboardSummary = (Label)root.Find("clipboard-summary");
+        pointerHint = (Label)root.Find("pointer-hint");
+        toolsNotice = (Label)root.Find("tools-notice");
+        remoteText = (Input)root.Find("remote-text");
+        remoteText.Submit.Add(this.SendText);
+#if ANDROID
+        ((DeskAndroidInput)remoteText).Configure("编辑要发送的文字", DeskAndroidInput.TextKeyboard);
+#endif
+        image = (DeskRemoteImage)root.Find("remote-image");
+        image.OnRouted(this.HandleImageInput);
+        app.OnWindowBlur(this.CancelPointerInput);
+        devices.Attach(app, root, session);
+        passwordOptions = root.Find("password-options");
+        fixedNew = (DeskCredentialInput)root.Find("fixed-new");
+        fixedRepeat = (DeskCredentialInput)root.Find("fixed-repeat");
+        this.SetShown(root.Find("password-mode"), session.CanHost());
+        this.PasswordOptions(false);
+        return root;
+    }
+
+    private static Control CreateControl(string kind) {
+        if (kind == "Image") { return new DeskRemoteImage(); }
+        if (kind == "Label") { return new Label().SetWrap(true); }
+        if (kind == "Input") {
+#if ANDROID
+            return new DeskAndroidInput();
+#else
+            return new DeskCredentialInput();
+#endif
+        }
+        return ControlFactory.Create(kind);
+    }
+
+    private void PasswordOptions(bool show) {
+        fixedNew.SetText(""); fixedRepeat.SetText("");
+        fixedNew.reveal = false; fixedRepeat.reveal = false;
+        this.SetFeedback((Label)document.Find("fixed-notice"), "");
+        this.SetShown(passwordOptions, show);
+        DeskDesktop.SetText((Button)document.Find("password-mode"), session.FixedPassword() ? "固定密码 · 设置" : "随机密码 · 设置");
+        if (show) { this.SetSettingsShown(false); setup.SmoothScrollTo(0, 0); }
+    }
+
+    private void UpdatePassword(bool random) {
+        if (session.State() != 0 || !passwordOptions.Visible) { return; }
+        string value = random ? "" : fixedNew.GetText();
+        Label hint = (Label)document.Find("fixed-notice");
+        if (!random && !Pairing.FixedDigits(value)) { this.SetFeedback(hint, "固定密码需 12–20 位数字，请避免连续数字和重复数字。"); return; }
+        if (!random && value != fixedRepeat.GetText()) { this.SetFeedback(hint, "两次输入不一致。"); return; }
+        if (!devices.SetFixed(value)) { this.SetFeedback(hint, "设置失败，请检查本机存储或稍后重试。"); return; }
+        this.PasswordOptions(true);
+        this.SetFeedback(hint, random ? "已切换为每次随机生成。" : "已设置固定密码，忘记后可在此重设。");
+    }
+
+    private void SetMode(bool local) {
+        if (devices.Opened() || session.State() != 0) { return; }
+        if (lanMode != local) { this.ClearGuestPassword(); }
+        this.PasswordOptions(false);
+        lanMode = local;
+        this.SetSettingsShown(false);
+        this.SetShown(settingsToggle, !local);
+        this.SetSelected((Button)document.Find("mode-regular"), !local);
+        this.SetSelected((Button)document.Find("mode-lan"), local);
+        this.SetShown(document.Find("lan-fields"), local);
+        this.SetShown(document.Find("home-ip"), local && session.CanHost());
+        if (local && session.CanHost()) { this.ReadIPs(); }
+        this.SetFeedback(lanError, "");
+        DeskDesktop.SetLabel((Label)document.Find("connection-hint"), local ? "双方选择局域网直连，自动发现或填写 IP。" : "请对方开启协助，提供设备 ID 和控制密码。");
+        setup.SmoothScrollTo(0, 0);
+        window.RequestRedraw();
+    }
+
+    private void ReadIPs() {
+        string previous = localIPs.Count == 0 ? "" : localIPs[selectedIP];
+        localIPs.Clear();
+        selectedIP = 0;
+#if WINDOWS || LINUX || MACOS
+        List<string> secondary = new List<string>();
+        try {
+            foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces()) {
+                if (adapter.up) {
+                    string name = adapter.name.ToLower();
+                    bool virtualLink = name.StartsWith("utun") || name == "vethernet (wsl)" || name.Contains("default switch") || (name.StartsWith("veth") && !name.StartsWith("vethernet (")) || name.StartsWith("docker") || name.Contains("virtual") || name.Contains("vmware") || name.Contains("vpn");
+                    foreach (string ip in adapter.ipAddresses) {
+                        if (!LanInvite.Local(ip) || ip == "127.0.0.1" || localIPs.Contains(ip) || secondary.Contains(ip)) { continue; }
+                        if (virtualLink || ip.StartsWith("169.254.")) { secondary.Add(ip); }
+                        else { localIPs.Add(ip); }
+                    }
+                }
+                adapter.Dispose();
+            }
+        } catch (Exception) {}
+        foreach (string ip in secondary) { localIPs.Add(ip); }
+        for (int i = 0; i < localIPs.Count; i++) { if (localIPs[i] == previous) { selectedIP = i; } }
+#endif
+        this.RenderIP("复制 IP");
+    }
+
+    private void RenderIP(string caption) {
+        string value = localIPs.Count == 0 ? "未找到内网地址，请检查网络" : localIPs[selectedIP];
+        this.IPRow("home", value, caption);
+        this.IPRow("invite", value, caption);
+        window.RequestRedraw();
+    }
+
+    private void IPRow(string key, string value, string caption) {
+        DeskDesktop.SetLabel((Label)document.Find(key + "-address"), value);
+        this.SetShown(document.Find(key + "-next"), localIPs.Count > 1);
+        Button copy = (Button)document.Find(key + "-copy");
+        this.SetShown(copy, localIPs.Count > 0);
+        DeskDesktop.SetText(copy, caption);
+    }
+
+    private void NextIP() {
+        if (localIPs.Count > 1) { selectedIP = (selectedIP + 1) % localIPs.Count; this.RenderIP("复制 IP"); }
+    }
+
+    private void CopyIP() {
+        if (lanMode && localIPs.Count > 0) {
+            this.RenderIP(Clipboard.SetText(localIPs[selectedIP]) ? "已复制" : "复制失败");
+        }
+    }
+
+    private void StartHost() { this.Start(true); }
+    private void StartGuest() { this.Start(false); }
+
+    private void FieldError(Input field, Label error, string text) {
+        this.SetFeedback(error, text);
+        if (!DeskDesktop.MobileDevice()) { field.Focus(); }
+        window.RequestRedraw();
+    }
+
+    private bool CheckInvite(string code) {
+        if (DeskDesktop.HasLength(code, DeskDesktop.InviteLength)) {
+            return true;
+        }
+        this.FieldError(inviteInput, inviteError, "请输入 8 位数字");
+        return false;
+    }
+
+    private void NextCredential() {
+        if (this.CheckInvite(DeskCredentialInput.Normalize(inviteInput.GetText()))) { passwordInput.Focus(); }
+    }
+
+    private void NextServerField() {
+        if (addressInput.GetText().Contains(":")) { this.FinishSettings(); }
+        else { portInput.Focus(); }
+    }
+
+    private bool CheckServer(out string address, out int port) {
+        address = addressInput.GetText().Trim();
+        port = 0;
+        string portText = portInput.GetText().Trim();
+        int colon = address.IndexOf(":");
+        if (colon >= 0) {
+            portText = address.Substring(colon + 1).Trim();
+            address = address.Substring(0, colon).Trim();
+            addressInput.SetText(address);
+            portInput.SetText(portText);
+        }
+        if (IPAddress.ParseIPv4(address) <= 0) {
+            this.SetSettingsShown(true);
+            this.FieldError(addressInput, serverError, "请填写配对服务器的 IPv4 地址。");
+            return false;
+        }
+        if (!int.TryParse(portText, out port) || port < 1 || port > 65535) {
+            this.SetSettingsShown(true);
+            this.FieldError(portInput, serverError, "端口应为 1 到 65535 之间的数字。");
+            return false;
+        }
+        devices.SetServiceAddress(address, port);
+        this.SetFeedback(serverError, "");
+        return true;
+    }
+
+    private void FinishSettings() {
+        string address = "";
+        int port = 0;
+        if (this.CheckServer(out address, out port)) {
+            this.SetSettingsShown(false);
+            settingsToggle.Focus();
+        }
+    }
+
+    private void CopyLocal() {
+        string id = devices.LocalNumber();
+        if (id == "" || session.State() != 0) { return; }
+        notice = Clipboard.SetText(id) ? "已复制本机设备 ID。" : "复制失败，请重试。";
+        this.Refresh();
+    }
+
+    private void Start(bool host, bool quick = false) {
+        if (devices.Opened() || session.State() != 0 || (host && !session.CanHost())) { return; }
+        string address = "";
+        int port = 0;
+        if (lanMode) {
+            address = host ? "" : lanAddress.GetText().Trim();
+            if (address != "" && !LanInvite.Local(address)) {
+                this.FieldError(lanAddress, lanError, "请填内网 IPv4 地址，或留空自动发现。"); return;
+            }
+            if (host) { this.ReadIPs(); }
+        } else if (!this.CheckServer(out address, out port)) { return; }
+        string code = host ? "" : DeskCredentialInput.Normalize(inviteInput.GetText());
+        if (!host && !this.CheckInvite(code)) { return; }
+        string password = host ? "" : DeskCredentialInput.Normalize(passwordInput.GetText());
+        if (!host && !Pairing.PasswordValid(password)) {
+            this.FieldError(passwordInput, passwordError, "请填 6 位随机密码或 12–20 位固定密码");
+            return;
+        }
+        notice = "";
+        this.SetFeedback(inviteError, "");
+        this.SetFeedback(passwordError, "");
+        if (serverSettings.Visible) { this.SetSettingsShown(false); }
+        this.PasswordOptions(false);
+        this.ClearGuestPassword();
+        session.Start(host, code, password, address, port, lanMode, quick, host ? "" : reconnectId);
+        this.Refresh();
+    }
+
+    private void ClearGuestPassword() {
+#if ANDROID
+        ((DeskAndroidInput)passwordInput).DiscardEdit();
+#endif
+        passwordInput.reveal = false;
+        passwordInput.SetText("");
+    }
+
+    private void ToggleSettings() {
+        if (serverSettings.Visible) { this.FinishSettings(); }
+        else { this.SetSettingsShown(true); }
+    }
+
+    private void SetSettingsShown(bool shown) {
+        serverSettings.Visible = shown;
+        if (shown && setup.bh > 0) { setup.SmoothScrollTo(0, 0); }
+        DeskDesktop.SetText(settingsToggle, shown ? "完成设置" : "服务器设置");
+        window.RequestRedraw();
+    }
+
+    private void ToggleTheme() {
+        bool dark = !window.HostIsDark();
+        if (!window.Skin.UseSkin(dark ? "obsidian" : Skin.DefaultName())) {
+            window.ApplyTheme(new Theme(dark), dark);
+        }
+        this.UpdateThemeLabel();
+    }
+
+    private void UpdateThemeLabel() {
+        bool dark = window.HostIsDark();
+        theme.Icon = dark ? "sun" : "moon";
+        DeskDesktop.SetText(theme, dark ? "浅色模式" : "深色模式");
+    }
+
+    private void Approve() {
+        if (session.State() != DeskDesktop.Confirmation || !session.Host()) { return; }
+        notice = "";
+        session.Approve();
+        this.Refresh();
+    }
+
+    private void ToggleControl() {
+        if (session.State() != DeskDesktop.Connected || !session.Host() || !session.CanControl()) { return; }
+        notice = "";
+        session.ToggleControl();
+        this.Refresh();
+    }
+
+    private void Stop() {
+        notice = "";
+        this.ClearGuestPassword();
+        session.Stop();
+        this.Refresh();
+    }
+
+    private static bool HasLength(string digits, int length) {
+        return digits != null && digits.Length == length;
+    }
+
+    private void PasteCredential(bool password) {
+        if (session.State() != 0) { return; }
+        string raw = Clipboard.GetText();
+        string digits = DeskCredentialInput.Normalize(raw);
+        int length = password ? DeskDesktop.PasswordLength : DeskDesktop.InviteLength;
+        DeskCredentialInput field = password ? passwordInput : inviteInput;
+        Label error = password ? passwordError : inviteError;
+        if (raw == null || raw == "") {
+            this.FieldError(field, error, "剪贴板没有文本");
+        } else if (password ? !Pairing.PasswordValid(digits) : !DeskDesktop.HasLength(digits, length)) {
+            this.FieldError(field, error, password ? "请复制完整控制密码" : "请复制 8 位数字");
+        } else {
+            if (password) { passwordInput.reveal = false; }
+            field.SetText(digits);
+            this.SetFeedback(error, "");
+            if (!password && !DeskDesktop.MobileDevice()) { passwordInput.Focus(); }
+            window.RequestRedraw();
+        }
+    }
+
+    private bool CanUseInvitation() {
+        return session.State() == DeskDesktop.Waiting && session.Host() && session.InviteReady();
+    }
+
+    private void CopyCredential(bool password) {
+        if (!this.CanUseInvitation()) { return; }
+        string digits = password ? session.Password() : session.Code();
+        if (!DeskDesktop.HasLength(digits, password ? DeskDesktop.PasswordLength : DeskDesktop.InviteLength)) { return; }
+#if ANDROID
+        bool copied = password ? DeskAndroidInput.CopySensitive(digits) : Clipboard.SetText(digits);
+#else
+        bool copied = Clipboard.SetText(digits);
+#endif
+        notice = copied ? (password ? "已复制控制密码。" : "已复制设备 ID。") : "复制失败，请重试。";
+        this.Refresh();
+    }
+
+    private void ToggleHostPassword() {
+        if (!this.CanUseInvitation()) { return; }
+        showHostPassword = !showHostPassword;
+        this.Refresh();
+    }
+
+    private void Rotate() {
+        if (!this.CanUseInvitation()) { return; }
+        showHostPassword = false;
+        notice = "";
+        session.Rotate();
+        this.Refresh();
+    }
+
+    private bool MayControl() {
+        return session.State() == DeskDesktop.Connected && !session.Host() && session.Control();
+    }
+
+    private bool MayUseInputTools() { return this.MayControl() && session.ToolsReady(); }
+
+    private bool MayUseClipboard() { return session.State() == DeskDesktop.Connected && session.ToolsReady(); }
+
+    private void ToggleClickMode() {
+        if (!this.MayControl() || session.ToolsReady()) { return; }
+        rightMode = !rightMode;
+        this.Refresh();
+    }
+
+    private void ToggleTools() {
+        if (!this.MayControl() && !this.MayUseClipboard()) { return; }
+        this.FlushTap();
+        toolsOpen = !toolsOpen;
+        if (!toolsOpen) {
+            this.ClearRemoteText();
+            this.CancelPointerInput();
+            toolFeedback = "";
+        } else if (this.MayUseClipboard() && (!this.MayUseInputTools() || session.IncomingClipboard() != "")) {
+            toolPanel = "clipboard";
+        }
+        this.Refresh();
+    }
+
+    private void SelectTool(string panel) {
+        if (!this.MayUseInputTools()) { return; }
+        string next = panel == "keyboard" && toolPanel == "keyboard" ? "pointer" : panel;
+        if (next == toolPanel) { return; }
+        if (toolPanel == "keyboard") { this.ClearRemoteText(); }
+        this.CancelPointerInput();
+        toolPanel = next;
+        toolFeedback = "";
+        this.Refresh();
+    }
+
+    private void SelectPointerMode(string mode) {
+        if (!this.MayUseInputTools() || trackpad == (mode == "trackpad")) { return; }
+        this.CancelPointerInput();
+        trackpad = mode == "trackpad";
+        toolFeedback = "";
+        this.Refresh();
+    }
+
+    private void ClearRemoteText() {
+        if (remoteText == null) { return; }
+#if ANDROID
+        ((DeskAndroidInput)remoteText).DiscardEdit();
+#endif
+        if (window.FocusedControl() == remoteText) {
+            remoteText.Blur();
+            window.DismissKeyboard();
+        }
+        if (remoteText.GetText() != "") { remoteText.SetText(""); }
+        window.RequestRedraw();
+    }
+
+    private void CancelPointerInput() {
+#if ANDROID
+        twoFingers = false;
+#endif
+        if (window.GetCapturedPointer() == image) { window.ReleasePointerCapture(); }
+        pressActive = false;
+        pressMoved = false;
+        heldRight = false;
+        holdDeadline = 0;
+        tapDeadline = 0;
+        dragArmed = false;
+        wheelRemainder = 0;
+        highSurrogate = 0;
+    }
+
+    private void ResetRemoteInput() {
+        this.ClearRemoteText();
+        this.CancelPointerInput();
+        trackpad = DeskDesktop.MobileDevice();
+        rightMode = false;
+        pointerX = DeskDesktop.PointerCenter;
+        pointerY = DeskDesktop.PointerCenter;
+        toolPanel = "pointer";
+    }
+
+    private void ReportTool(bool ok, string success = "") {
+        string status = session.ToolStatus();
+        if (ok && success == "" && toolFeedback == "") { return; }
+        observedToolStatus = status ?? "";
+        toolFeedback = ok ? success : (observedToolStatus == "" ? "操作未发送，请重试。" : observedToolStatus);
+        this.SetFeedback(toolsNotice, toolFeedback);
+    }
+
+    private void SendKey(string value) {
+        int key = 0;
+        if (!this.MayUseInputTools() || !int.TryParse(value, out key)) { return; }
+        this.FlushTap();
+        this.ReportTool(session.Key(key));
+    }
+
+    private void SendText() {
+        if (!this.MayUseInputTools()) { return; }
+        if ((Ime.Composing() ?? "") != "") { return; }
+        string text = remoteText.GetText();
+        if (text == null || text == "") {
+            toolFeedback = "请输入要发送的文字。";
+            this.SetFeedback(toolsNotice, toolFeedback);
+            return;
+        }
+        if (Encoding.GetByteCount(text) > DeskDesktop.TextBytes || text.Contains("\r") || text.Contains("\n")) {
+            toolFeedback = "请输入不超过 1000 UTF-8 字节的单行文字。";
+            this.SetFeedback(toolsNotice, toolFeedback);
+            return;
+        }
+        this.FlushTap();
+        bool sent = session.TypeText(text);
+        this.ReportTool(sent, "文字已提交发送。");
+        if (sent) { this.ClearRemoteText(); }
+    }
+
+    private void ChooseFile(bool paste, bool accept) {
+#if WINDOWS || MACOS || (LINUX && !ANDROID)
+        int serial = session.FileSession();
+        if (choosing || serial == 0 || (accept ? session.FileOffer() == 0 : session.FileBusy())) { return; }
+        filePath = ""; fileHint = ""; fileSession = serial;
+        if (paste) {
+            try { filePath = DeskFileClipboard.Read(); } catch (Exception) { filePath = ""; }
+            if (filePath == "") { fileHint = "请先复制一个本地文件，或点击选择文件。"; }
+            return;
+        }
+        dialogSession = serial;
+        dialogOffer = session.FileOffer();
+        choosing = true;
+        FileDialogOptions options = new FileDialogOptions();
+        options.Owner = window.WindowHandle();
+        if (accept) {
+            options.Title = "接收可信文件 · 请另存为新文件";
+            options.DefaultName = "ZanDesk-" + session.FileName();
+            FileDialog.SaveFile(options, this.FileChosen);
+        } else {
+            options.Title = "选择要发送的文件 · 最大 64 MiB";
+            FileDialog.OpenFile(options, this.FileChosen);
+        }
+#endif
+    }
+#if WINDOWS || MACOS || (LINUX && !ANDROID)
+    private void FileChosen(FileDialogResult choice) {
+        choosing = false;
+        if (closing || dialogSession != session.FileSession()) { return; }
+        if (!choice.Ok) { if (!choice.Canceled) { fileHint = "未能打开文件选择器。"; } return; }
+        if (dialogOffer > 0) { session.AcceptFile(dialogSession, dialogOffer, choice.Path); }
+        else if (!session.FileBusy()) { filePath = choice.Path; fileSession = dialogSession; }
+    }
+#endif
+    private void SendFile() {
+        if (filePath == "" || session.FileBusy()) { return; }
+        fileHint = session.SendFile(fileSession, filePath) ? "" : "请选择可读取的单个本地文件，大小 1 字节到 64 MiB。";
+        filePath = "";
+    }
+    private void CancelFile() {
+        filePath = ""; fileHint = "";
+        session.CancelFile();
+    }
+    private void RefreshFiles(bool visible, bool control) {
+        if (!visible || control || fileSession != session.FileSession() || session.FileBusy()) { filePath = ""; fileHint = ""; }
+        bool enabled = visible && session.FileSession() > 0;
+        this.SetShown(document.Find("file-tools"), enabled || (visible && control && !DeskDesktop.MobileDevice()));
+        if (!visible) { return; }
+        bool picking = enabled && filePath == "" && !session.FileBusy();
+        this.SetShown(document.Find("file-paste"), picking);
+        this.SetShown(document.Find("file-pick"), picking);
+        this.SetShown(document.Find("file-send"), enabled && filePath != "");
+        this.SetShown(document.Find("file-accept"), enabled && session.FileOffer() > 0);
+        this.SetShown(document.Find("file-cancel"), enabled && !picking);
+        string info = filePath != "" ? "即将发送 · " + filePath : (fileHint != "" ? fileHint : session.FileStatus());
+        if (control) { info = "传文件前请先撤销键鼠权限。"; }
+        DeskDesktop.SetLabel((Label)document.Find("file-info"), info == "" ? "单个文件 · 最大 64 MiB，接收方确认后传输。" : info);
+    }
+
+    private void SendClipboard() {
+        if (!this.MayUseClipboard()) { return; }
+#if ANDROID
+        string text = DeskAndroidInput.ReadClipboard();
+#else
+        string text = Clipboard.GetText();
+#endif
+        if (text == null || text == "") {
+            toolFeedback = "未读到本机剪贴板的纯文本。";
+        } else if (Encoding.GetByteCount(text) > DeskDesktop.ClipboardBytes) {
+            toolFeedback = "本机剪贴板文本超过 32 KiB。";
+        } else if (this.MayUseClipboard()) {
+            this.ReportTool(session.SendClipboard(text), "剪贴板文本已提交发送。");
+        }
+        this.Refresh();
+    }
+
+    private void IncomingClipboardAction(string action) {
+        if (!this.MayUseClipboard()) { return; }
+        string text = session.IncomingClipboard();
+        if (text == null || text == "") { this.Refresh(); return; }
+        if (action == "copy") {
+#if ANDROID
+            bool copied = DeskAndroidInput.WriteClipboard(text);
+#else
+            bool copied = Clipboard.SetText(text);
+#endif
+            toolFeedback = copied ? "已复制到本机剪贴板。" : "复制失败，请重试。";
+            if (!copied) { this.Refresh(); return; }
+        } else {
+            toolFeedback = "已忽略对方的剪贴板文本。";
+        }
+        if (text == session.IncomingClipboard()) { session.DismissClipboard(); }
+        this.Refresh();
+    }
+
+    private void PointAt(int x, int y) {
+        pointerX = x;
+        pointerY = y;
+        image.SetPointer(true, x, y);
+    }
+
+    private void FlushTap() {
+        if (tapDeadline == 0) { return; }
+        tapDeadline = 0;
+        if (this.MayUseInputTools()) { session.Click(tapX, tapY, false); }
+    }
+
+    private void TapAt(int localX, int localY) {
+        long now = (long)Environment.TickCount64;
+        int slop = window.HostScale(12);
+        if (tapDeadline != 0 && now <= tapDeadline && Math.Abs(localX - tapLocalX) <= slop && Math.Abs(localY - tapLocalY) <= slop) {
+            tapDeadline = 0;
+            this.ReportTool(session.DoubleClick(pointerX, pointerY));
+            return;
+        }
+        this.FlushTap();
+        tapDeadline = now + DeskDesktop.DoubleTapMs;
+        tapX = pointerX;
+        tapY = pointerY;
+        tapLocalX = localX;
+        tapLocalY = localY;
+    }
+
+    private void PointerCommand(string command) {
+        if (!this.MayUseInputTools() || !image.HasFrame()) { return; }
+        this.FlushTap();
+        if (command == "drag") {
+            if (dragArmed) {
+                dragArmed = false;
+                if (dragX != pointerX || dragY != pointerY) {
+                    this.ReportTool(session.Drag(dragX, dragY, pointerX, pointerY));
+                }
+            } else {
+                dragArmed = true;
+                dragX = pointerX;
+                dragY = pointerY;
+            }
+            this.Refresh();
+        } else if (dragArmed) {
+            return;
+        } else if (command == "left" || command == "right") {
+            session.Click(pointerX, pointerY, command == "right");
+        } else if (command == "double") {
+            this.ReportTool(session.DoubleClick(pointerX, pointerY));
+        } else if (command == "up" || command == "down") {
+            this.ReportTool(session.Scroll(pointerX, pointerY, command == "up" ? 1 : -1));
+        }
+    }
+
+    private void StartImagePress(RoutedEventArgs e) {
+        if (e.button != 0) { return; }
+        int x = 0;
+        int y = 0;
+        if (!trackpad && !image.Normalize(e.x, e.y, out x, out y)) { return; }
+        if (!trackpad) { this.PointAt(x, y); }
+        startX = pointerX;
+        startY = pointerY;
+        pressX = e.x;
+        pressY = e.y;
+        lastX = e.x;
+        lastY = e.y;
+        pressMoved = false;
+        heldRight = false;
+        pressActive = true;
+        if (DeskDesktop.MobileDevice() || e.IsTouch()) {
+            holdDeadline = (long)Environment.TickCount64 + DeskDesktop.LongPressMs;
+        }
+        window.CapturePointer(image, true);
+    }
+
+    private void MoveImagePress(RoutedEventArgs e) {
+        // 原生窗口用这个坐标清理悬停，真实拖出窗口的坐标仍可用于拖动。
+        if (!pressActive || heldRight || (e.x == -10000 && e.y == -10000)) { return; }
+        int slop = window.HostScale(5);
+        if (!pressMoved && Math.Abs(e.x - pressX) < slop && Math.Abs(e.y - pressY) < slop) { return; }
+        if (!pressMoved) { this.FlushTap(); }
+        pressMoved = true;
+        int x = pointerX;
+        int y = pointerY;
+        if (trackpad) {
+            image.OffsetPointer(e.x - lastX, e.y - lastY, ref x, ref y);
+        } else {
+            image.Normalize(e.x, e.y, out x, out y, true);
+        }
+        lastX = e.x;
+        lastY = e.y;
+        if (x == pointerX && y == pointerY) { return; }
+        this.PointAt(x, y);
+        if (trackpad && !dragArmed) { this.ReportTool(session.Move(x, y)); }
+    }
+
+    private void HandleImageInput(Control sender, RoutedEventArgs e) {
+        if (!this.MayControl() || !image.HasFrame()) { return; }
+        string kind = e.eventName;
+        if (!session.ToolsReady()) {
+            if (kind != "Click" && kind != "RightClick") { return; }
+            int x = 0;
+            int y = 0;
+            if (image.Normalize(e.x, e.y, out x, out y)) {
+                session.Click(x, y, kind == "RightClick" || rightMode);
+                e.Handle();
+            }
+            return;
+        }
+        if (kind == "KeyDown" || kind == "TextInput") {
+            if (!image.HasFocus() || !this.MayUseInputTools()) { return; }
+#if MACOS || IOS
+            bool apple = true;
+#else
+            bool apple = false;
+#endif
+            if (kind == "TextInput") {
+                int point = e.keyCode;
+                // WM_CHAR can split a supplementary character across two UTF-16 events.
+                int high = highSurrogate;
+                highSurrogate = 0;
+                if (point >= 0xD800 && point <= 0xDBFF) { highSurrogate = point; e.Handle(); return; }
+                if (high != 0 && point >= 0xDC00 && point <= 0xDFFF) {
+                    point = 0x10000 + (high - 0xD800) * 1024 + (point - 0xDC00);
+                }
+                string text = AssistTools.Committed(point, e.modifiers, apple);
+                if (text != "") { this.FlushTap(); this.ReportTool(session.TypeText(text)); e.Handle(); }
+            } else {
+                highSurrogate = 0;
+                int key = AssistTools.PhysicalKey(e.keyCode, e.modifiers, apple, (Ime.Composing() ?? "") != "");
+                if (key != 0) { this.FlushTap(); this.ReportTool(session.Key(key)); e.Handle(); }
+            }
+            return;
+        }
+#if ANDROID
+        // Game touch mode emits a synthetic up before reporting two-finger centroids.
+        // Consume it so a scroll never starts with a remote click.
+        int flag = Platform.Loop().EventFlag();
+        if (kind == "PointerDown" || kind == "PointerUp") { twoFingers = false; }
+        if (kind == "PointerUp" && flag == 1) { e.Handle(); }
+        if (kind == "PointerMove" && flag == 2) {
+            holdDeadline = 0;
+            tapDeadline = 0;
+            if (!twoFingers) { scrollOrigin = e.y; twoFingers = true; }
+            int step = Math.Max(1, window.HostScale(32));
+            int lines = (e.y - scrollOrigin) / step;
+            if (lines != 0 && !dragArmed) {
+                scrollOrigin += lines * step;
+                this.ReportTool(session.Scroll(pointerX, pointerY, Math.Max(-5, Math.Min(5, lines))));
+            }
+            e.Handle(); return;
+        }
+        if (kind == "Wheel" && (e.modifiers & 1) != 0) { e.Handle(); return; }
+#elif IOS
+        // UIKit projects vertical touch movement as a wheel event, including inertia after release.
+        if (kind == "Wheel") {
+            if (pressActive) { this.MoveImagePress(e); }
+            e.Handle(); return;
+        }
+#endif
+        if (kind == "PointerDown") {
+            highSurrogate = 0;
+            image.Focus();
+#if WINDOWS || MACOS
+            Ime.SetCaret(e.x, e.y);
+#endif
+            this.StartImagePress(e);
+        } else if (kind == "PointerMove") {
+            this.MoveImagePress(e);
+        } else if (kind == "PointerUp" && e.button == 0 && pressActive) {
+#if WINDOWS
+            // Windows can coalesce moves. Include the real mouse release position before deciding it was a click.
+            if (!e.IsTouch()) { this.MoveImagePress(e); }
+#endif
+            pressActive = false;
+            holdDeadline = 0;
+            if (window.GetCapturedPointer() == image) { window.ReleasePointerCapture(); }
+            if (heldRight || pressMoved) {
+                // 触屏另有起止按钮。系统多指切换可能投递一个合成抬起。
+                if (pressMoved && !trackpad && !dragArmed && !DeskDesktop.MobileDevice() && !e.IsTouch()
+                        && (startX != pointerX || startY != pointerY)) {
+                    this.ReportTool(session.Drag(startX, startY, pointerX, pointerY));
+                }
+                e.Handle();
+            }
+        } else if (kind == "PointerCancel") {
+            this.CancelPointerInput();
+            this.Refresh();
+        } else if (kind == "Click" || kind == "RightClick" || kind == "Wheel") {
+            if (dragArmed && kind == "Wheel") { e.Handle(); return; }
+            int x = 0;
+            int y = 0;
+            if (!trackpad && !image.Normalize(e.x, e.y, out x, out y)) { return; }
+            if (!trackpad) { this.PointAt(x, y); }
+            if (!dragArmed) {
+                if (kind == "Click") {
+                    this.TapAt(e.x, e.y);
+                } else {
+                    this.FlushTap();
+                    if (kind == "Wheel") {
+                        int delta = wheelRemainder + e.delta;
+                        int steps = Math.Max(-5, Math.Min(5, delta / 120));
+                        wheelRemainder = delta % 120;
+                        if (steps != 0) { this.ReportTool(session.Scroll(pointerX, pointerY, steps)); }
+                    } else {
+                        session.Click(pointerX, pointerY, true);
+                    }
+                }
+            }
+            e.Handle();
+        }
+    }
+
+    public static bool MobileDevice() {
+#if ANDROID
+        return true;
+#elif IOS
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    private void RefreshTools(bool connected, bool host, bool control) {
+        bool ready = connected && session.ToolsReady();
+        bool enhanced = ready && !host && control;
+        bool legacy = connected && !ready && !host && control;
+        if (advancedInput != enhanced) {
+            advancedInput = enhanced;
+            this.ResetRemoteInput();
+            toolFeedback = "";
+            if (DeskDesktop.MobileDevice()) { window.SetTouchInputMode(enhanced ? 1 : 0); }
+        }
+        if (!control) { rightMode = false; }
+        if (!connected) { return; }
+        string status = ready ? (session.ToolStatus() ?? "") : "";
+        if (status != observedToolStatus) {
+            observedToolStatus = status;
+            if (status != "") { toolFeedback = status; }
+        }
+        string incoming = ready ? session.IncomingClipboard() : "";
+        bool pending = incoming != null && incoming != "";
+        string size = pending ? Convert.ToString(Encoding.GetByteCount(incoming)) + " 字节" : "";
+        string clipboardLabel = pending ? "剪贴板 · " + size : "剪贴板";
+        string panel = enhanced ? toolPanel : "clipboard";
+        this.SetShown(hostPermission, host);
+        this.SetShown(toggleControl, host && session.CanControl() && !session.FileBusy());
+        this.SetShown(toolsToggle, ready || legacy);
+        this.SetShown(tools, toolsOpen && (ready || legacy));
+        this.SetShown(toolTabs, enhanced);
+        this.SetShown(pointerTools, enhanced && panel == "pointer");
+        this.SetShown(legacyTools, legacy);
+        this.SetShown(keyboardTools, enhanced && panel == "keyboard");
+        this.SetShown(clipboardTools, ready && panel == "clipboard");
+        this.SetShown(clipboardIncoming, pending);
+        this.RefreshFiles(ready && panel == "clipboard" && toolsOpen, control);
+        if (session.FileOffer() > 0) { pending = true; clipboardLabel = "收到文件"; }
+        DeskDesktop.SetText(toolsToggle, toolsOpen ? "收起工具" : (pending ? clipboardLabel : "展开工具"));
+        DeskDesktop.SetText(clipboardTab, clipboardLabel);
+        DeskDesktop.SetText(keyboardTab, panel == "keyboard" ? "关闭键盘" : "键盘");
+        DeskDesktop.SetText(clickMode, rightMode ? "切换为单击" : "切换为右击");
+        DeskDesktop.SetText(toggleControl, ready ? (control ? "撤销键鼠权限" : "授权键鼠操作")
+            : (control ? "撤销鼠标权限" : "授权鼠标操作"));
+        DeskDesktop.SetText(dragToggle, dragArmed ? "结束拖动" : "开始拖动");
+        this.SetSelected(pointerTab, panel == "pointer");
+        this.SetSelected(keyboardTab, panel == "keyboard");
+        this.SetSelected(clipboardTab, panel == "clipboard");
+        this.SetSelected(directMode, !trackpad);
+        this.SetSelected(trackpadMode, trackpad);
+        this.SetSelected(dragToggle, dragArmed);
+        DeskDesktop.SetLabel(viewerHint, (lanMode ? "局域网 · " : (session.Relayed() ? "加密中继 · " : "")) + (host ? "正在共享屏幕" : (!control ? "仅观看 · 键鼠未授权"
+            : (legacy ? (rightMode ? "鼠标已授权 · 右击" : "鼠标已授权 · 单击") : (trackpad ? "触控板" : "直接点按")))));
+        DeskDesktop.SetLabel(hostPermissionNote, control
+            ? (ready ? "对方已获键鼠操作权限。" : "对方已获鼠标单击和右击权限。")
+            : "对方目前只能观看屏幕。");
+        DeskDesktop.SetLabel(clipboardSummary, pending ? "收到对方文本（" + size + "）" : "");
+#if ANDROID
+        string touchHint = "滑动移动指针，长按右击，双指滚动。";
+#else
+        string touchHint = DeskDesktop.MobileDevice() ? "滑动移动指针，轻点单击，长按右击。" : "按住左键滑动指针，单击或双击操作。";
+#endif
+        DeskDesktop.SetLabel(pointerHint, dragArmed ? "移动指针到目标后，点「结束拖动」。"
+            : (trackpad ? touchHint : "点按定位，双击打开，触屏长按右击。"));
+        this.SetFeedback(toolsNotice, toolFeedback);
+    }
+
+    private void Refresh() {
+        int state = session.State();
+        bool idle = state == 0;
+        bool host = !idle && session.Host();
+        bool waiting = state == DeskDesktop.Waiting;
+        bool confirm = state == DeskDesktop.Confirmation;
+        bool connected = state == DeskDesktop.Connected;
+        bool remoteView = connected && !host;
+        bool control = connected && session.Control();
+        if (state != previousState) {
+            notice = "";
+            if (idle) { setup.SmoothScrollTo(0, 0); }
+            this.ClearGuestPassword();
+            if (previousState == DeskDesktop.Connected) {
+                filePath = ""; fileHint = "";
+                this.ResetRemoteInput();
+                session.DismissClipboard();
+                toolsOpen = false;
+                toolFeedback = "";
+                observedToolStatus = "";
+            }
+            previousState = state;
+            document.SwitchClass("desk-live", connected);
+            window.RequestRedraw();
+        }
+        string message = session.Status();
+        string code = "";
+        string password = "";
+        if (waiting && host && session.InviteReady()) {
+            code = session.Code();
+            password = session.Password();
+        }
+        bool ready = DeskDesktop.HasLength(code, DeskDesktop.InviteLength)
+            && (session.FixedPassword() || DeskDesktop.HasLength(password, DeskDesktop.PasswordLength));
+        this.SetShown(revealPassword, !session.FixedPassword());
+        this.SetShown(document.Find("copy-password"), !session.FixedPassword());
+        this.SetShown(document.Find("quick-share"), idle && session.FixedPassword() && session.CanControl() && devices.LocalNumber() != "");
+        if (!ready) { showHostPassword = false; }
+
+        this.SetShown(header, !connected);
+        this.SetShown(settingsToggle, idle && !devices.Opened() && !lanMode);
+        this.SetShown(setup, idle && !devices.Opened());
+        this.SetShown(active, !idle && !connected);
+        this.SetShown(viewer, connected);
+        this.SetShown(image, remoteView);
+        this.SetShown(invitation, ready);
+        this.SetShown(document.Find("invite-ip"), lanMode && host && waiting);
+        this.SetShown(rotate, ready && !session.FixedPassword());
+        this.SetShown(approve, confirm && host);
+        this.RefreshTools(connected, host, control);
+        image.SetControllable(remoteView && control);
+        image.SetPointer(advancedInput, pointerX, pointerY);
+        if (idle) {
+            this.SetFeedback(setupNotice, notice != "" ? notice : (message != initialStatus ? message : ""));
+        } else if (!connected) {
+            string heading = host
+                ? (confirm ? "对方请求查看你的屏幕" : (ready ? "等待对方连接" : (session.Paired() ? "正在建立安全连接" : "正在创建共享邀请")))
+                : (confirm ? "等待对方同意" : "正在连接设备");
+            string detail = host ? (confirm ? "请核实对方身份，关闭私密内容。同意后，对方能看到整个主屏幕，暂时无法操作鼠标和键盘。"
+                : (ready ? "请将设备 ID 和控制密码分别告诉信任的人。5 分钟内有效，查看屏幕需你确认。" : message))
+                : (confirm ? "请提醒对方点击「同意查看屏幕」。" : message);
+            if (session.Relayed() && confirm && host) { detail = "本次使用加密中继。" + detail; }
+            if (lanMode) {
+                heading = "局域网直连 · " + heading;
+                if (ready) { detail = "邀请 5 分钟内有效。请让对方也选择局域网直连，自动发现失败时可填写下方 IP。"; }
+            }
+#if MACOS
+            if (host && ready && !session.CanControl()) { detail += " 需要键鼠控制时，请先在系统设置中允许辅助功能并重新邀请。"; }
+#endif
+            DeskDesktop.SetLabel(activeTitle, heading);
+            this.SetFeedback(activeDetail, detail);
+            if (session.Paired() && !ready) { notice = ""; }
+            string feedback = notice;
+            if (ready && session.Quick()) {
+                this.SetFeedback(activeDetail, "本次已授权直接控制。5 分钟内，首位通过固定密码验证的人可查看屏幕并操作键鼠。可随时取消。");
+            } else if (ready && session.FixedPassword()) { this.SetFeedback(activeDetail, detail + " 请使用已设置的固定密码。"); }
+            if (ready && feedback == "" && message != null && message.Contains("验证失败")) {
+                feedback = message;
+            }
+            this.SetFeedback(activeNotice, feedback);
+            DeskDesktop.SetText(stop, confirm && host ? "拒绝请求" : (host ? "取消邀请" : "取消连接"));
+            DeskDesktop.SetText(revealPassword, showHostPassword ? "隐藏" : "显示");
+        }
+        DeskDesktop.SetLabel(inviteCode, ready ? code.Substring(0, 4) + " " + code.Substring(4, 4) : "");
+        DeskDesktop.SetLabel(hostPassword, !ready ? "" : (session.FixedPassword() ? "已设固定密码" : (showHostPassword ? password : "••••••")));
+        ImageBuffer frame = session.TakeImage();
+        if (frame != null) {
+            try {
+                if (remoteView) { image.Publish(frame); }
+            } finally {
+                frame.Dispose();
+            }
+        }
+        if (!remoteView) { image.ClearFrame(); }
+    }
+
+    private void Close() {
+        if (closing) { return; }
+        closing = true;
+        try {
+            session.Stop();
+        } finally {
+            if (image != null) {
+                image.ClearFrame();
+                image.OnRouted(null);
+            }
+            if (passwordInput != null) { this.ClearGuestPassword(); }
+            this.ClearRemoteText();
+            devices.Close();
+            if (document != null) {
+                DeskDesktop.UnwireControls(document);
+                document = null;
+            }
+#if ANDROID
+            DeskAndroidInput.Close();
+#endif
+        }
+    }
+
+    private static void UnwireControls(Control root) {
+        if (root is Button) { ((Button)root).Click.Clear(); }
+        if (root is Input) {
+            ((Input)root).Submit.Clear();
+            ((Input)root).Change.Clear();
+        }
+        foreach (Control child in root.Children) { DeskDesktop.UnwireControls(child); }
+    }
+
+    private void SetShown(Control control, bool shown) {
+        if (control.Visible == shown) { return; }
+        control.Visible = shown;
+        window.RequestRedraw();
+    }
+
+    private void SetSelected(Button button, bool selected) {
+        if (button.HasClass("desk-selected") == selected) { return; }
+        button.SwitchClass("desk-selected", selected);
+        window.RequestRedraw();
+    }
+
+    private void SetFeedback(Label label, string value) {
+        this.SetShown(label, value != null && value != "");
+        DeskDesktop.SetLabel(label, value);
+    }
+
+    private static void SetLabel(Label label, string value) {
+        if (label.GetText() == value) { return; }
+        label.Text.Set(value);
+        label.Invalidate();
+        label.RequestRedraw();
+    }
+
+    private static void SetText(Button button, string value) {
+        if (button.Label() == value) { return; }
+        button.SetText(value);
+        button.RequestRedraw();
+    }
+
+}
+
+public class DeskCredentialInput : Input {
+    public static string Normalize(string value) {
+        if (value == null || value.Length > 128) { return null; }
+        string digits = value.Replace(" ", "").Replace("-", "").Replace("\t", "")
+            .Replace("\r", "").Replace("\n", "").Replace(" ", "").Replace("‑", "");
+        for (int i = 0; i < digits.Length; i += 1) {
+            int c = digits[i] & 255;
+            if (c < '0' || c > '9') { return null; }
+        }
+        return digits;
+    }
+
+    public override void OnKeyAction(KeyActionArgs e) {
+        if (password && (e.Name == "text.Copy" || e.Name == "text.Cut")) {
+            e.Handle();
+            return;
+        }
+        base.OnKeyAction(e);
+    }
+
+    protected override int InterceptKeyEvent(App app, int kind, int code, int mods) {
+        // 拦住未经过键位表的复制和剪切快捷键。
+        if (password && kind == 4 && (((mods & KeyStroke.Ctrl) != 0 && (code == 67 || code == 88 || code == 45))
+                || ((mods & KeyStroke.Shift) != 0 && code == 46))) { return 1; }
+        return base.InterceptKeyEvent(app, kind, code, mods);
+    }
+}
+
+public class DeskRemoteImage : Image {
+    private const string FrameKey = "mem:zandesk-remote-frame";
+    private const int NormalizedMax = 9999;
+    private int frameWidth;
+    private int frameHeight;
+    private bool controllable;
+    private bool pointerVisible;
+    private int pointerX;
+    private int pointerY;
+
+    public void Publish(ImageBuffer frame) {
+        if (!frame.RegisterAsImageKey(DeskRemoteImage.FrameKey)) { return; }
+        bool geometryChanged = frame.Width != frameWidth || frame.Height != frameHeight;
+        frameWidth = frame.Width;
+        frameHeight = frame.Height;
+        if (geometryChanged) { this.SetSrc(DeskRemoteImage.FrameKey); }
+        this.Invalidate();
+    }
+
+    public void ClearFrame() {
+        if (frameWidth == 0) { return; }
+        frameWidth = 0;
+        frameHeight = 0;
+        this.SetSrc("");
+        ImageCodec.Evict(DeskRemoteImage.FrameKey);
+        this.Invalidate();
+    }
+
+    public override int InputFocusCapabilities() { return controllable ? (DeskDesktop.MobileDevice() ? 1 : 3) : 0; }
+    public bool HasFrame() { return frameWidth > 0 && frameHeight > 0; }
+
+    public void SetControllable(bool value) {
+        if (controllable == value) { return; }
+        controllable = value;
+        if (!value && this.HasFocus()) { this.Blur(); }
+        this.RequestRedraw();
+    }
+
+    public void SetPointer(bool shown, int x, int y) {
+        if (pointerVisible == shown && pointerX == x && pointerY == y) { return; }
+        pointerVisible = shown;
+        pointerX = x;
+        pointerY = y;
+        this.RequestRedraw();
+    }
+
+    public override int PointerCursor() { return controllable && this.HasFrame() ? 0 : -1; }
+
+    private void FrameSize(out int width, out int height) {
+        width = bw;
+        height = bh;
+        if (!this.HasFrame() || width <= 0 || height <= 0) { width = 0; height = 0; return; }
+        // 与 Image 的 contain 画面使用同一舍入。
+        if ((long)bw * frameHeight <= (long)bh * frameWidth) {
+            height = Image.ScaleTo(bw, frameHeight, frameWidth);
+        } else {
+            width = Image.ScaleTo(bh, frameWidth, frameHeight);
+        }
+    }
+
+    public bool Normalize(int x, int y, out int nx, out int ny, bool clamp = false) {
+        nx = 0;
+        ny = 0;
+        int width = 0;
+        int height = 0;
+        this.FrameSize(out width, out height);
+        if (width <= 0 || height <= 0) { return false; }
+        int dx = x - bx - (bw - width) / 2;
+        int dy = y - by - (bh - height) / 2;
+        if (!clamp && (dx < 0 || dx >= width || dy < 0 || dy >= height)) { return false; }
+        nx = DeskRemoteImage.NormalizeDelta(Math.Max(0, Math.Min(width - 1, dx)), width);
+        ny = DeskRemoteImage.NormalizeDelta(Math.Max(0, Math.Min(height - 1, dy)), height);
+        return true;
+    }
+
+    public void OffsetPointer(int dx, int dy, ref int x, ref int y) {
+        int width = 0;
+        int height = 0;
+        this.FrameSize(out width, out height);
+        x = Math.Max(0, Math.Min(DeskRemoteImage.NormalizedMax, x + DeskRemoteImage.NormalizeDelta(dx, width)));
+        y = Math.Max(0, Math.Min(DeskRemoteImage.NormalizedMax, y + DeskRemoteImage.NormalizeDelta(dy, height)));
+    }
+
+    private static int NormalizeDelta(int distance, int extent) {
+        return extent > 1 ? (int)((long)distance * DeskRemoteImage.NormalizedMax / (extent - 1)) : 0;
+    }
+
+    public override void OnPaint(App app) {
+        base.OnPaint(app);
+        if (!pointerVisible || app == null || app.canvas == null) { return; }
+        int width = 0;
+        int height = 0;
+        this.FrameSize(out width, out height);
+        if (width <= 0 || height <= 0) { return; }
+        int left = bx + (bw - width) / 2;
+        int top = by + (bh - height) / 2;
+        int x = left + (int)((long)pointerX * (width - 1) / DeskRemoteImage.NormalizedMax);
+        int y = top + (int)((long)pointerY * (height - 1) / DeskRemoteImage.NormalizedMax);
+        StyleBox style = this.ResolveStyleCached(app, "image", Class, Style.SNormal());
+        app.canvas.FillCircle(x, y, app.HostScale(6), style.FgOr(0));
+        app.canvas.FillCircle(x, y, app.HostScale(4), style.BgOr(0));
+    }
+}

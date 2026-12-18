@@ -1,0 +1,119 @@
+using System;
+using System.IO;
+using System.Threading;
+using Zan.Json;
+
+// Only the synthetic key below is expected. No platform adapter is linked.
+class MouseOutput {
+    public static int calls;
+    public static bool Key(int key) { MouseOutput.calls++; return key == 13; }
+    public static bool TypeText(string text) { throw new Exception("Invalid text accepted"); }
+    public static bool Click(int x, int y, bool right) { return false; }
+    public static bool DoubleClick(int x, int y) { return false; }
+    public static bool Move(int x, int y) { return false; }
+    public static bool Scroll(int x, int y, int steps) { return false; }
+    public static bool Drag(int x, int y, int a, int b) { return false; }
+}
+
+class LinkTest {
+    static void Tools(PeerLink a, PeerLink b) {
+        AssistTools sender = new AssistTools();
+        AssistTools receiver = new AssistTools();
+        LinkTest.Check(sender.Queue(AssistTools.Key, 13, 0, 0, 0, ""), "Queue");
+        int previous = 0;
+        for (int i = 0; i < 2; i++) {
+            sender.Flush(b, 1000 + i * 200, 7);
+            byte[] body = LinkTest.Next(a);
+            int id = BitConverter.ToInt32(body, 5);
+            int seq = BitConverter.ToInt32(body, 1);
+            LinkTest.Check(id == 1 && seq > previous && body[0] == PeerLink.Input && BitConverter.ToInt32(body, 9) == 7, "Retry header");
+            previous = seq;
+            int result = receiver.ReceiveInput(id, BitConverter.ToInt32(body, 13), body);
+            LinkTest.Check(result == 1 && MouseOutput.calls == 1, "Repeat key");
+            if (i == 1) { a.Send(PeerLink.Receipt, id, PeerLink.Input, result); }
+        }
+        byte[] receipt = LinkTest.Next(b);
+        LinkTest.Check(receipt[0] == PeerLink.Receipt, "Receipt");
+        sender.Receipt(BitConverter.ToInt32(receipt, 5), BitConverter.ToInt32(receipt, 9), BitConverter.ToInt32(receipt, 13));
+        sender.Flush(b, 1500, 7);
+        LinkTest.Check(a.Poll() == null, "Retry after receipt");
+        byte[] part = new byte[PeerLink.Header + 2];
+        part[PeerLink.Header] = 192;
+        part[PeerLink.Header + 1] = 128;
+        LinkTest.Check(receiver.ReceiveInput(2, AssistTools.Text, part) == -1 && receiver.ReceiveClipboard(1, 2, 0, part, 1) == -1, "Invalid UTF-8");
+        byte[] separator = new byte[PeerLink.Header + 3];
+        separator[PeerLink.Header] = 0xE2;
+        separator[PeerLink.Header + 1] = 0x80;
+        separator[PeerLink.Header + 2] = 0xA8;
+        LinkTest.Check(receiver.ReceiveInput(3, AssistTools.Text, separator) == -1, "Line separator");
+        separator[PeerLink.Header + 2] = 0xA9;
+        LinkTest.Check(receiver.ReceiveInput(4, AssistTools.Text, separator) == -1, "Paragraph separator");
+        part[PeerLink.Header] = 0;
+        part[PeerLink.Header + 1] = 65;
+        LinkTest.Check(receiver.ReceiveClipboard(2, 2, 0, part, 2) == -1, "NUL");
+        part[PeerLink.Header] = 66;
+        LinkTest.Check(receiver.ReceiveClipboard(3, 32769, 0, part, 3) == -1 && receiver.ReceiveClipboard(3, 1102, 1100, part, 3) == -1, "Offset or size");
+        LinkTest.Check(receiver.ReceiveClipboard(3, 2, 0, part, 3) == 2 && receiver.incoming == "BA", "Clipboard complete");
+        receiver.incoming = "";
+        LinkTest.Check(receiver.ReceiveClipboard(3, 2, 0, part, 4) == 2 && receiver.incoming == "", "Duplicate clipboard after dismiss");
+        for (int i = 0; i < 32; i++) { LinkTest.Check(sender.Queue(AssistTools.Key, 13, 0, 0, 0, ""), "Queue under limit"); }
+        LinkTest.Check(!sender.Queue(AssistTools.Key, 13, 0, 0, 0, ""), "Bounded queue");
+        for (int i = 0; i < 8; i++) { sender.Flush(b, 2000 + i * 200, 7); }
+        LinkTest.Check(sender.status.Contains("取消后续"), "Retry limit");
+    }
+    static int Port(JsonDoc cfg) { return (int)cfg.Long(0, "port", 0); }
+    static void Check(bool condition, string what) {
+        if (!condition) { throw new Exception(what); }
+    }
+    static byte[] Next(PeerLink link) {
+        for (int i = 0; i < 200; i++) {
+            byte[] b = link.Poll();
+            if (b != null) { return b; }
+            Thread.Sleep(5);
+        }
+        throw new Exception("No authenticated datagram");
+    }
+    static void Main() {
+        int port = JsonDoc.ParseScoped<int>(File.ReadAllText("config/app.json"), LinkTest.Port);
+        LinkTest.Check(port > 0 && port <= 65535, "Config port");
+        LinkTest.Check(!Pairing.Digits("1234abcd", 8) && !Pairing.Digits("12345", 6), "Invalid credentials");
+        PeerLink a = new PeerLink(true, "00123456", "001234", "127.0.0.1", port);
+        PeerLink b = new PeerLink(false, "00123456", "001234", "127.0.0.1", port);
+        try {
+            for (int i = 0; i < 100 && (!a.located || !b.located); i++) {
+                a.Register(); b.Register();
+                Thread.Sleep(20);
+                a.Poll(); b.Poll();
+            }
+            LinkTest.Check(a.registered && a.located && b.located, "Address exchange");
+            File.WriteAllText("paired", "ok");
+            for (int i = 0; i < 300 && !File.Exists("stopped"); i++) { Thread.Sleep(10); }
+            LinkTest.Check(File.Exists("stopped"), "Directory not stopped");
+            LinkTest.Check(!a.Send(PeerLink.View, 0, 0, 0) && !b.SendTool(PeerLink.Input, 1, 7, AssistTools.Key, BitConverter.GetBytes(13), 0), "No pre-auth sharing");
+            bool hostFirst = File.Exists("host-first");
+            for (int i = 0; i < 100 && !a.authenticated; i++) {
+                a.Handshake();
+                if (!hostFirst || b.HasKeys()) { b.Handshake(); }
+                Thread.Sleep(15);
+                for (int j = 0; j < 4; j++) { a.Poll(); b.Poll(); }
+            }
+            LinkTest.Check(a.authenticated && !a.proofFailed, "Guest SRP proof");
+            a.Send(PeerLink.View, 0, 0, 0);
+            LinkTest.Check(LinkTest.Next(b)[0] == PeerLink.View, "Host reply");
+            byte[] data = RandomNumberGenerator.GetBytes(2457);
+            FrameReader reader = new FrameReader();
+            a.Slice(data, 1, 1100);
+            a.Slice(data, 1, 1100);
+            a.Slice(data, 1, 2200);
+            a.Slice(data, 1, 0);
+            for (int i = 0; i < 3; i++) { LinkTest.Check(reader.Add(LinkTest.Next(b)) == null, "Partial frame"); }
+            byte[] frame = reader.Add(LinkTest.Next(b));
+            LinkTest.Check(frame != null && Convert.ToHexString(frame) == Convert.ToHexString(data), "Frame mismatch");
+            b.Send(PeerLink.Left, 11, 125, 7900);
+            byte[] click = LinkTest.Next(a);
+            LinkTest.Check(click[0] == PeerLink.Left && BitConverter.ToInt32(click, 13) == 7900, "Control message");
+            LinkTest.Tools(a, b);
+            File.WriteAllText("passed", "PASS direct AEAD after directory shutdown, frame reorder, missing receipt, retry deduplication, malformed text and queue limits");
+        } finally { a.Close(); b.Close(); }
+    }
+}

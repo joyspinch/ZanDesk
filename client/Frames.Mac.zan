@@ -1,0 +1,81 @@
+#if MACOS
+using System;
+using Zan.Drawing;
+
+internal struct DeskCaptureRect {
+    public double x;
+    public double y;
+    public double width;
+    public double height;
+}
+
+public partial class Frames {
+    private const string Quartz = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
+
+    // Do not trigger a permission prompt during startup. Request access only
+    // from the local share button. No pixels are read until the user approves.
+    public static bool MacPermission() {
+        nint lib = Interop.Load(Frames.Quartz);
+        if (lib == 0) { return false; }
+        try {
+            nint check = Interop.Symbol(lib, "CGPreflightScreenCaptureAccess");
+            nint ask = Interop.Symbol(lib, "CGRequestScreenCaptureAccess");
+            if (check == 0 || ask == 0 || Interop.Symbol(lib, "CGDisplayCreateImage") == 0) { return false; }
+            if (NativeMemory.InvokeWithCC<byte>("c", check) != 0) { return true; }
+            return NativeMemory.InvokeWithCC<byte>("c", ask) != 0;
+        } finally { Interop.Unload(lib); }
+    }
+
+    private static ImageBuffer CaptureMac() {
+        nint lib = Interop.Load(Frames.Quartz);
+        if (lib == 0) { return null; }
+        nint screen = 0;
+        nint space = 0;
+        nint context = 0;
+        nint releaseImage = 0;
+        nint releaseSpace = 0;
+        nint releaseContext = 0;
+        try {
+            nint check = Interop.Symbol(lib, "CGPreflightScreenCaptureAccess");
+            nint primary = Interop.Symbol(lib, "CGMainDisplayID");
+            nint capture = Interop.Symbol(lib, "CGDisplayCreateImage");
+            nint getWidth = Interop.Symbol(lib, "CGImageGetWidth");
+            nint getHeight = Interop.Symbol(lib, "CGImageGetHeight");
+            nint color = Interop.Symbol(lib, "CGColorSpaceCreateDeviceRGB");
+            nint bitmap = Interop.Symbol(lib, "CGBitmapContextCreate");
+            nint draw = Interop.Symbol(lib, "CGContextDrawImage");
+            releaseImage = Interop.Symbol(lib, "CGImageRelease");
+            releaseSpace = Interop.Symbol(lib, "CGColorSpaceRelease");
+            releaseContext = Interop.Symbol(lib, "CGContextRelease");
+            if (check == 0 || primary == 0 || capture == 0 || getWidth == 0 || getHeight == 0 || color == 0 || bitmap == 0 || draw == 0 ||
+                releaseImage == 0 || releaseSpace == 0 || releaseContext == 0 || NativeMemory.InvokeWithCC<byte>("c", check) == 0) { return null; }
+            int display = NativeMemory.InvokeWithCC<int>("c", primary);
+            if (display == 0) { return null; }
+            screen = NativeMemory.InvokeWithCC<nint>("c", capture, display);
+            if (screen == 0) { return null; }
+            int w = (int)NativeMemory.InvokeWithCC<long>("c", getWidth, screen);
+            int h = (int)NativeMemory.InvokeWithCC<long>("c", getHeight, screen);
+            if (w < 1 || h < 1) { return null; }
+            int width = 0;
+            int height = 0;
+            Frames.Fit(w, h, Frames.MaxWidth, Frames.MaxHeight, out width, out height);
+            space = NativeMemory.InvokeWithCC<nint>("c", color);
+            if (space == 0) { return null; }
+            ImageBuffer image = new ImageBuffer(width, height);
+            if (image.IsEmpty) { return null; }
+            // RGB, little-endian 32-bit, skip first alpha channel (BGRA memory).
+            context = NativeMemory.InvokeWithCC<nint>("c", bitmap, image.Pixels, (long)width, (long)height, 8L, (long)image.Stride, space, 0x2006);
+            if (context == 0) { image.Dispose(); return null; }
+            DeskCaptureRect rect = new DeskCaptureRect();
+            rect.width = (double)width; rect.height = (double)height;
+            NativeMemory.InvokeWithCC<void>("c", draw, context, rect, screen);
+            return image;
+        } finally {
+            if (context != 0) { NativeMemory.InvokeWithCC<void>("c", releaseContext, context); }
+            if (space != 0) { NativeMemory.InvokeWithCC<void>("c", releaseSpace, space); }
+            if (screen != 0) { NativeMemory.InvokeWithCC<void>("c", releaseImage, screen); }
+            Interop.Unload(lib);
+        }
+    }
+}
+#endif

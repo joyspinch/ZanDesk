@@ -1,0 +1,242 @@
+#if ANDROID
+using System;
+using System.Runtime.InteropServices;
+using Zan.Gui;
+
+namespace Zan.Gui.Platform.Android;
+
+// 由原生编辑器向输入法报告字段类型。
+public class DeskAndroidInput : DeskCredentialInput {
+    public const int DigitKeyboard = 2; // CLASS_NUMBER
+    public const int PasswordKeyboard = 0x12; // CLASS_NUMBER | NUMBER_VARIATION_PASSWORD
+    public const int AddressKeyboard = 0x80011; // CLASS_TEXT | URI | NO_SUGGESTIONS
+    public const int AccountKeyboard = 0x81; // CLASS_TEXT | TEXT_VARIATION_PASSWORD
+    public const int TextKeyboard = 1; // CLASS_TEXT，保留输入法组合输入
+
+    private string title = "";
+    private int keyboard;
+    private bool useSdkEditor;
+    private static nint editorClass;
+    private static nint showMethod;
+    private static nint copyMethod;
+    private static nint dismissMethod;
+    private static object pendingLock = new object();
+    private static DeskAndroidInput pending;
+    private static App pendingApp;
+    private static int pendingTicket;
+    private static int nextTicket;
+
+    public void Configure(string title, int keyboard) {
+        this.title = title;
+        this.keyboard = keyboard;
+    }
+
+    public override int InputFocusCapabilities() { return useSdkEditor ? 3 : 1; }
+
+    public override void OnClick(RoutedEventArgs e) {
+        if (useSdkEditor) { base.OnClick(e); return; }
+        if (e.handled || e.originalSource != this || this.IsDisabled()) { return; }
+        if (!this.ShowNative() && !password) {
+            useSdkEditor = true;
+            this.Blur();
+            this.Focus();
+        }
+        e.Handle();
+    }
+
+    private bool ShowNative() {
+        if (DeskAndroidInput.pending != null) { return true; }
+        App app = this.FindApp();
+        if (app == null) { return false; }
+        AndroidPlatform platform = AndroidPlatform.current;
+        nint activity = platform != null ? platform.NativeActivityHandle() : (nint)0;
+        nint env = AndroidJni.AppEnv(activity);
+        if (env == (nint)0 || !AndroidJni.PushFrame(env, 16)) { return false; }
+        nint args = NativeMemory.Alloc(40);
+        bool shown = false;
+        if (args != (nint)0) {
+            nint owner = Marshal.ReadIntPtr(activity, AndroidNative.ActivityClazz);
+            if (owner != (nint)0 && DeskAndroidInput.LoadEditor(env, owner)) {
+                int ticket = ++DeskAndroidInput.nextTicket;
+                Marshal.WriteIntPtr(args, 0, owner);
+                Marshal.WriteIntPtr(args, 8, AndroidJni.NewJString(env, title));
+                Marshal.WriteIntPtr(args, 16, AndroidJni.NewJString(env, this.GetText()));
+                Marshal.WriteInt64(args, 24, keyboard);
+                Marshal.WriteInt64(args, 32, ticket);
+                DeskAndroidInput.SetPending(this, app, ticket);
+                shown = AndroidJni.CallStaticVoidId(env, DeskAndroidInput.editorClass, DeskAndroidInput.showMethod, args);
+                if (!shown) { DeskAndroidInput.SetPending(null, null, 0); }
+            }
+            NativeMemory.Free(args);
+        }
+        AndroidJni.PopFrame(env);
+        return shown;
+    }
+
+    private static bool LoadEditor(nint env, nint owner) {
+        if (DeskAndroidInput.editorClass != (nint)0) { return true; }
+        nint cls = AndroidJni.LoadShellClass(env, owner, "dev.zan.zandesk.DeskAndroidEditor");
+        if (cls == (nint)0) { return false; }
+        nint method = AndroidJni.MethodId(env, cls, "show", "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;II)V", true);
+        nint copy = AndroidJni.MethodId(env, cls, "copySensitive", "(Landroid/app/Activity;Ljava/lang/String;)V", true);
+        nint dismiss = AndroidJni.MethodId(env, cls, "dismiss", "(Landroid/app/Activity;I)V", true);
+        if (method == (nint)0 || copy == (nint)0 || dismiss == (nint)0 || !AndroidJni.RegisterNative(env, cls, "complete", "(ILjava/lang/String;)V",
+                NativeMemory.FunctionPointer(DeskAndroidInput.Complete))) {
+            DeskAndroidInput.ReleaseClass(env, cls);
+            return false;
+        }
+        DeskAndroidInput.editorClass = cls;
+        DeskAndroidInput.showMethod = method;
+        DeskAndroidInput.copyMethod = copy;
+        DeskAndroidInput.dismissMethod = dismiss;
+        return true;
+    }
+
+    public static int StartSync(string url, string body, string token) {
+        AndroidPlatform platform = AndroidPlatform.current;
+        if (platform == null) { return 0; }
+        nint activity = platform.NativeActivityHandle();
+        nint env = AndroidJni.AppEnv(activity);
+        if (env == (nint)0 || !AndroidJni.PushFrame(env, 12)) { return 0; }
+        int started = 0;
+        nint owner = Marshal.ReadIntPtr(activity, AndroidNative.ActivityClazz);
+        if (owner != (nint)0 && DeskAndroidInput.LoadEditor(env, owner)) {
+            nint method = AndroidJni.MethodId(env, DeskAndroidInput.editorClass, "sync", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", true);
+            nint args = NativeMemory.Alloc(32);
+            if (args != (nint)0) {
+                int ticket = ++DeskAndroidInput.nextTicket;
+                Marshal.WriteInt64(args, 0, ticket);
+                Marshal.WriteIntPtr(args, 8, AndroidJni.NewJString(env, url));
+                Marshal.WriteIntPtr(args, 16, AndroidJni.NewJString(env, body));
+                Marshal.WriteIntPtr(args, 24, AndroidJni.NewJString(env, token));
+                if (method != (nint)0 && AndroidJni.CallStaticVoidId(env, DeskAndroidInput.editorClass, method, args)) { started = ticket; }
+                NativeMemory.Free(args);
+            }
+        }
+        AndroidJni.PopFrame(env);
+        return started;
+    }
+
+    public static string TakeSync(int ticket) {
+        AndroidPlatform platform = AndroidPlatform.current;
+        if (platform == null) { return "000"; }
+        nint env = AndroidJni.AppEnv(platform.NativeActivityHandle());
+        if (env == (nint)0 || !AndroidJni.PushFrame(env, 6)) { return "000"; }
+        string result = "";
+        nint args = NativeMemory.Alloc(8);
+        if (args != (nint)0) {
+            Marshal.WriteInt64(args, 0, ticket);
+            nint value = AndroidJni.CallStaticObject(env, DeskAndroidInput.editorClass, "takeSync", "(I)Ljava/lang/String;", args);
+            if (value != (nint)0) { result = AndroidJni.ReadJString(env, value); }
+            NativeMemory.Free(args);
+        }
+        AndroidJni.PopFrame(env);
+        return result;
+    }
+
+    public static string ReadClipboard() {
+        AndroidPlatform platform = AndroidPlatform.current;
+        return platform != null ? AndroidSystemUi.ClipboardGet(platform.NativeActivityHandle()) : "";
+    }
+
+    public static bool WriteClipboard(string text) {
+        AndroidPlatform platform = AndroidPlatform.current;
+        return platform != null && AndroidSystemUi.ClipboardSet(platform.NativeActivityHandle(), text);
+    }
+
+    public static bool CopySensitive(string text) {
+        AndroidPlatform platform = AndroidPlatform.current;
+        if (platform == null) { return false; }
+        nint activity = platform.NativeActivityHandle();
+        nint env = AndroidJni.AppEnv(activity);
+        if (env == (nint)0 || !AndroidJni.PushFrame(env, 8)) { return false; }
+        bool copied = false;
+        nint owner = Marshal.ReadIntPtr(activity, AndroidNative.ActivityClazz);
+        if (owner != (nint)0 && DeskAndroidInput.LoadEditor(env, owner)) {
+            nint args = NativeMemory.Alloc(16);
+            if (args != (nint)0) {
+                nint value = AndroidJni.NewJString(env, text);
+                if (value != (nint)0) {
+                    Marshal.WriteIntPtr(args, 0, owner);
+                    Marshal.WriteIntPtr(args, 8, value);
+                    copied = AndroidJni.CallStaticVoidId(env, DeskAndroidInput.editorClass, DeskAndroidInput.copyMethod, args);
+                }
+                NativeMemory.Free(args);
+            }
+        }
+        AndroidJni.PopFrame(env);
+        return copied;
+    }
+
+    private static void ReleaseClass(nint env, nint cls) {
+        // JNI DeleteGlobalRef.
+        NativeMemory.InvokeWithCC<int>("c", AndroidJni.Fn(env, 22), env, cls);
+    }
+
+    private static void SetPending(DeskAndroidInput input, App app, int ticket) {
+        lock (DeskAndroidInput.pendingLock) {
+            DeskAndroidInput.pending = input;
+            DeskAndroidInput.pendingApp = app;
+            DeskAndroidInput.pendingTicket = ticket;
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static void Complete(nint env, nint cls, int ticket, nint value) {
+        DeskAndroidInput input = null;
+        App app = null;
+        lock (DeskAndroidInput.pendingLock) {
+            if (DeskAndroidInput.pendingTicket != ticket) { return; }
+            input = DeskAndroidInput.pending;
+            app = DeskAndroidInput.pendingApp;
+        }
+        if (input == null || app == null) { return; }
+        string text = value != (nint)0 ? AndroidJni.ReadJString(env, value) : null;
+        app.Post(() => input.Finish(ticket, text));
+    }
+
+    public void DiscardEdit() {
+        if (DeskAndroidInput.pending != this) { return; }
+        int ticket = DeskAndroidInput.pendingTicket;
+        DeskAndroidInput.SetPending(null, null, 0);
+        AndroidPlatform platform = AndroidPlatform.current;
+        if (platform == null || DeskAndroidInput.editorClass == (nint)0) { return; }
+        nint activity = platform.NativeActivityHandle();
+        nint env = AndroidJni.AppEnv(activity);
+        if (env == (nint)0) { return; }
+        nint owner = Marshal.ReadIntPtr(activity, AndroidNative.ActivityClazz);
+        if (owner == (nint)0) { return; }
+        nint args = NativeMemory.Alloc(16);
+        if (args == (nint)0) { return; }
+        Marshal.WriteIntPtr(args, 0, owner);
+        Marshal.WriteInt64(args, 8, ticket);
+        AndroidJni.CallStaticVoidId(env, DeskAndroidInput.editorClass, DeskAndroidInput.dismissMethod, args);
+        NativeMemory.Free(args);
+    }
+
+    private void Finish(int ticket, string value) {
+        if (DeskAndroidInput.pending != this || DeskAndroidInput.pendingTicket != ticket) { return; }
+        DeskAndroidInput.SetPending(null, null, 0);
+        if (value == null) { return; }
+        string normalized = Filter != null ? DeskCredentialInput.Normalize(value) : value;
+        this.SetText(normalized ?? value);
+        Change.Raise(this);
+        this.RequestRedraw();
+    }
+
+    public static void Close() {
+        DeskAndroidInput input = DeskAndroidInput.pending;
+        if (input != null) { input.DiscardEdit(); }
+        AndroidPlatform platform = AndroidPlatform.current;
+        if (DeskAndroidInput.editorClass == (nint)0 || platform == null) { return; }
+        nint env = AndroidJni.AppEnv(platform.NativeActivityHandle());
+        if (env != (nint)0) {
+            DeskAndroidInput.ReleaseClass(env, DeskAndroidInput.editorClass);
+        }
+        DeskAndroidInput.editorClass = (nint)0;
+        DeskAndroidInput.showMethod = (nint)0;
+        DeskAndroidInput.copyMethod = (nint)0;
+        DeskAndroidInput.dismissMethod = (nint)0;
+    }
+}
+#endif

@@ -1,0 +1,20 @@
+#if WINDOWS || MACOS || (LINUX && !ANDROID)
+using System;
+using System.IO;
+using Zan.Desktop.Windows.Clipboard;
+
+public class DeskFileClipboard {
+    // Only called by the explicit paste-file button. Never interpret clipboard
+    // text as a path, or open a network share supplied by the clipboard.
+    public static string Read() {
+        List<string> paths = Clipboard.GetFiles();
+        if (paths == null || paths.Count != 1) { return ""; }
+        string path = paths[0];
+        if (path == null || !Path.IsPathRooted(path) || path.StartsWith("//") || path.StartsWith("\\\\")) { return ""; }
+#if WINDOWS
+        if (path.Length < 4 || path[1] != ':' || path[2] != '\\' || path.Substring(2).Contains(":")) { return ""; }
+#endif
+        return path;
+    }
+}
+#endif

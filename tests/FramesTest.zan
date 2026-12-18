@@ -1,0 +1,158 @@
+using System;
+using Zan.Drawing;
+
+public class FramesTest {
+    public static void Main() {
+        FramesTest.RoundTrip();
+        FramesTest.CheckFit(1600, 900, 1024, 576);
+        FramesTest.CheckFit(600, 1200, 360, 720);
+        FramesTest.CheckFit(1, 1440, 1, 720);
+        FramesTest.CheckBudget();
+        FramesTest.Check(Frames.Encode(null) == null, "null image");
+        ImageBuffer empty = new ImageBuffer(0, 0);
+        FramesTest.Check(Frames.Encode(empty) == null, "empty image");
+        #if !WINDOWS && !LINUX && !MACOS
+        FramesTest.Check(!Frames.Supported(), "unsupported backend reports false");
+        #endif
+        Console.WriteLine("FramesTest PASS (synthetic images only)");
+    }
+
+    private static void RoundTrip() {
+        using (ImageBuffer input = new ImageBuffer(31, 27)) {
+            input.Clear(0xFF2040DC);
+            input.FillRect(0, 0, 31, 8, 0xFFE03020);
+            byte[] jpeg = Frames.Encode(input);
+            if (jpeg == null) {
+                FramesTest.Check(false, "small JPEG encodes");
+                return;
+            }
+            FramesTest.Check(jpeg.Length <= 200000, "small JPEG fits budget");
+            ImageBuffer result = Frames.Decode(jpeg);
+            if (result == null) {
+                FramesTest.Check(false, "small JPEG decodes");
+                return;
+            }
+            using (result) {
+                FramesTest.Check(result.Width == 31 && result.Height == 27, "odd dimensions preserved");
+                FramesTest.CheckColor(result.GetPixel(13, 3), 224, 48, 32);
+                FramesTest.CheckColor(result.GetPixel(13, 19), 32, 64, 220);
+            }
+            FramesTest.CheckMalformed(jpeg, input.ToPngBytes());
+        }
+    }
+
+    private static void CheckFit(int width, int height, int expectedWidth, int expectedHeight) {
+        using (ImageBuffer input = new ImageBuffer(width, height)) {
+            input.Clear(0xFF4080C0);
+            byte[] jpeg = Frames.Encode(input);
+            FramesTest.Check(jpeg != null && jpeg.Length <= 200000, "scaled JPEG encodes");
+            ImageBuffer result = Frames.Decode(jpeg);
+            if (result == null) {
+                FramesTest.Check(false, "scaled JPEG decodes");
+                return;
+            }
+            using (result) {
+                FramesTest.Check(result.Width == expectedWidth && result.Height == expectedHeight, "aspect fit");
+                FramesTest.CheckColor(result.GetPixel(result.Width / 2, result.Height / 2), 64, 128, 192);
+            }
+        }
+    }
+
+    private static void CheckBudget() {
+        using (ImageBuffer input = new ImageBuffer(1024, 720)) {
+            Span<uint> pixels = new Span<uint>(input.Pixels, input.Width * input.Height);
+            uint state = 123456789U;
+            for (int i = 0; i < pixels.Length; i++) {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                pixels[i] = state | 0xFF000000U;
+            }
+            byte[] unbounded = input.ToJpegBytes(75);
+            FramesTest.Check(unbounded != null && unbounded.Length > 200000, "noisy source exceeds budget at initial quality");
+            FramesTest.Check(Frames.Decode(unbounded) == null, "oversize JPEG rejected");
+            byte[] jpeg = Frames.Encode(input);
+            if (jpeg == null) {
+                FramesTest.Check(false, "noisy source encodes after retries");
+                return;
+            }
+            FramesTest.Check(jpeg.Length <= 200000, "noisy source fits budget after retries");
+            ImageBuffer result = Frames.Decode(jpeg);
+            if (result == null) {
+                FramesTest.Check(false, "budgeted frame decodes");
+                return;
+            }
+            using (result) {
+                FramesTest.Check(result.Width <= 1024 && result.Height <= 720, "budgeted frame dimensions bounded");
+                FramesTest.Check(result.Width * 720 == result.Height * 1024, "budgeted frame preserves aspect");
+                Console.WriteLine("Noisy JPEG: " + Convert.ToString(unbounded.Length) + " -> " + Convert.ToString(jpeg.Length)
+                    + " bytes, " + Convert.ToString(result.Width) + "x" + Convert.ToString(result.Height));
+            }
+        }
+    }
+
+    private static void CheckMalformed(byte[] jpeg, byte[] png) {
+        FramesTest.Check(Frames.Decode(null) == null, "null JPEG");
+        FramesTest.Check(Frames.Decode(new byte[0]) == null, "empty JPEG");
+        FramesTest.Check(png != null && Frames.Decode(png) == null, "PNG rejected");
+
+        int sof = FramesTest.FindSegment(jpeg, 0xC0);
+        int sos = FramesTest.FindSegment(jpeg, 0xDA);
+        int dht = FramesTest.FindSegment(jpeg, 0xC4);
+        FramesTest.Check(sof >= 0 && sos >= 0 && dht >= 0, "baseline segments present");
+        FramesTest.CheckChange(jpeg, sof + 1, 0xC2, "progressive marker rejected");
+        FramesTest.CheckChange(jpeg, sof + 5, 3, "height greater than 720 rejected");
+        FramesTest.CheckChange(jpeg, sof + 7, 4, "width greater than 1024 rejected");
+        FramesTest.CheckChange(jpeg, sof + 8, 0, "zero width rejected");
+        FramesTest.CheckChange(jpeg, sof + 3, 255, "invalid segment length rejected");
+        FramesTest.CheckChange(jpeg, sof + 11, 0x22, "subsampled components rejected");
+        FramesTest.CheckChange(jpeg, dht + 5, 255, "invalid Huffman counts rejected");
+        FramesTest.CheckChange(jpeg, sos + 4, 1, "noninterleaved scan rejected");
+        FramesTest.CheckChange(jpeg, jpeg.Length - 1, 0, "missing EOI rejected");
+
+        int entropy = sos + 14;
+        byte[] truncated = new byte[entropy + 3];
+        NativeMemory.Copy((nint)truncated, (nint)jpeg, entropy + 1);
+        truncated[entropy + 1] = 0xFF;
+        truncated[entropy + 2] = 0xD9;
+        FramesTest.Check(Frames.Decode(truncated) == null, "truncated entropy with EOI rejected");
+        byte[] trailing = new byte[jpeg.Length + 1];
+        NativeMemory.Copy((nint)trailing, (nint)jpeg, jpeg.Length);
+        FramesTest.Check(Frames.Decode(trailing) == null, "trailing data rejected");
+    }
+
+    private static int FindSegment(byte[] jpeg, int marker) {
+        int pos = 2;
+        while (pos + 4 < jpeg.Length && jpeg[pos] == 0xFF) {
+            if (jpeg[pos + 1] == marker) return pos;
+            int length = ((jpeg[pos + 2] & 255) << 8) | (jpeg[pos + 3] & 255);
+            pos += 2 + length;
+        }
+        return -1;
+    }
+
+    private static void CheckChange(byte[] jpeg, int pos, byte value, string label) {
+        byte original = jpeg[pos];
+        jpeg[pos] = value;
+        ImageBuffer result = Frames.Decode(jpeg);
+        jpeg[pos] = original;
+        if (result != null) {
+            result.Dispose();
+            FramesTest.Check(false, label);
+        }
+    }
+
+    private static void CheckColor(int pixel, int red, int green, int blue) {
+        int dr = ((pixel >> 16) & 255) - red;
+        int dg = ((pixel >> 8) & 255) - green;
+        int db = (pixel & 255) - blue;
+        FramesTest.Check(((pixel >> 24) & 255) == 255 && dr >= -8 && dr <= 8
+            && dg >= -8 && dg <= 8 && db >= -8 && db <= 8, "ARGB channel order and JPEG color tolerance");
+    }
+
+    private static void Check(bool passed, string label) {
+        if (passed) return;
+        Console.WriteLine("FramesTest FAIL " + label);
+        Environment.Exit(1);
+    }
+}

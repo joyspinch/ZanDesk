@@ -1,0 +1,662 @@
+using System;
+using System.Threading;
+using System.IO;
+using Zan.Json;
+using Zan.Drawing;
+using Zan.Net;
+
+// UI methods only publish intent. One worker owns the UDP socket and frame codec.
+[ThreadSafe]
+public class DeskSession {
+    const int ProofMs = 8000;
+    const int MaxFailures = 5;
+    const int RegisterMs = 8000;
+    const int ConnectMs = 20000;
+    const int IdleMs = 10000;
+    const int SessionMs = 1800000;
+    const int GrantMs = 300000;
+    const int FrameMs = 250;
+    const int PulseMs = 400;
+    const int ClickMs = 100;
+    int state;
+    bool host;
+    bool running;
+    bool lanOnly;
+    string lanTarget = "";
+    long inviteExpiry;
+    bool inviteReady;
+    bool paired;
+    bool relayed;
+    public bool Paired() { lock (this) { return paired; } }
+    public bool Relayed() { lock (this) { return relayed; } }
+    bool approved;
+    long quickUntil;
+    string expectedDevice = "";
+    public bool Quick() { lock (this) { return quickUntil > 0 && state == 1; } }
+    bool canHost;
+    bool canControl;
+    int permission;
+    int generation;
+    long grantUntil;
+    string status = "输入对方的设备 ID，或开启本机协助。";
+    string localCode = "";
+    string localPassword = "";
+    string savedVerifier = "";
+    public bool FixedPassword() { lock (this) { return savedVerifier != ""; } }
+    public void SetVerifier(string value) {
+        lock (this) { if (!running && (value == "" || Pairing.ValidVerifier(value))) { savedVerifier = value; } }
+    }
+    string guestCode = "";
+    string guestPassword = "";
+    bool rotate;
+    int failures;
+    string server = "";
+    int port;
+    AssistTools tools = new AssistTools();
+    bool negotiated;
+    FileTransfer files = new FileTransfer();
+    int sessionSerial;
+    public int FileSession() { lock (this) { return state == 3 && negotiated && files.supported && permission == 0 ? sessionSerial : 0; } }
+    public int FileOffer() { lock (this) { return files.sending || files.accepted ? 0 : files.id; } }
+    public bool FileBusy() { lock (this) { return files.id > 0; } }
+    public string FileName() { lock (this) { return files.name; } }
+    public string FileStatus() {
+        lock (this) {
+            if (files.id == 0) { return files.message; }
+            string progress = files.accepted ? " · " + Convert.ToString((int)((long)files.offset * 100 / files.size)) + "%" : "";
+            return files.name + " · " + Convert.ToString((files.size + 1023) / 1024) + " KiB" + progress + "  " + files.message;
+        }
+    }
+    public bool SendFile(int serial, string path) {
+        lock (this) { return serial > 0 && serial == sessionSerial && state == 3 && permission == 0 && negotiated && files.Offer(path); }
+    }
+    public bool AcceptFile(int serial, int offer, string path) {
+        lock (this) { return serial > 0 && serial == sessionSerial && state == 3 && permission == 0 && negotiated && files.Accept(offer, path); }
+    }
+    public void CancelFile() { lock (this) { files.Cancel(); } }
+    // Only a new viewer explicitly requesting device history receives an ID.
+    bool wantsDevice;
+    int idHigh = -1;
+    int idLow = -1;
+    bool recorded;
+    string assisted = "";
+    string assistedAddress = "";
+    string accountServer = "";
+    string accountPin = "";
+    bool sharedAddress;
+    // Single-click fallback for peers predating the tools extension.
+    int action;
+    int x;
+    int y;
+    ImageBuffer image;
+
+    void Defaults(JsonDoc cfg) {
+        server = cfg.Str(0, "host", "");
+        accountServer = cfg.Str(0, "accountServer", "");
+        accountPin = cfg.Str(0, "accountPin", "");
+        port = (int)cfg.Long(0, "port", 0);
+        if (server == "0.0.0.0") { server = ""; }
+    }
+
+    public DeskSession() {
+        string path = "config/app.json";
+#if WINDOWS || LINUX
+        if (!File.Exists(path)) { path = Path.Combine(Path.GetDirectoryName(Environment.ProcessPath), "config/app.json"); }
+#endif
+        if (File.Exists(path)) { JsonDoc.ParseScoped(File.ReadAllText(path), this.Defaults); }
+        else if (File.EmbedExists("client-defaults.json")) {
+            JsonDoc.ParseScoped(File.ReadAllText("client-defaults.json"), this.Defaults);
+        }
+        if (accountServer == "" && server != "" && port > 0) {
+            sharedAddress = true;
+            accountServer = server + ":" + Convert.ToString(port);
+        }
+        canHost = Frames.Supported();
+        canControl = canHost && MouseOutput.Supported();
+        if (!canHost) { status = "当前设备可作为控制端连接。"; }
+    }
+
+    public bool SharedAddress() { return sharedAddress; }
+    public string AccountPin() { return accountPin; }
+    public string AccountServer() { return accountServer; }
+
+    public void SetDeviceId(string id) {
+        if (!Pairing.Digits(id, 16)) { return; }
+        lock (this) {
+            if (running) { return; }
+            int.TryParse(id.Substring(0, 8), out idHigh);
+            int.TryParse(id.Substring(8, 8), out idLow);
+        }
+    }
+
+    public string TakeAssistedDevice(out string address) {
+        lock (this) {
+            string device = assisted;
+            address = assistedAddress;
+            assistedAddress = "";
+            assisted = "";
+            return device;
+        }
+    }
+
+    static string IdPart(int part) {
+        string digits = "00000000" + Convert.ToString(part);
+        return digits.Substring(digits.Length - 8);
+    }
+
+    void ReceiveDevice(int high, int low, string address) {
+        lock (this) {
+            if (host || state != 3 || recorded || high < 0 || low < 0 || high >= 100000000 || low >= 100000000) { return; }
+            assisted = DeskSession.IdPart(high) + DeskSession.IdPart(low);
+            assistedAddress = address;
+            recorded = true;
+        }
+    }
+
+    public string ServerIp() { lock (this) { return server; } }
+    public int ServerPort() { lock (this) { return port; } }
+    public bool Running() { lock (this) { return running; } }
+    public int State() { lock (this) { return state; } }
+    public bool Host() { lock (this) { return host; } }
+    public bool Control() { lock (this) { return permission > 0; } }
+    public string Status() { lock (this) { return status; } }
+    public string Code() { lock (this) { return host && inviteReady ? localCode : ""; } }
+    public string Password() { lock (this) { return host && inviteReady ? localPassword : ""; } }
+    public bool InviteReady() { lock (this) { return inviteReady && state == 1; } }
+    public bool CanHost() { return canHost; }
+    public bool CanControl() { return canControl; }
+    public ImageBuffer TakeImage() {
+        lock (this) {
+            ImageBuffer next = image;
+            image = null;
+            return next;
+        }
+    }
+
+    public void Rotate() {
+        lock (this) {
+            if (!host || state != 1 || !inviteReady || savedVerifier != "") { return; }
+            rotate = true;
+            inviteReady = false;
+            status = "正在更换随机密码…";
+        }
+    }
+
+    public void Start(bool sharing, string invite, string password, string ip, int serverPort, bool local = false, bool quick = false, string expected = "") {
+        lock (this) {
+            if (running || (sharing && !canHost)) { return; }
+            if (local && ip != "" && !LanInvite.Local(ip)) { status = "请填写对方的内网 IPv4 地址，或留空自动发现。"; return; }
+            if (!local && (serverPort < 1 || serverPort > 65535 || IPAddress.ParseIPv4(ip) <= 0)) {
+                status = "请输入配对服务器的 IPv4 地址和端口。";
+                return;
+            }
+            if (!sharing && (!Pairing.Digits(invite, 8) || !Pairing.PasswordValid(password))) {
+                status = "请输入 8 位设备 ID 和有效控制密码。";
+                return;
+            }
+#if MACOS && !ZANDESK_LAN_TEST
+            if (sharing && !Frames.MacPermission()) { status = "请在系统设置的隐私与安全性中允许屏幕录制，再重新打开 ZanDesk。"; return; }
+            if (sharing) { canControl = MouseOutput.Supported(); }
+#endif
+            paired = false;
+            relayed = false;
+            if (expected != "" && (sharing || !Pairing.Digits(expected, 16) || expected.Substring(0, 8) != invite)) {
+                status = "设备记录与号码不符，请重新选择。"; return;
+            }
+            expectedDevice = expected;
+            // Explicit foreground authorization covers one fixed-password connection.
+            quickUntil = sharing && quick && canControl && savedVerifier != "" && idHigh >= 0 ? Stopwatch.GetMilliseconds() + 300000 : 0;
+            host = sharing;
+            recorded = false;
+            wantsDevice = false;
+            inviteReady = false;
+            rotate = sharing;
+            lanOnly = local;
+            lanTarget = local && !sharing ? ip : "";
+            guestCode = sharing ? "" : invite;
+            guestPassword = sharing ? "" : password;
+            if (!local) { server = ip; port = serverPort; }
+            files = new FileTransfer();
+            sessionSerial++;
+            tools = new AssistTools();
+            negotiated = false;
+            generation = 0;
+            approved = false;
+            permission = 0;
+            action = 0;
+            state = 1;
+            status = local ? (sharing ? "正在创建局域网邀请…" : (ip == "" ? "正在局域网内寻找与设备 ID 匹配的电脑…" : "正在连接指定的内网地址…")) : "正在联系配对服务器…";
+            running = true;
+        }
+        if (!Thread.Start(this.Work)) {
+            this.End("无法启动连接线程。");
+            lock (this) { running = false; }
+        }
+    }
+
+    public void Approve() {
+        lock (this) {
+            if (host && state == 2) { approved = true; }
+        }
+    }
+
+    public void ToggleControl() {
+        lock (this) {
+            if (!host || !canControl || state != 3 || files.id != 0) { return; }
+            generation++;
+            permission = permission == 0 ? generation : 0;
+            grantUntil = Stopwatch.GetMilliseconds() + DeskSession.GrantMs;
+            if (permission == 0) { tools.Reset(); }
+            status = permission == 0 ? "操作权限已撤销，仅共享主屏。" :
+                (negotiated ? "已允许键盘和鼠标操作，5 分钟后自动撤销。" : "允许对方单击主屏，5 分钟后自动撤销。");
+        }
+    }
+
+    public bool ToolsReady() { lock (this) { return state == 3 && negotiated; } }
+    public string ToolStatus() { lock (this) { return tools.status; } }
+    public string IncomingClipboard() { lock (this) { return tools.incoming; } }
+    public void DismissClipboard() { lock (this) { tools.incoming = ""; } }
+    public bool SendClipboard(string text) {
+        lock (this) { return state == 3 && negotiated && tools.SendClipboard(text); }
+    }
+
+    bool Submit(int op, int nx, int ny, int a, int b, string text) {
+        lock (this) {
+            return !host && state == 3 && negotiated && permission > 0 && tools.Queue(op, nx, ny, a, b, text);
+        }
+    }
+    public bool Move(int nx, int ny) { return this.Submit(AssistTools.Move, nx, ny, 0, 0, ""); }
+    public bool DoubleClick(int nx, int ny) { return this.Submit(AssistTools.DoubleClick, nx, ny, 0, 0, ""); }
+    public bool Scroll(int nx, int ny, int steps) { return this.Submit(AssistTools.Scroll, nx, ny, steps, 0, ""); }
+    public bool Drag(int nx, int ny, int endX, int endY) { return this.Submit(AssistTools.Drag, nx, ny, endX, endY, ""); }
+    public bool Key(int key) { return this.Submit(AssistTools.Key, key, 0, 0, 0, ""); }
+    public bool TypeText(string text) { return this.Submit(AssistTools.Text, 0, 0, 0, 0, text); }
+
+    public void Click(int nx, int ny, bool right) {
+        lock (this) {
+            if (host || state != 3 || permission == 0 || nx < 0 || ny < 0 || nx > 9999 || ny > 9999) { return; }
+            if (negotiated) {
+                tools.Queue(right ? AssistTools.Right : AssistTools.Left, nx, ny, 0, 0, "");
+                return;
+            }
+            x = nx;
+            y = ny;
+            action = right ? PeerLink.Right : PeerLink.Left;
+        }
+    }
+
+    public void Stop() { this.End("协助已结束。"); }
+
+    void End(string text) {
+        ImageBuffer last = null;
+        lock (this) {
+            state = 0;
+            quickUntil = 0;
+            expectedDevice = "";
+            if (host) { localCode = ""; localPassword = ""; }
+            inviteReady = false;
+            guestCode = "";
+            guestPassword = "";
+            permission = 0;
+            action = 0;
+            negotiated = false;
+            tools.Reset();
+            files.Close("");
+            status = text;
+            last = image;
+            image = null;
+        }
+        if (last != null) { last.Dispose(); }
+    }
+
+    void Work() {
+        try {
+            while (true) {
+                string code = "";
+                string password = "";
+                lock (this) {
+                    if (state == 0) { return; }
+                    if (rotate) {
+                        string nextCode = idHigh >= 0 ? DeskSession.IdPart(idHigh) : Pairing.Number(8);
+                        string nextPassword = savedVerifier == "" ? Pairing.Number(6) : "";
+                        while (idHigh < 0 && nextCode == localCode) { nextCode = Pairing.Number(8); }
+                        while (savedVerifier == "" && nextPassword == localPassword) { nextPassword = Pairing.Number(6); }
+                        localCode = nextCode;
+                        localPassword = nextPassword;
+                        rotate = false;
+                        failures = 0;
+                        if (host) { inviteExpiry = quickUntil > 0 ? quickUntil : Stopwatch.GetMilliseconds() + 300000; }
+                    }
+                    paired = false;
+                    relayed = false;
+                    code = host ? localCode : guestCode;
+                    password = host ? localPassword : guestPassword;
+                    guestCode = "";
+                    guestPassword = "";
+                }
+                PeerLink link = new PeerLink(host, code, password, lanOnly ? lanTarget : server, port, lanOnly, host ? savedVerifier : "");
+                try { this.Loop(link); }
+                finally {
+                    try {
+                        if (link.authenticated) { link.Send(PeerLink.Bye, 0, 0, 0); }
+                    } finally { link.Close(); }
+                }
+            }
+        } catch (Exception) {
+            this.End(lanOnly ? "局域网连接异常，请检查本地网络权限和防火墙。" : "连接异常，请检查设备 ID 和网络后重试。");
+        } finally { lock (this) { running = false; } }
+    }
+
+    void ShowFrame(byte[] bytes) {
+        ImageBuffer decoded = Frames.Decode(bytes);
+        if (decoded == null) { return; }
+        ImageBuffer old = decoded;
+        lock (this) {
+            if (state == 3) { old = image; image = decoded; }
+        }
+        if (old != null) { old.Dispose(); }
+    }
+
+    void ReceiveTool(PeerLink link, byte[] body, int kind, int id, int a, int b) {
+        lock (this) {
+            if (state != 3 || !negotiated || id <= 0) { return; }
+            if (kind >= PeerLink.FileReady) {
+#if WINDOWS || LINUX || MACOS
+                if (kind == PeerLink.FileReady) { files.supported = id == 1; }
+                else if (permission == 0) { files.Receive(link, kind, id, a, b, body, Stopwatch.GetMilliseconds()); }
+                else if (kind == PeerLink.FileOffer) { link.Send(PeerLink.FileReply, id, -1, 0); }
+#endif
+                return;
+            }
+            if (kind == PeerLink.Receipt) { tools.Receipt(id, a, b); return; }
+            long now = Stopwatch.GetMilliseconds();
+            int result = -1;
+            if (kind == PeerLink.ClipboardText) {
+                result = tools.ReceiveClipboard(id, a, b, body, now);
+            } else if (kind == PeerLink.Input && host && approved && permission > 0 && a == permission && now < grantUntil) {
+                result = tools.ReceiveInput(id, b, body);
+                if (result < 0) {
+                    permission = 0;
+                    tools.Reset();
+                    status = "输入未完成，已撤销键鼠权限。请检查系统权限或键盘布局。";
+                }
+            }
+            link.Send(PeerLink.Receipt, id, kind, result);
+        }
+    }
+
+    void ReceiveState(int kind, int epoch, int version, int history) {
+        lock (this) {
+            if (state == 0 || rotate) { return; }
+            if (host && state == 1 && kind == PeerLink.Hello) {
+                negotiated = version == PeerLink.ToolsVersion;
+                wantsDevice = history == PeerLink.RequestDevice;
+                failures = 0;
+                state = 2;
+                long now = Stopwatch.GetMilliseconds();
+                if (quickUntil > now && savedVerifier != "" && negotiated && canControl) {
+                    approved = true;
+                    permission = ++generation;
+                    grantUntil = now + DeskSession.GrantMs;
+                    state = 3;
+                    status = "固定密码已验证，已授权本次键鼠操作。";
+                } else { status = "对方请求查看你的整个主屏，请先核实身份。"; }
+                quickUntil = 0;
+            } else if (!host && kind == PeerLink.Waiting && state == 1) {
+                status = relayed ? "加密中继已连接，等待对方确认。" : "已直连，等待对方确认。";
+            } else if (!host && (kind == PeerLink.View || kind == PeerLink.Grant)) {
+                if (state == 1) { negotiated = version == PeerLink.ToolsVersion; }
+                state = 3;
+                int next = kind == PeerLink.Grant && epoch > 0 ? epoch : 0;
+                if (next != permission && permission > 0) { action = 0; tools.Reset(); }
+                if (next > 0 && files.id > 0) { files.Cancel(); }
+                permission = next;
+                status = (relayed ? "加密中继 · " : "已直连 · ") + (next == 0 ? "仅观看" : (negotiated ? "已授权键鼠" : "点按画面可操作鼠标"));
+            }
+        }
+    }
+
+    void Pulse(PeerLink link, long now) {
+        int kind = PeerLink.Hello;
+        int token = 0;
+        lock (this) {
+            if (state == 0) { return; }
+            if (host) {
+                kind = PeerLink.Waiting;
+                if (state == 2 && approved) {
+                    state = 3;
+                    status = "正在共享主屏 · 仅观看";
+                }
+                if (state == 3) {
+                    if (permission > 0 && now >= grantUntil) {
+                        permission = 0;
+                        tools.Reset();
+                        status = "操作授权已到期，继续共享主屏。";
+                    }
+                    token = permission;
+                    kind = token == 0 ? PeerLink.View : PeerLink.Grant;
+                }
+            }
+        }
+        link.Send(kind, token, PeerLink.ToolsVersion, kind == PeerLink.Hello ? PeerLink.RequestDevice : 0);
+#if WINDOWS || LINUX || MACOS
+        if (negotiated && this.State() == 3) { link.Send(PeerLink.FileReady, 1, 0, 0); }
+#endif
+        // The ID travels only inside the authenticated channel, after approval.
+        // Repeating on heartbeats tolerates loss or reordering of the first view packet.
+        if ((kind == PeerLink.View || kind == PeerLink.Grant) && wantsDevice && idHigh >= 0 && idLow >= 0) {
+            link.Send(PeerLink.Device, idHigh, idLow, 0);
+        }
+    }
+
+    void SendClick(PeerLink link) {
+        int kind = 0;
+        int token = 0;
+        int nx = 0;
+        int ny = 0;
+        lock (this) {
+            kind = action;
+            action = 0;
+            token = permission;
+            nx = x;
+            ny = y;
+        }
+        if (kind != 0 && token > 0) { link.Send(kind, token, nx, ny); }
+    }
+
+    void Loop(PeerLink link) {
+        if (!link.Available()) {
+            this.End(host ? "无法开启局域网邀请，请检查 UDP 47001 是否被占用。" : "无法打开局域网连接，请检查网络权限。");
+            return;
+        }
+        FrameReader reader = new FrameReader();
+        long deadline = Stopwatch.GetMilliseconds() + DeskSession.RegisterMs;
+        if (lanOnly && host) {
+            deadline = inviteExpiry;
+            lock (this) {
+                if (state == 0 || rotate) { return; }
+                inviteReady = true;
+                status = failures > 0 ? "密码验证失败 " + Convert.ToString(failures) + "/5 次，请核实对方身份。" : "局域网邀请已就绪。";
+            }
+        }
+        long sessionEnd = 0;
+        long identityDeadline = 0;
+        string expected = "";
+        lock (this) { expected = expectedDevice; }
+        long pulse = 0;
+        long click = 0;
+        long frameAt = 0;
+        int frameId = 0;
+        byte[] previous = null;
+        long refreshFrame = 0;
+        int quiet = 0;
+        while (true) {
+            lock (this) { if (state == 0 || rotate) { return; } }
+            long now = Stopwatch.GetMilliseconds();
+            if (host && this.Quick() && now >= inviteExpiry) { this.End("本次快捷授权已到期，请重新开启。"); return; }
+            if (host && !link.authenticated && now >= inviteExpiry) { this.End("邀请已过期，请重新开启协助。"); return; }
+            if (identityDeadline > 0 && now >= identityDeadline) { this.End("未能核对设备记录，已停止重连。请先更新对方客户端。"); return; }
+            if (link.collision) {
+                lock (this) { localCode = ""; localPassword = ""; }
+                this.End("该设备 ID 正在使用，请检查是否重复启动，稍后重试。");
+                return;
+            }
+            if (host && link.proofFailed && !link.authenticated) {
+                lock (this) { failures++; }
+                if (failures >= DeskSession.MaxFailures) {
+                    this.End("密码连续验证失败 5 次，邀请已停用。请核实身份后重新生成邀请。");
+                }
+                return;
+            }
+            if (lanOnly && host && !link.authenticated) {
+                if (link.located && now >= deadline) { return; }
+            }
+            if (now >= deadline || (sessionEnd > 0 && now >= sessionEnd)) {
+                if (link.authenticated) { this.End("连接中断或会话到期。"); }
+                else if (link.proofFailed) { this.End("收到的验证回复无效。请核对控制密码和两端版本。"); }
+                else if (link.TryingRelay()) {
+                    this.End("未完成双向验证。请确认两端和服务端均已更新、控制密码正确。同一网络可改用局域网直连。");
+                }
+                else if (link.HasKeys()) {
+                    this.End(host ? "未收到连接方的验证消息。请重新发起邀请并检查双方网络。"
+                        : "未收到对方的验证确认。请查看共享端是否提示密码错误，否则检查双方网络。");
+                }
+                else if (lanOnly) {
+                    if (link.located) { this.End("局域网握手超时，请核对两端网络和防火墙设置。"); }
+                    else if (host) { this.End("局域网邀请已过期，请重新生成。"); }
+                    else { this.End("未找到局域网邀请。请核对设备 ID 和双方模式，或填写对方内网 IP 再试。访客网络可能限制设备互访。"); }
+                }
+                else if (link.located) { this.End("配对成功，但 UDP 直连超时。请检查双方网络或 NAT 限制。"); }
+                else if (link.registered) { this.End("配对服务已断开，请重新发起邀请。"); }
+                else if (link.missingInvite) { this.End("服务器未找到邀请，请让对方开启连接并核对设备 ID。"); }
+                else { this.End(server + ":" + Convert.ToString(port) + " 无 UDP 回复，请检查服务器和端口。"); }
+                return;
+            }
+            if (now >= pulse) {
+                if (!link.located) { link.Register(); }
+                else if (!link.authenticated) {
+                    link.Handshake();
+                    if (link.TryingRelay()) {
+                        lock (this) { if (state == 1 && !rotate) { status = "直连尚未成功，正在尝试加密中继…"; } }
+                    }
+                }
+                else { this.Pulse(link, now); }
+                pulse = now + DeskSession.PulseMs;
+            }
+            for (int i = 0; i < 256; i++) {
+                bool locating = !link.located;
+                bool hadKeys = link.HasKeys();
+                byte[] body = link.Poll();
+                if (!link.received) { break; }
+                if (!hadKeys && link.HasKeys()) {
+                    // Public-key calculation in Poll can take a significant part of the proof window.
+                    now = Stopwatch.GetMilliseconds();
+                    deadline = now + DeskSession.ProofMs;
+                    pulse = 0;
+                    lock (this) { if (state == 1 && !rotate) { status = "已收到握手信息，正在验证连接…"; } }
+                }
+                if (locating) {
+                    lock (this) {
+                        if (state == 0 || rotate) { return; }
+                        if (link.located) {
+                            inviteReady = false;
+                            paired = true;
+                            deadline = now + (lanOnly ? DeskSession.ProofMs : DeskSession.ConnectMs);
+                            pulse = 0;
+                            status = lanOnly ? "已找到局域网邀请，正在验证连接…" : "已配对，正在尝试 UDP 直连…";
+                        } else if (link.renewed) {
+                            inviteReady = true;
+                            deadline = now + DeskSession.RegisterMs;
+                            status = failures > 0 ? "密码验证失败 " + Convert.ToString(failures) + "/5 次，请核实对方身份后再试。" : "等待连接，请仅向可信任的协助人员提供号码和密码。";
+                        } else if (link.missingInvite) {
+                            status = "服务器未找到邀请，正在重试…";
+                        }
+                    }
+                }
+                if (body == null) { continue; }
+                int kind = body[0];
+                if (kind == PeerLink.Frame) {
+                    if (!host && this.State() == 3) {
+                        byte[] data = reader.Add(body);
+                        if (data != null) { this.ShowFrame(data); }
+                    }
+                    continue;
+                }
+                if (sessionEnd == 0 || link.relayed) { lock (this) { relayed = link.relayed; } }
+                if (sessionEnd == 0) {
+                    sessionEnd = now + DeskSession.SessionMs;
+                    pulse = 0;
+                }
+                deadline = now + DeskSession.IdleMs;
+                if (kind == PeerLink.Bye) { this.End("对方已拒绝或结束协助。"); return; }
+                int token = BitConverter.ToInt32(body, 5);
+                int a = BitConverter.ToInt32(body, 9);
+                int b = BitConverter.ToInt32(body, 13);
+                // A reconnect must match the entire stored ID, including the hidden
+                // suffix. Do not expose frames or enable input until it arrives.
+                if (!host && expected != "") {
+                    if (kind == PeerLink.View || kind == PeerLink.Grant) {
+                        if (identityDeadline == 0) { identityDeadline = now + 5000; }
+                        lock (this) { if (state == 1) { status = "正在核对已保存的设备…"; } }
+                        continue;
+                    }
+                    if (kind == PeerLink.Device) {
+                        if (token < 0 || a < 0 || token > 99999999 || a > 99999999 || DeskSession.IdPart(token) + DeskSession.IdPart(a) != expected) {
+                            this.End("设备记录不匹配，已停止重连。请向对方核实设备 ID。"); return;
+                        }
+                        expected = "";
+                        identityDeadline = 0;
+                        continue;
+                    }
+                }
+                if (kind == PeerLink.Device) { this.ReceiveDevice(token, a, link.LocalPeer()); continue; }
+                if (kind >= PeerLink.Input) {
+                    this.ReceiveTool(link, body, kind, token, a, b);
+                    continue;
+                }
+                this.ReceiveState(kind, token, a, b);
+                if (host && (kind == PeerLink.Left || kind == PeerLink.Right) && now >= click) {
+                    lock (this) {
+                        if (negotiated || state != 3 || permission <= 0 || token != permission || Stopwatch.GetMilliseconds() >= grantUntil) { continue; }
+                        click = now + DeskSession.ClickMs;
+                        if (!MouseOutput.Click(a, b, kind == PeerLink.Right)) {
+                            permission = 0;
+                            status = "系统拒绝鼠标操作，权限已撤销。";
+                        }
+                    }
+                }
+            }
+            if (this.State() == 3) {
+                lock (this) {
+                    if (state == 3 && negotiated) {
+                        tools.Flush(link, now, permission);
+                        if (permission == 0 && files.supported) { files.Flush(link, now); }
+                    }
+                }
+                if (!host && !negotiated) { this.SendClick(link); }
+                if (host && now >= frameAt) {
+                    byte[] frame = Frames.Capture();
+                    if (frame == null) { this.End("无法采集主屏，已停止共享。"); return; }
+                    // A periodic full frame also repairs a lost UDP slice on a static desktop.
+                    bool unchanged = previous != null && previous.Length == frame.Length;
+                    if (unchanged) {
+                        for (int j = 0; j < frame.Length; j++) {
+                            if (previous[j] != frame[j]) { unchanged = false; break; }
+                        }
+                    }
+                    quiet = unchanged ? Math.Min(quiet + 1, 4) : 0;
+                    frameAt = now + DeskSession.FrameMs + (this.Control() ? 0 : quiet * 125);
+                    if (unchanged && now < refreshFrame) { continue; }
+                    previous = frame;
+                    refreshFrame = now + 2500;
+                    frameId++;
+                    for (int offset = 0; offset < frame.Length && this.State() == 3; offset += PeerLink.Chunk) {
+                        if (!link.Slice(frame, frameId, offset)) { break; }
+                        if ((offset / PeerLink.Chunk) % 16 == 15) { Thread.Sleep(1); }
+                    }
+                }
+            }
+            Thread.Sleep(this.State() == 3 ? 5 : 20);
+        }
+    }
+}

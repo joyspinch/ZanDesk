@@ -1,0 +1,131 @@
+using System;
+using System.Text;
+using Zan.Security.Cryptography;
+
+// SRP-6a with SHA-256 and the 2048-bit group from RFC 5054 Appendix A.
+// The sharing device acts as verifier. Each instance accepts one public value.
+public class Pairing {
+    const string Prime = "AC6BDB41324A9A9BF166DE5E1389582FAF72B6651987EE07FC3192943DB56050A37329CBB4A099ED8193E0757767A13DD52312AB4B03310DCD7F48A9DA04FD50E8083969EDB767B0CF6095179A163AB3661A05FBD5FAAAE82918A9962F0B93B855F97993EC975EEAA80D740ADBF4FF747359D041D5C33EA71D281E446B14773BCA97B43A23FB801676BD207A436C6481F1D2B9078717461A5B9D32E688F87748544523B524B0D57D5EA77A2775D2ECFA032CFBDBF52FB3786160279004E57AE6AF874E7303CE53299CCC041C7BC308D82A5698F3A8D0C38271AE35F8E9DBFBB694B5C803D89F7AE435DE236D525F54759B65E372FCD68EF20FA7111F9E4AFF73";
+    const int Width = 256;
+    bool host;
+    bool persistent;
+    string context = "ZanDesk/2";
+    BigInt modulus;
+    BigInt generator;
+    BigInt multiplier;
+    BigInt exponent;
+    BigInt verifier;
+    byte[] identity;
+    byte[] local;
+    public byte[] offer;
+
+    public static bool Digits(string text, int length) {
+        if (text == null || text.Length != length) { return false; }
+        for (int i = 0; i < length; i++) {
+            if (text[i] < '0' || text[i] > '9') { return false; }
+        }
+        return true;
+    }
+
+    static byte[] RandomBytes(int size) {
+        byte[] bytes = new byte[size];
+        if (RandomNumberGenerator.Fill(bytes, size) != size) { throw new Exception("Random source unavailable"); }
+        return bytes;
+    }
+
+    public static string Number(int length) {
+        string result = "";
+        while (result.Length < length) {
+            byte[] bytes = Pairing.RandomBytes(16);
+            for (int i = 0; i < bytes.Length && result.Length < length; i++) {
+                int n = bytes[i] & 255;
+                if (n < 250) { result += Convert.ToString(n % 10); }
+            }
+        }
+        return result;
+    }
+
+    static byte[] HashPair(byte[] left, byte[] right) {
+        byte[] both = new byte[left.Length + right.Length];
+        Array.Copy(left, 0, both, 0, left.Length);
+        Array.Copy(right, 0, both, left.Length, right.Length);
+        return Sha256.Hash(both);
+    }
+
+    static BigInt Integer(byte[] bytes) { return BigInt.FromBytesBE(bytes, bytes.Length); }
+
+    public static bool FixedDigits(string value) {
+        return value != null && value.Length >= 12 && value.Length <= 20 && Pairing.Digits(value, value.Length);
+    }
+    public static bool PasswordValid(string value) { return Pairing.Digits(value, 6) || Pairing.FixedDigits(value); }
+
+    // The shared computer stores the SRP salt and verifier, never the password.
+    public static string MakeVerifier(string secret) {
+        if (!Pairing.FixedDigits(secret)) { throw new ArgumentException("Fixed password length"); }
+        byte[] salt = Pairing.RandomBytes(16);
+        byte[] hash = Sha256.Hash(Encoding.GetBytes("ZanDesk/fixed/1/" + secret));
+        BigInt x = Pairing.Integer(Pairing.HashPair(salt, hash));
+        BigInt v = BigInt.ModPow(Pairing.Integer(new byte[] { 2 }), x, Pairing.Integer(Convert.FromHexString(Pairing.Prime)));
+        return Convert.ToHexString(salt) + Convert.ToHexString(v.ToBytesBE(Pairing.Width));
+    }
+    public static bool ValidVerifier(string value) {
+        if (value == null || value.Length != 544) { return false; }
+        try {
+            byte[] raw = Convert.FromHexString(value);
+            if (raw == null || raw.Length != 272) { return false; }
+            BigInt v = Pairing.Integer(Convert.FromHexString(value.Substring(32)));
+            return BigInt.Cmp(v, BigInt.One()) > 0 && BigInt.Cmp(v, Pairing.Integer(Convert.FromHexString(Pairing.Prime))) < 0;
+        } catch (Exception) { return false; }
+    }
+    public Pairing(bool sharing, string code, string password, string saved = "") {
+        persistent = sharing ? saved != "" : Pairing.FixedDigits(password);
+        if (!Pairing.Digits(code, 8) || (persistent ? (sharing && !Pairing.ValidVerifier(saved)) : !Pairing.Digits(password, 6))) { throw new ArgumentException("Invalid numeric invitation"); }
+        host = sharing;
+        modulus = Pairing.Integer(Convert.FromHexString(Pairing.Prime));
+        generator = Pairing.Integer(new byte[] { 2 });
+        multiplier = Pairing.Integer(Pairing.HashPair(modulus.ToBytesBE(Pairing.Width), generator.ToBytesBE(Pairing.Width)));
+        exponent = Pairing.Integer(Pairing.RandomBytes(32));
+        if (exponent.IsZero()) { throw new Exception("Invalid random exponent"); }
+        if (persistent) { context = "ZanDesk/fixed/1/" + code; }
+        if (!persistent || !host) { identity = Sha256.Hash(Encoding.GetBytes(persistent ? "ZanDesk/fixed/1/" + password : code + ":" + password)); }
+        BigInt value = BigInt.ModPow(generator, exponent, modulus);
+        offer = new byte[4 + Pairing.Width + (host ? 16 : 0)];
+        offer[0] = 90; offer[1] = 68; offer[2] = 2; offer[3] = (byte)(host ? 1 : 2);
+        if (host) {
+            byte[] salt = persistent ? Convert.FromHexString(saved.Substring(0, 32)) : Pairing.RandomBytes(16);
+            Array.Copy(salt, 0, offer, 4 + Pairing.Width, 16);
+            if (persistent) { verifier = Pairing.Integer(Convert.FromHexString(saved.Substring(32))); }
+            else { verifier = BigInt.ModPow(generator, Pairing.Integer(Pairing.HashPair(salt, identity)), modulus); }
+            value = BigInt.Mod(BigInt.Add(value, BigInt.Mul(multiplier, verifier)), modulus);
+        }
+        local = value.ToBytesBE(Pairing.Width);
+        Array.Copy(local, 0, offer, 4, Pairing.Width);
+    }
+
+    public byte[] Accept(byte[] packet, int n) {
+        if (n != 4 + Pairing.Width + (host ? 0 : 16) || packet.Length < n || packet[0] != 90 ||
+            packet[1] != 68 || packet[2] != 2 || packet[3] != (host ? 2 : 1)) { return null; }
+        byte[] remote = new byte[Pairing.Width];
+        Array.Copy(packet, 4, remote, 0, Pairing.Width);
+        BigInt other = Pairing.Integer(remote);
+        if (other.IsZero() || BigInt.Cmp(other, modulus) >= 0) { return null; }
+        byte[] transcript = host ? Pairing.HashPair(remote, local) : Pairing.HashPair(local, remote);
+        BigInt u = Pairing.Integer(transcript);
+        if (u.IsZero()) { return null; }
+        BigInt shared = null;
+        if (host) {
+            BigInt factor = BigInt.ModPow(verifier, u, modulus);
+            shared = BigInt.ModPow(BigInt.Mul(other, factor), exponent, modulus);
+        } else {
+            byte[] salt = new byte[16];
+            Array.Copy(packet, 4 + Pairing.Width, salt, 0, 16);
+            BigInt x = Pairing.Integer(Pairing.HashPair(salt, identity));
+            BigInt v = BigInt.ModPow(generator, x, modulus);
+            BigInt mask = BigInt.Mod(BigInt.Mul(multiplier, v), modulus);
+            BigInt baseValue = BigInt.Sub(BigInt.Add(other, modulus), mask);
+            shared = BigInt.ModPow(baseValue, BigInt.Add(exponent, BigInt.Mul(u, x)), modulus);
+        }
+        if (BigInt.Cmp(shared, BigInt.One()) <= 0) { return null; }
+        return Hkdf.Derive(transcript, shared.ToBytesBE(Pairing.Width), Encoding.GetBytes(context), 64);
+    }
+}

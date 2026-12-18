@@ -1,0 +1,89 @@
+using System;
+using System.Threading;
+using System.IO;
+
+class DeviceTest {
+    static void Check(bool ok, string label) { if (!ok) { throw new Exception(label); } }
+
+    static DeviceRequest Call(string action, string token, string id, string note, int expected) {
+        DeviceRequest job = new DeviceRequest(action);
+        string prefix = id == "expired" ? "expired/" : "";
+        DeviceTest.Check(job.Endpoint(File.ReadAllText(prefix + "endpoint").Trim()), "Endpoint");
+        job.pin = File.ReadAllText(prefix + "pin").Trim();
+        if (expected == 0) {
+            if (id == "untrusted") { job.pin = ""; }
+            else if (id == "hostname") { job.host = "localhost"; }
+            else if (id != "expired") { job.pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }
+        }
+        job.token = token;
+        if (action == "register" || action == "login") { job.Credentials("helper_1", "synthetic-test-value"); }
+        if (action == "bind" || action == "heartbeat") { job.Presence(id, note); }
+        else if (id != "" && expected != 0) { job.Device(id, note); }
+        DeviceTest.Check(job.Start(), "Worker start");
+        for (int i = 0; i < 1500 && !job.Done(); i++) { Thread.Sleep(10); }
+        DeviceTest.Check(job.Done() && job.status == expected, action + " " + id + " status " + Convert.ToString(job.status));
+        return job;
+    }
+
+    static void Main() {
+        string id = "0000123456789012";
+        string note = "家里的电脑 \"A\"";
+        DeviceStore store = new DeviceStore("profile", true);
+        DeviceTest.Check(Pairing.Digits(store.id, 16), "Local ID");
+        string record = Pairing.MakeVerifier("927361853029");
+        DeviceTest.Check(store.SaveVerifier(record) && store.Verifier() == record && !store.local.Json().Contains(record), "Private verifier");
+        DeviceTest.Check(store.SaveVerifier("") && store.Verifier() == "", "Remove verifier");
+        store.local.Seen(id);
+        store.local.rows[0].note = note;
+        store.local.Seen("0000123400000000");
+        store.local.Seen(id);
+        store.Save();
+        store.Remember(id, "192.168.1.42");
+        store.Remember(id, "203.0.113.1");
+        DeviceStore again = new DeviceStore("profile", true);
+        DeviceTest.Check(store.id == again.id && again.local.rows.Count == 2 && again.local.rows[0].note == note, "History persistence");
+        DeviceTest.Check(again.local.rows[0].Display() == "0000 1234" && again.local.rows[1].Display() == "0000 1234", "Eight digits");
+        DeviceTest.Check(again.local.rows[1].note == "" && again.local.Caption(again.local.rows[0]).EndsWith("同号设备"), "Independent notes for matching public IDs");
+        DeviceTest.Check(again.Address(id) == "192.168.1.42" && !again.local.Json().Contains("192.168"), "Local-only IP");
+        again.SelectAccount("localhost:7000", "helper_1");
+        string proof = again.Binding(true);
+        DeviceTest.Check(again.Address(id) == "" && proof.Length == 64 && !again.local.Json().Contains(proof), "Scope and private proof");
+        again.SelectAccount("localhost:7000", "helper_2");
+        DeviceTest.Check(again.Binding(false) == "", "Separate binding");
+        again.SelectAccount("localhost:7000", "HELPER_1");
+        DeviceTest.Check(again.Binding(false) == proof, "Restored binding");
+        DeviceRequest test = new DeviceRequest("list");
+        DeviceTest.Check(!test.Endpoint("http://localhost:7443") && !test.Endpoint("https://user@localhost/") && !test.Endpoint("localhost/path") && !test.Endpoint("localhost:65536"), "Reject unsafe endpoints");
+        Console.WriteLine("PASS 8-digit ID, collision isolation, ordering, note, persistence, endpoint policy");
+        if (!File.Exists("endpoint")) { return; }
+        string code = File.ReadAllText("data/connection.txt");
+        DeviceTest.Check(test.Setup(code) && test.pin == File.ReadAllText("pin") && test.Authority() == File.ReadAllText("endpoint"), "Parse server setup");
+        string address = test.Authority();
+        DeviceTest.Check(again.SavePin(address, test.pin), "Save pin");
+        DeviceStore restarted = new DeviceStore("profile", true);
+        DeviceTest.Check(restarted.ReadPin(address) == test.pin && restarted.ReadPin(address + "1") == "", "Pin isolation and restart");
+        DeviceTest.Check(!test.Setup(code.Trim() + "#bad") && !test.Setup(address + "#") && !test.Setup(address + "#wrong"), "Malformed setup");
+        DeviceTest.Check(test.Setup("https://LOCALHOST:07000/") && test.Authority() == "localhost:7000" && test.pin == "", "Normalize TLS authority");
+        Console.WriteLine("PASS server code parsing, malformed input, pinned authority persistence and isolation");
+        DeviceTest.Call("register", "", "untrusted", "", 0);
+        DeviceTest.Call("register", "", "hostname", "", 0);
+        DeviceTest.Call("register", "", "expired", "", 0);
+        DeviceTest.Call("register", "", "", "", 0);
+        string first = DeviceTest.Call("register", "", "", "", 200).token;
+        string second = DeviceTest.Call("login", "", "", "", 200).token;
+        DeviceTest.Call("seen", first, id, "", 200);
+        DeviceTest.Call("edit", first, id, note, 200);
+        DeviceRequest sync = DeviceTest.Call("list", second, "", "", 200);
+        DeviceTest.Check(sync.devices.rows.Count == 1 && sync.devices.rows[0].note == note, "Cross device note");
+        DeviceTest.Call("bind", first, id, proof, 200);
+        DeviceTest.Call("heartbeat", first, id, proof, 200);
+        DeviceTest.Check(DeviceTest.Call("list", second, "", "", 200).devices.rows[0].presence == "online", "Presence");
+        DeviceTest.Call("unbind", second, id, "", 200);
+        DeviceTest.Call("heartbeat", first, id, proof, 409);
+        DeviceTest.Call("delete", second, id, "", 200);
+        DeviceTest.Check(DeviceTest.Call("list", first, "", "", 200).devices.rows.Count == 0, "Cross device removal");
+        DeviceTest.Call("logout", first, "", "", 204);
+        DeviceTest.Call("list", first, "", "", 401);
+        Console.WriteLine("PASS untrusted issuer, hostname mismatch, expiry, TLS pin, registration, second login, sync and logout");
+    }
+}

@@ -1,0 +1,390 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+// Compile this file and helper/MouseOutput.zan with -D ZANDESK_INPUT_TEST.
+// Linux also links -l X11. Use a private 800x600 Xvfb with us(altgr-intl) and
+// set ZANDESK_XVFB_DISPLAY to the DISPLAY assigned by the isolated launcher.
+class InputTest {
+    public static void Main() {
+        InputTest.Check(MacKeyMap.VirtualKey(323) == 8 && MacKeyMap.Flags(323) == 0x100000L && MacKeyMap.VirtualKey(342) == 9 &&
+            MacKeyMap.VirtualKey(345) == 6 && MacKeyMap.Flags(345) == 0x120000L && MacKeyMap.VirtualKey(337) == -1, "Mac command mapping");
+        #if WINDOWS && ZANDESK_INPUT_TEST
+        InputTest.ResetWindows();
+        InputTest.TestValidation();
+        InputTest.Check(InputTest.opens == 0 && InputTest.sends == 0, "invalid inputs reached Windows APIs");
+        InputTest.TestWindows();
+        Console.WriteLine("InputTest Windows mock passed");
+        #elif LINUX && !ANDROID && !OHOS && ZANDESK_INPUT_TEST
+        InputTest.TestXvfb();
+        Console.WriteLine("InputTest Xvfb passed");
+        #elif MACOS
+        Console.WriteLine("macOS input requires an isolated, authorized test desktop");
+        #elif !WINDOWS && (!LINUX || ANDROID || OHOS)
+        InputTest.Check(!MouseOutput.Move(0, 0) && !MouseOutput.DoubleClick(0, 0)
+            && !MouseOutput.Scroll(0, 0, 1) && !MouseOutput.Drag(0, 0, 1, 1)
+            && !MouseOutput.Key(13) && !MouseOutput.TypeText("x"), "unsupported input must return false");
+        Console.WriteLine("InputTest unsupported platform passed");
+        #else
+        InputTest.Check(false, "compile InputTest with -D ZANDESK_INPUT_TEST");
+        #endif
+    }
+
+    private static void Check(bool ok, string message) {
+        if (!ok) {
+            Console.WriteLine("FAIL: " + message);
+            Environment.Exit(1);
+        }
+    }
+
+    private static string Ascii(int length) {
+        byte[] bytes = new byte[length];
+        NativeMemory.Fill((nint)bytes, 'a', length);
+        return bytes.ToStr();
+    }
+
+    private static void TestValidation() {
+        InputTest.Check(!MouseOutput.Click(10000, 0, false) && !MouseOutput.Move(-1, 0)
+            && !MouseOutput.DoubleClick(0, 10000) && !MouseOutput.Scroll(0, -1, 1), "coordinate range");
+        InputTest.Check(!MouseOutput.Drag(10000, 0, 0, 0) && !MouseOutput.Drag(0, 0, 0, -1), "drag endpoints");
+        InputTest.Check(!MouseOutput.Scroll(0, 0, 0) && !MouseOutput.Scroll(0, 0, -6)
+            && !MouseOutput.Scroll(0, 0, 6), "scroll range");
+        int[] rejected = new int[] { -2147483647 - 1, -1, 0, 10, 16, 41, 45, 47, 65, 111, 124, 256 + 'B', 256 + 'a', 2147483647 };
+        for (int i = 0; i < rejected.Length; i++) {
+            InputTest.Check(!MouseOutput.Key(rejected[i]), "unexpected key code " + Convert.ToString(rejected[i]));
+        }
+        byte[] nul = new byte[] { 65, 0, 66 };
+        byte[] overlong = new byte[] { 0xC0, 0xAF };
+        byte[] surrogate = new byte[] { 0xED, 0xA0, 0x80 };
+        byte[] truncated = new byte[] { 0xF0, 0x9F, 0x98 };
+        InputTest.Check(!MouseOutput.TypeText(null) && !MouseOutput.TypeText("")
+            && !MouseOutput.TypeText(InputTest.Ascii(1001)) && !MouseOutput.TypeText(InputTest.Ascii(999) + "é"), "UTF-8 byte length");
+        InputTest.Check(!MouseOutput.TypeText("a\nb") && !MouseOutput.TypeText("a\rb") && !MouseOutput.TypeText("a\tb")
+            && !MouseOutput.TypeText(nul.ToStr()) && !MouseOutput.TypeText(Encoding.Utf8FromCodePoint(0x7F))
+            && !MouseOutput.TypeText(Encoding.Utf8FromCodePoint(0x85))
+            && !MouseOutput.TypeText(Encoding.Utf8FromCodePoint(0x2028))
+            && !MouseOutput.TypeText(Encoding.Utf8FromCodePoint(0x2029)), "control and line break rejection");
+        InputTest.Check(!MouseOutput.TypeText(overlong.ToStr()) && !MouseOutput.TypeText(surrogate.ToStr())
+            && !MouseOutput.TypeText(truncated.ToStr()), "invalid UTF-8 rejection");
+    }
+
+    #if WINDOWS && ZANDESK_INPUT_TEST
+    private static int opens;
+    private static int closes;
+    private static int sends;
+    private static int used;
+    private static int prefix;
+    private static int failedReleases;
+    private static bool available;
+    private static byte[] observed = new byte[2010 * 40];
+    private static int[] offsets = new int[8];
+    private static int[] counts = new int[8];
+
+    private static void ResetWindows() {
+        InputTest.opens = 0;
+        InputTest.closes = 0;
+        InputTest.sends = 0;
+        InputTest.used = 0;
+        InputTest.prefix = -1;
+        InputTest.failedReleases = 0;
+        InputTest.available = true;
+    }
+
+    public static nint OpenInputDesktop(int flags, int inherit, int access) {
+        InputTest.Check(flags == 0 && inherit == 0 && access == 1, "unexpected desktop permissions");
+        InputTest.opens++;
+        return InputTest.available ? (nint)11 : (nint)0;
+    }
+
+    public static int CloseDesktop(nint desktop) {
+        InputTest.Check(desktop == (nint)11, "unexpected desktop handle");
+        InputTest.closes++;
+        return 1;
+    }
+
+    public static int SendInput(int count, nint inputs, int size) {
+        int call = InputTest.sends++;
+        InputTest.Check(size == (sizeof(nint) == 8 ? 40 : 28) && count > 0 && call < InputTest.offsets.Length
+            && InputTest.used + count * size <= InputTest.observed.Length, "invalid SendInput ABI or count");
+        InputTest.offsets[call] = InputTest.used;
+        InputTest.counts[call] = count;
+        NativeMemory.Copy((nint)InputTest.observed + (nint)InputTest.used, inputs, count * size);
+        InputTest.used += count * size;
+        if (call == 0 && InputTest.prefix >= 0) { return InputTest.prefix; }
+        if (call > 0 && InputTest.failedReleases > 0) {
+            InputTest.failedReleases--;
+            return 0;
+        }
+        return count;
+    }
+
+    private static nint InputAddress(int call, int index, int type) {
+        int size = sizeof(nint) == 8 ? 40 : 28;
+        InputTest.Check(call < InputTest.sends && index < InputTest.counts[call], "missing Windows input event");
+        nint address = (nint)InputTest.observed + (nint)(InputTest.offsets[call] + index * size);
+        InputTest.Check(NativeMemory.At<int>(address, 0L) == type, "unexpected INPUT type");
+        return address + (nint)sizeof(nint);
+    }
+
+    private static void WinMouse(int call, int index, int flags, int x, int y, int wheel) {
+        Span<int> input = new Span<int>(InputTest.InputAddress(call, index, 0), 4);
+        InputTest.Check(input[0] == x && input[1] == y && input[2] == wheel && input[3] == flags, "Windows mouse event fields");
+    }
+
+    private static void WinKey(int call, int index, int vk, int scan, int flags) {
+        Span<ushort> words = new Span<ushort>(InputTest.InputAddress(call, index, 1), 4);
+        InputTest.Check(words[0] == vk && words[1] == scan && words[2] == flags && words[3] == 0, "Windows keyboard event fields");
+    }
+
+    private static void TestWindows() {
+        InputTest.available = false;
+        InputTest.Check(!MouseOutput.Supported() && !MouseOutput.Move(0, 0) && InputTest.sends == 0
+            && InputTest.closes == 0, "unavailable desktop");
+        InputTest.ResetWindows();
+        InputTest.Check(MouseOutput.Supported() && InputTest.opens == 1 && InputTest.closes == 1, "desktop supported");
+        InputTest.Check(MouseOutput.Move(0, 9999) && InputTest.counts[0] == 1, "Windows move");
+        InputTest.WinMouse(0, 0, 0x8001, 0, 65535, 0);
+
+        InputTest.ResetWindows();
+        InputTest.Check(MouseOutput.Click(0, 0, true) && InputTest.counts[0] == 3, "Windows right click");
+        InputTest.WinMouse(0, 1, 8, 0, 0, 0);
+        InputTest.WinMouse(0, 2, 16, 0, 0, 0);
+        InputTest.Check(MouseOutput.DoubleClick(9999, 0) && InputTest.counts[1] == 5, "Windows double click");
+        for (int i = 1; i < 5; i += 2) {
+            InputTest.WinMouse(1, i, 2, 0, 0, 0);
+            InputTest.WinMouse(1, i + 1, 4, 0, 0, 0);
+        }
+        InputTest.Check(MouseOutput.Scroll(0, 9999, 5) && MouseOutput.Scroll(9999, 0, -5), "Windows scroll limits");
+        InputTest.WinMouse(2, 1, 0x800, 0, 0, 600);
+        InputTest.WinMouse(3, 1, 0x800, 0, 0, -600);
+
+        InputTest.ResetWindows();
+        InputTest.Check(MouseOutput.Drag(0, 9999, 9999, 0) && InputTest.sends == 1 && InputTest.counts[0] == 4, "Windows drag batch");
+        InputTest.WinMouse(0, 0, 0x8001, 0, 65535, 0);
+        InputTest.WinMouse(0, 1, 2, 0, 0, 0);
+        InputTest.WinMouse(0, 2, 0xA001, 65535, 0, 0);
+        InputTest.WinMouse(0, 3, 4, 0, 0, 0);
+        for (int sent = 0; sent < 4; sent++) {
+            InputTest.ResetWindows();
+            InputTest.prefix = sent;
+            InputTest.failedReleases = 1;
+            InputTest.Check(!MouseOutput.Drag(0, 0, 9999, 9999), "partial Windows drag must report failure");
+            InputTest.Check(InputTest.sends == (sent < 2 ? 1 : 3), "Windows drag release attempts");
+            if (sent >= 2) {
+                InputTest.WinMouse(1, 0, 4, 0, 0, 0);
+                InputTest.WinMouse(2, 0, 4, 0, 0, 0);
+            }
+        }
+
+        int[] keys = new int[] { 8, 9, 13, 27, 32, 33, 34, 35, 36, 37, 38, 39, 40, 46,
+            112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123 };
+        for (int i = 0; i < keys.Length; i++) {
+            InputTest.ResetWindows();
+            int key = keys[i];
+            int flags = (key >= 33 && key <= 40) || key == 46 ? 1 : 0;
+            InputTest.Check(MouseOutput.Key(key) && InputTest.counts[0] == 2, "allowed Windows key");
+            InputTest.WinKey(0, 0, key, 0, flags);
+            InputTest.WinKey(0, 1, key, 0, flags | 2);
+        }
+        string chords = "ACVXZYSF";
+        for (int i = 0; i < chords.Length; i++) {
+            int letter = chords[i];
+            InputTest.ResetWindows();
+            InputTest.Check(MouseOutput.Key(256 + letter) && InputTest.counts[0] == 4, "allowed Windows Ctrl chord");
+            InputTest.WinKey(0, 0, 17, 0, 0);
+            InputTest.WinKey(0, 1, letter, 0, 0);
+            InputTest.WinKey(0, 2, letter, 0, 2);
+            InputTest.WinKey(0, 3, 17, 0, 2);
+        }
+        InputTest.ResetWindows();
+        InputTest.prefix = 2;
+        InputTest.Check(!MouseOutput.Key(256 + 'C') && InputTest.sends == 3, "partial Ctrl chord");
+        InputTest.WinKey(1, 0, 'C', 0, 2);
+        InputTest.WinKey(2, 0, 17, 0, 2);
+
+        InputTest.ResetWindows();
+        InputTest.Check(MouseOutput.TypeText("Aé😀" + Encoding.Utf8FromCodePoint(0xFFFD)) && InputTest.counts[0] == 10, "Windows Unicode batch");
+        int[] units = new int[] { 0x41, 0xE9, 0xD83D, 0xDE00, 0xFFFD };
+        for (int i = 0; i < units.Length; i++) {
+            InputTest.WinKey(0, i * 2, 0, units[i], 4);
+            InputTest.WinKey(0, i * 2 + 1, 0, units[i], 6);
+        }
+        InputTest.ResetWindows();
+        InputTest.prefix = 1;
+        InputTest.Check(!MouseOutput.TypeText("😀") && InputTest.sends == 2, "partial Unicode batch");
+        InputTest.WinKey(1, 0, 0, 0xD83D, 6);
+        InputTest.ResetWindows();
+        InputTest.Check(MouseOutput.TypeText(InputTest.Ascii(1000)) && InputTest.counts[0] == 2000, "maximum text bytes");
+        InputTest.WinKey(0, 1999, 0, 'a', 6);
+    }
+    #endif
+
+    #if LINUX && !ANDROID && !OHOS && ZANDESK_INPUT_TEST
+    [DllImport("crt", EntryPoint = "XOpenDisplay")]
+    private static extern nint XOpenDisplay(nint name);
+    [DllImport("crt", EntryPoint = "XCloseDisplay")]
+    private static extern int XCloseDisplay(nint display);
+    [DllImport("crt", EntryPoint = "XConnectionNumber")]
+    private static extern int XConnectionNumber(nint display);
+    [DllImport("crt", EntryPoint = "getsockopt")]
+    private static extern int GetSockOpt(int fd, int level, int option, nint value, nint length);
+    [DllImport("crt", EntryPoint = "XDefaultRootWindow")]
+    private static extern nint XDefaultRootWindow(nint display);
+    [DllImport("crt", EntryPoint = "XCreateSimpleWindow")]
+    private static extern nint XCreateSimpleWindow(nint display, nint root, int x, int y, uint width, uint height, uint border, long color, long background);
+    [DllImport("crt", EntryPoint = "XSelectInput")]
+    private static extern int XSelectInput(nint display, nint window, long mask);
+    [DllImport("crt", EntryPoint = "XMapWindow")]
+    private static extern int XMapWindow(nint display, nint window);
+    [DllImport("crt", EntryPoint = "XSetInputFocus")]
+    private static extern int XSetInputFocus(nint display, nint window, int revert, long time);
+    [DllImport("crt", EntryPoint = "XSync")]
+    private static extern int XSync(nint display, int discard);
+    [DllImport("crt", EntryPoint = "XPending")]
+    private static extern int XPending(nint display);
+    [DllImport("crt", EntryPoint = "XNextEvent")]
+    private static extern int XNextEvent(nint display, nint result);
+    [DllImport("crt", EntryPoint = "XKeysymToKeycode")]
+    private static extern byte XKeysymToKeycode(nint display, long symbol);
+    [DllImport("crt", EntryPoint = "XGetPointerMapping")]
+    private static extern int XGetPointerMapping(nint display, nint mapping, int size);
+    [DllImport("crt", EntryPoint = "XSetPointerMapping")]
+    private static extern int XSetPointerMapping(nint display, nint mapping, int size);
+
+    private static byte[] eventData = new byte[192]; // LP64 XEvent
+
+    private static void VerifyXvfb(nint display) {
+        byte[] credentials = new byte[16];
+        Span<int> fields = new Span<int>((nint)credentials, 4);
+        fields[3] = 12;
+        // Check the local socket peer before selecting events or sending input.
+        InputTest.Check(InputTest.GetSockOpt(InputTest.XConnectionNumber(display), 1, 17,
+            (nint)credentials, (nint)credentials + (nint)12) == 0 && fields[3] == 12 && fields[0] > 0, "no local X11 peer credentials");
+        string peer = "/proc/" + Convert.ToString(fields[0]) + "/comm";
+        InputTest.Check(File.ReadAllText(peer).Trim() == "Xvfb", "test requires an Xvfb server");
+    }
+
+    private static void XEvent(nint display, int type, int detail, int state) {
+        InputTest.Check(InputTest.XPending(display) > 0, "missing X11 event of type " + Convert.ToString(type));
+        InputTest.XNextEvent(display, (nint)InputTest.eventData);
+        Span<int> fields = new Span<int>((nint)InputTest.eventData, 22);
+        InputTest.Check(fields[0] == type && (detail == 0 || fields[21] == detail)
+            && (fields[20] & 0x19D) == state, "X11 event type, detail or modifier state");
+    }
+
+    private static void XPixels(int x, int y) {
+        Span<int> fields = new Span<int>((nint)InputTest.eventData, 20);
+        InputTest.Check(fields[18] == x && fields[19] == y, "X11 pointer coordinates");
+    }
+
+    private static void XStroke(nint display, int symbol, int state) {
+        int key = (int)InputTest.XKeysymToKeycode(display, (long)symbol);
+        InputTest.Check(key != 0, "missing keysym in the Xvfb fixture layout");
+        InputTest.XEvent(display, 2, key, state);
+        InputTest.XEvent(display, 3, key, state);
+    }
+
+    private static void TestRemappedButtons(nint display) {
+        byte[] mapping = new byte[256];
+        int count = InputTest.XGetPointerMapping(display, (nint)mapping, mapping.Length);
+        InputTest.Check(count >= 5 && mapping[0] == 1 && mapping[2] == 3 && mapping[3] == 4 && mapping[4] == 5,
+            "unexpected initial Xvfb pointer mapping");
+        mapping[0] = 3;
+        mapping[2] = 1;
+        mapping[3] = 5;
+        mapping[4] = 4;
+        InputTest.Check(InputTest.XSetPointerMapping(display, (nint)mapping, count) == 0, "cannot remap Xvfb fixture buttons");
+        InputTest.XSync(display, 1);
+        InputTest.Check(MouseOutput.Drag(0, 9999, 9999, 0), "X11 drag with remapped buttons");
+        InputTest.XEvent(display, 6, 0, 0);
+        InputTest.XEvent(display, 4, 1, 0);
+        InputTest.XEvent(display, 6, 0, 256);
+        InputTest.XEvent(display, 5, 1, 256);
+        InputTest.Check(MouseOutput.Scroll(0, 0, 1), "X11 scroll with remapped buttons");
+        InputTest.XEvent(display, 6, 0, 0);
+        InputTest.XEvent(display, 4, 4, 0);
+        InputTest.XEvent(display, 5, 4, 0);
+    }
+
+    private static void TestXvfb() {
+        string expected = Environment.GetEnvironmentVariable("ZANDESK_XVFB_DISPLAY");
+        InputTest.Check(expected != null && expected.StartsWith(":") && expected == Environment.GetEnvironmentVariable("DISPLAY"),
+            "use a private Xvfb and supply its exact DISPLAY");
+        nint display = InputTest.XOpenDisplay(0);
+        InputTest.Check(display != 0, "cannot open Xvfb");
+        try {
+            InputTest.VerifyXvfb(display);
+            nint window = InputTest.XCreateSimpleWindow(display, InputTest.XDefaultRootWindow(display), 0, 0, 800U, 600U, 0U, 0L, 0L);
+            InputTest.XSelectInput(display, window, 0x4FL);
+            InputTest.XMapWindow(display, window);
+            InputTest.XSetInputFocus(display, window, 0, 0L);
+            InputTest.XSync(display, 1);
+            InputTest.Check(MouseOutput.Supported(), "XTEST and XRandR support");
+            InputTest.TestValidation();
+            InputTest.Check(InputTest.XPending(display) == 0, "invalid inputs must emit no X11 events");
+
+            InputTest.Check(MouseOutput.Move(9999, 0), "X11 move");
+            InputTest.XEvent(display, 6, 0, 0);
+            InputTest.XPixels(799, 0);
+            InputTest.Check(MouseOutput.Click(0, 9999, true), "X11 right click");
+            InputTest.XEvent(display, 6, 0, 0);
+            InputTest.XPixels(0, 599);
+            InputTest.XEvent(display, 4, 3, 0);
+            InputTest.XEvent(display, 5, 3, 0);
+            InputTest.Check(MouseOutput.DoubleClick(9999, 9999), "X11 double click");
+            InputTest.XEvent(display, 6, 0, 0);
+            for (int i = 0; i < 2; i++) {
+                InputTest.XEvent(display, 4, 1, 0);
+                InputTest.XEvent(display, 5, 1, 256);
+            }
+            InputTest.Check(MouseOutput.Scroll(9999, 0, 5), "X11 scroll up");
+            InputTest.XEvent(display, 6, 0, 0);
+            for (int i = 0; i < 5; i++) {
+                InputTest.XEvent(display, 4, 4, 0);
+                InputTest.XEvent(display, 5, 4, 0);
+            }
+            InputTest.Check(MouseOutput.Scroll(0, 0, -1), "X11 scroll down");
+            InputTest.XEvent(display, 6, 0, 0);
+            InputTest.XEvent(display, 4, 5, 0);
+            InputTest.XEvent(display, 5, 5, 0);
+            InputTest.Check(MouseOutput.Drag(0, 9999, 9999, 0), "X11 drag");
+            InputTest.XEvent(display, 6, 0, 0);
+            InputTest.XPixels(0, 599);
+            InputTest.XEvent(display, 4, 1, 0);
+            InputTest.XEvent(display, 6, 0, 256);
+            InputTest.XPixels(799, 0);
+            InputTest.XEvent(display, 5, 1, 256);
+            InputTest.XPixels(799, 0);
+            InputTest.Check(MouseOutput.Move(0, 0), "X11 move after drag");
+            InputTest.XEvent(display, 6, 0, 0);
+
+            InputTest.Check(MouseOutput.Key(46) && MouseOutput.Key(123), "X11 Delete and F12");
+            InputTest.XStroke(display, 0xFFFF, 0);
+            InputTest.XStroke(display, 0xFFC9, 0);
+            InputTest.Check(MouseOutput.Key(256 + 'C'), "X11 Ctrl+C");
+            int ctrl = (int)InputTest.XKeysymToKeycode(display, 0xFFE3L);
+            InputTest.XEvent(display, 2, ctrl, 0);
+            InputTest.XStroke(display, 'c', 4);
+            InputTest.XEvent(display, 3, ctrl, 4);
+            InputTest.Check(!MouseOutput.TypeText("a😀") && InputTest.XPending(display) == 0, "X11 unmappable text must emit no prefix");
+            InputTest.Check(MouseOutput.TypeText("aBé"), "X11 plain, Shift and AltGr text");
+            InputTest.XStroke(display, 'a', 0);
+            int shift = (int)InputTest.XKeysymToKeycode(display, 0xFFE1L);
+            InputTest.XEvent(display, 2, shift, 0);
+            InputTest.XStroke(display, 'B', 1);
+            InputTest.XEvent(display, 3, shift, 1);
+            int altgr = (int)InputTest.XKeysymToKeycode(display, 0xFE03L);
+            InputTest.XEvent(display, 2, altgr, 0);
+            InputTest.XStroke(display, 0xE9, 128);
+            InputTest.XEvent(display, 3, altgr, 128);
+            InputTest.Check(MouseOutput.Key(13), "X11 Enter after text");
+            InputTest.XStroke(display, 0xFF0D, 0);
+            InputTest.TestRemappedButtons(display);
+            InputTest.Check(InputTest.XPending(display) == 0, "unexpected extra X11 input events");
+        } finally {
+            InputTest.XCloseDisplay(display);
+        }
+    }
+    #endif
+}

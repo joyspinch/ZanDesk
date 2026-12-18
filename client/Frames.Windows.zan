@@ -1,0 +1,94 @@
+#if WINDOWS
+using System;
+using Zan.Drawing;
+
+public partial class Frames {
+    [DllImport("user32", EntryPoint = "GetSystemMetrics")]
+    private static extern int GetSystemMetrics(int index);
+
+    [DllImport("user32", EntryPoint = "GetDC")]
+    private static extern nint GetDC(nint window);
+
+    [DllImport("user32", EntryPoint = "ReleaseDC")]
+    private static extern int ReleaseDC(nint window, nint dc);
+
+    [DllImport("gdi32", EntryPoint = "CreateCompatibleDC")]
+    private static extern nint CreateCompatibleDC(nint dc);
+
+    [DllImport("gdi32", EntryPoint = "DeleteDC")]
+    private static extern int DeleteDC(nint dc);
+
+    [DllImport("gdi32", EntryPoint = "CreateDIBSection")]
+    private static extern nint CreateDIBSection(nint dc, nint info, int usage, ref nint bits, nint section, int offset);
+
+    [DllImport("gdi32", EntryPoint = "SelectObject")]
+    private static extern nint SelectObject(nint dc, nint obj);
+
+    [DllImport("gdi32", EntryPoint = "DeleteObject")]
+    private static extern int DeleteObject(nint obj);
+
+    [DllImport("gdi32", EntryPoint = "SetStretchBltMode")]
+    private static extern int SetStretchBltMode(nint dc, int mode);
+
+    [DllImport("gdi32", EntryPoint = "SetBrushOrgEx")]
+    private static extern int SetBrushOrgEx(nint dc, int x, int y, nint previous);
+
+    [DllImport("gdi32", EntryPoint = "StretchBlt")]
+    private static extern int StretchBlt(nint dst, int x, int y, int width, int height,
+        nint src, int srcX, int srcY, int srcWidth, int srcHeight, int operation);
+
+    [DllImport("gdi32", EntryPoint = "GdiFlush")]
+    private static extern int GdiFlush();
+
+    private static int PrimaryWidth() { return Frames.GetSystemMetrics(0); } // SM_CXSCREEN
+    private static int PrimaryHeight() { return Frames.GetSystemMetrics(1); } // SM_CYSCREEN
+
+    private static ImageBuffer CapturePrimary() {
+        int sourceWidth = Frames.PrimaryWidth();
+        int sourceHeight = Frames.PrimaryHeight();
+        if (sourceWidth <= 0 || sourceHeight <= 0) return null;
+        int width = 0;
+        int height = 0;
+        Frames.Fit(sourceWidth, sourceHeight, Frames.MaxWidth, Frames.MaxHeight, out width, out height);
+
+        nint screen = Frames.GetDC(0);
+        if (screen == 0) return null;
+        nint dc = 0;
+        nint bitmap = 0;
+        nint previous = 0;
+        try {
+            dc = Frames.CreateCompatibleDC(screen);
+            if (dc == 0) return null;
+
+            // A top-down 32-bit BI_RGB DIB provides packed BGRX in ImageBuffer row order.
+            int[] info = new int[10];
+            info[0] = 40;
+            info[1] = width;
+            info[2] = -height;
+            info[3] = (32 << 16) | 1; // biBitCount and biPlanes
+            nint bits = 0;
+            bitmap = Frames.CreateDIBSection(dc, (nint)info, 0, ref bits, 0, 0);
+            if (bitmap == 0 || bits == 0) return null;
+            previous = Frames.SelectObject(dc, bitmap);
+            if (previous == 0 || previous == (nint)-1) return null;
+
+            const int Halftone = 4;
+            const int SrcCopyWithLayeredWindows = 0x40CC0020;
+            if (Frames.SetStretchBltMode(dc, Halftone) == 0 || Frames.SetBrushOrgEx(dc, 0, 0, 0) == 0) return null;
+            if (Frames.StretchBlt(dc, 0, 0, width, height, screen, 0, 0, sourceWidth, sourceHeight, SrcCopyWithLayeredWindows) == 0
+                || Frames.GdiFlush() == 0) return null;
+
+            ImageBuffer image = new ImageBuffer(width, height);
+            if (image.IsEmpty) return null;
+            // The JPEG encoder reads RGB and ignores GDI's undefined high byte.
+            NativeMemory.Copy(image.Pixels, bits, width * height * 4);
+            return image;
+        } finally {
+            if (previous != 0 && previous != (nint)-1) Frames.SelectObject(dc, previous);
+            if (dc != 0) Frames.DeleteDC(dc);
+            if (bitmap != 0) Frames.DeleteObject(bitmap);
+            Frames.ReleaseDC(0, screen);
+        }
+    }
+}
+#endif

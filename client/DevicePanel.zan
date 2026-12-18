@@ -1,0 +1,497 @@
+using System;
+using System.IO;
+using Zan.Gui;
+using Zan.Gui.Backend;
+using Zan.Gui.Markup;
+using Zan.Gui.Widget;
+#if ANDROID
+using Zan.Gui.Platform.Android;
+#endif
+
+public class DevicePanel {
+    private App window;
+    private Control root;
+    private Control history;
+    private DeskSession session;
+    private DeviceStore store;
+    private DeviceList cloud = new DeviceList();
+    private DeviceRequest job;
+    private List<string> pending = new List<string>();
+    private string endpoint = "";
+    private string activePin = "";
+    private string confirmPin = "";
+    private string token = "";
+    private string user = "";
+    private string screen = "home";
+    private string editing = "";
+    private string message = "";
+    private bool removing;
+    private bool confirmLogout;
+    private bool paused;
+    private int page;
+    private long refreshAt;
+    private long heartbeatAt;
+    private bool stale;
+    private bool confirmBinding;
+    private string proof = "";
+    private string direct = "";
+
+    public string TakeDirect(out string address) {
+        string id = direct;
+        direct = "";
+        address = id == "" ? "" : store.Address(id);
+        return id;
+    }
+    public string LocalNumber() { return store.id == "" ? "" : store.id.Substring(0, 8); }
+    private bool Bound(string key) {
+        int pos = cloud.Find(key);
+        return token != "" && pos >= 0 && cloud.rows[pos].presence != "";
+    }
+    private string Caption(AssistedDevice d) {
+        string label = this.Current().Caption(d);
+        if (token == "") { return label; }
+        if (stale) { return label + " · 状态未知"; }
+        if (d.presence == "online") { return label + " · 已绑定 · 在线"; }
+        if (d.presence == "offline") { return label + " · 已绑定 · 离线"; }
+        return label + " · 未绑定";
+    }
+    private void Direct(string index) {
+        int i = 0;
+        if (screen != "list" || !int.TryParse(index, out i)) { return; }
+        int at = page * 4 + i;
+        if (at < 0 || at >= this.Current().rows.Count) { return; }
+        string selected = this.Current().rows[at].id;
+        if (selected == store.id) { return; }
+        this.Navigate("home");
+        if (screen == "home") { direct = selected; }
+    }
+    private void ChangeBinding() {
+        if (job != null || token == "") { return; }
+        string key = screen == "account" ? store.id : editing;
+        if (key == "" || (screen != "account" && !this.Bound(key))) { return; }
+        if (!confirmBinding) { confirmBinding = true; this.Render(); return; }
+        confirmBinding = false;
+        this.Send(this.Bound(key) ? "unbind" : "bind");
+    }
+
+    private Input alias;
+    private Input server;
+    private Input username;
+    private Input password;
+
+    private static string Folder() {
+#if ANDROID || IOS
+        string baseDir = Platform.AppFilesDir();
+#elif WINDOWS
+        string baseDir = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+#else
+        string baseDir = Environment.GetEnvironmentVariable("HOME");
+        if (baseDir != null && baseDir != "") { baseDir = Path.Combine(baseDir, ".local/share"); }
+#endif
+        if (baseDir == null || baseDir == "") { return ""; }
+        return Path.Combine(baseDir, "ZanDesk");
+    }
+
+    public void Bind(HtmlHandlers handlers) {
+        handlers.Add("history-open", this.Open);
+        handlers.Add("history-back", () => this.Navigate("home"));
+        handlers.Add("history-refresh", this.Refresh);
+        handlers.Add("previous-page", () => this.Page(-1));
+        handlers.Add("next-page", () => this.Page(1));
+        handlers.AddArg("device-direct", this.Direct);
+        handlers.Add("binding-change", this.ChangeBinding);
+        handlers.Add("unbind-device", this.ChangeBinding);
+        handlers.AddArg("device-edit", this.Edit);
+        handlers.Add("device-save", this.Save);
+        handlers.Add("device-remove", this.Remove);
+        handlers.Add("account-open", () => this.Navigate("account"));
+        handlers.Add("account-login", this.Login);
+        handlers.Add("account-register", () => this.Authenticate("register"));
+        handlers.Add("account-logout", this.Logout);
+        handlers.Add("account-import", () => this.Send("import"));
+    }
+
+    public void Attach(App app, Control document, DeskSession desk) {
+        window = app;
+        root = document;
+        session = desk;
+        store = new DeviceStore(DevicePanel.Folder(), desk.CanHost());
+        session.SetDeviceId(store.id);
+        session.SetVerifier(store.Verifier());
+        this.Show("home-identity", store.id != "");
+        if (store.id != "") {
+            AssistedDevice localDevice = new AssistedDevice(store.id, "");
+            this.LabelText("home-number", localDevice.Display());
+        }
+        history = root.Find("history");
+        alias = (Input)root.Find("device-alias");
+        server = (Input)root.Find("account-server");
+        username = (Input)root.Find("account-name");
+        password = (Input)root.Find("account-password");
+        server.SetText(desk.AccountServer());
+        alias.Submit.Add(this.Save);
+        password.Submit.Add(this.Login);
+        username.Submit.Add(() => password.Focus());
+        server.Submit.Add(() => username.Focus());
+#if ANDROID
+        ((DeskAndroidInput)alias).Configure("设备备注", DeskAndroidInput.TextKeyboard);
+        ((DeskAndroidInput)server).Configure("HTTPS 地址或管理员连接码", DeskAndroidInput.AddressKeyboard);
+        ((DeskAndroidInput)username).Configure("用户名", DeskAndroidInput.AddressKeyboard);
+        ((DeskAndroidInput)password).Configure("账号密码", DeskAndroidInput.AccountKeyboard);
+#endif
+        this.Render();
+    }
+
+    public bool SetFixed(string password) {
+        if (session.Running() || session.State() != 0 || !session.CanHost()) { return false; }
+        try {
+            string value = password == "" ? "" : Pairing.MakeVerifier(password);
+            if (!store.SaveVerifier(value)) { return false; }
+            session.SetVerifier(value);
+            return true;
+        } catch (Exception) { return false; }
+    }
+
+    public void SetServiceAddress(string host, int port) {
+        if (session.AccountPin() == "" && session.SharedAddress()) {
+            server.SetText(host + ":" + Convert.ToString(port));
+        }
+    }
+
+    public bool Opened() { return screen != "home"; }
+    private DeviceList Current() { return token == "" ? store.local : cloud; }
+
+    private void Show(string key, bool shown) {
+        Control control = root.Find(key);
+        if (control != null && control.Visible != shown) { control.Visible = shown; }
+    }
+
+    private void LabelText(string key, string text) {
+        Label label = (Label)root.Find(key);
+        if (label.GetText() == text) { return; }
+        label.Text.Set(text);
+        label.Invalidate();
+    }
+
+    private void ButtonText(string key, string text) {
+        Button button = (Button)root.Find(key);
+        if (button.Label() != text) { button.SetText(text); }
+    }
+
+    private void Render() {
+        bool signed = token != "";
+        bool list = screen == "list";
+        DeviceList data = this.Current();
+        int count = data.rows.Count;
+        string total = Convert.ToString(count);
+        string account = signed ? "我的账号" : "登录同步";
+        this.LabelText("device-summary", count > 0 ? total + " 台设备" : "协助记录");
+        this.ButtonText("account-open", account);
+        this.ButtonText("history-account", account);
+        history.Visible = this.Opened();
+        this.Show("history-back", this.Opened());
+        this.Show("device-list", list);
+        this.Show("device-editor", screen == "edit");
+        this.Show("account-pane", screen == "account");
+        history.SwitchClass("desk-account-pane", !list);
+        this.Show("account-actions", signed);
+        bool mine = this.Bound(store.id);
+        this.Show("binding-options", signed && store.id != "");
+        if (signed && store.id != "") {
+            AssistedDevice self = new AssistedDevice(store.id, "");
+            this.LabelText("binding-hint", "本机 " + self.Display() + (mine ? " 已绑定。登录时向本账号更新在线状态。" : " · 绑定后，本账号可查看在线状态。仅显示状态，不授予控制权。"));
+            this.ButtonText("binding-change", mine ? (confirmBinding ? "确认解除绑定" : "解除本机绑定") : (confirmBinding ? "确认绑定到当前账号" : "绑定本机"));
+        }
+        this.Show("unbind-device", this.Bound(editing));
+        this.ButtonText("unbind-device", confirmBinding ? "确认解除绑定" : "解除账号绑定");
+        this.Show("binding-help", signed && !this.Bound(editing));
+        this.LabelText("binding-help", "如需查看在线状态，请在这台电脑上登录同一账号，进入「我的账号」绑定本机。");
+        this.Show("account-form", !signed);
+        this.Show("account-import", store.local.rows.Count > 0);
+        this.LabelText("account-heading", signed ? user : "登录同步");
+        this.Show("account-service", signed);
+        this.LabelText("account-service", signed ? endpoint : "");
+        this.LabelText("account-description", signed ? "导入时保留云端已有备注。退出登录后显示本机记录。"
+            : "同步设备 ID、备注和绑定状态。控制密码和直连地址仅留在本机。");
+        this.Show("history-refresh", signed);
+        this.Show("history-empty", count == 0);
+        this.LabelText("history-scope", signed ? user + " · 云端记录，按最近协助排序" : "仅保存在本机 · 登录后可跨设备同步");
+        if (list) {
+            if (page * 4 >= count) { page = count > 0 ? (count - 1) / 4 : 0; }
+            for (int i = 0; i < 4; i++) {
+                int at = page * 4 + i;
+                string suffix = Convert.ToString(i);
+                this.Show("device-row-" + suffix, at < count);
+                AssistedDevice d = at < count ? data.rows[at] : null;
+                this.LabelText("device-note-" + suffix, d == null ? "" : (d.note == "" ? "未添加备注" : d.note));
+                this.LabelText("device-id-" + suffix, d == null ? "" : this.Caption(d));
+                this.Show("direct-" + suffix, d != null && d.id != store.id);
+                this.ButtonText("direct-" + suffix, d != null && store.Address(d.id) != "" ? "内网重连" : "重连");
+            }
+            this.Show("device-pages", count > 4);
+            this.Show("previous-page", page > 0);
+            this.Show("next-page", (page + 1) * 4 < count);
+            this.LabelText("page-label", "第 " + Convert.ToString(page + 1) + " / " + Convert.ToString((count + 3) / 4) + " 页");
+        }
+        this.ButtonText("account-logout", confirmLogout ? "确认退出" : "退出登录");
+        this.ButtonText("device-remove", removing ? "确认移除" : "移除记录");
+        this.LabelText("edit-hint", removing ? (signed ? "将移除云端记录，并解除相应的账号绑定。" : "将从本机移除这条记录。") : "请勿填写密码或设备 ID。留空保存可清除备注。");
+        string info = message;
+        if (!signed && list && store.warning != "") { info = store.warning; }
+        if (signed && pending.Count > 0 && paused && list) { info = "有记录尚未上传，请点击同步重试。"; }
+        if (job != null && job.op != "seen" && job.op != "list" && job.op != "heartbeat") { info = "正在连接账号服务…"; }
+        this.ButtonText("history-refresh", job != null ? "同步中" : "同步");
+        if (info != "" && screen == "account") { history.SmoothScrollTo(0, 0); }
+        this.Show("history-message", info != "");
+        this.LabelText("history-message", info);
+        window.RequestRedraw();
+    }
+
+    private void ClearPassword() {
+#if ANDROID
+        ((DeskAndroidInput)password).DiscardEdit();
+#endif
+        password.reveal = false;
+        password.SetText("");
+    }
+
+    private void Navigate(string target) {
+        if (job != null && job.op != "seen" && job.op != "list" && job.op != "heartbeat") { return; }
+        if (session.State() != 0) { return; }
+        if (screen == "account") { this.ClearPassword(); }
+        if (screen == "edit") { alias.SetText(""); editing = ""; }
+        confirmPin = "";
+        screen = target;
+        message = "";
+        confirmBinding = false;
+        removing = false;
+        confirmLogout = false;
+        this.Show("setup", !this.Opened());
+        this.Show("settings-toggle", !this.Opened());
+        history.SmoothScrollTo(0, 0);
+        this.Render();
+    }
+
+    private void Open() {
+        this.Navigate("list");
+        if (screen == "list" && token != "") { this.Refresh(); }
+    }
+
+    private void Page(int delta) {
+        int next = page + delta;
+        if (next < 0 || next * 4 >= this.Current().rows.Count) { return; }
+        page = next;
+        history.SmoothScrollTo(0, 0);
+        this.Render();
+    }
+
+    private void Edit(string index) {
+        int i = 0;
+        if (screen != "list" || !int.TryParse(index, out i)) { return; }
+        int at = page * 4 + i;
+        DeviceList data = this.Current();
+        if (at < 0 || at >= data.rows.Count) { return; }
+        AssistedDevice d = data.rows[at];
+        editing = d.id;
+        this.LabelText("editing-id", this.Caption(d));
+        alias.SetText(d.note);
+        this.Navigate("edit");
+    }
+
+    private void Save() { this.Change(false); }
+    private void Remove() {
+        if (!removing) { removing = true; this.Render(); return; }
+        this.Change(true);
+    }
+
+    private void Change(bool remove) {
+        if (screen != "edit") { return; }
+        if (job != null) { message = "正在同步，请稍后再保存。"; this.Render(); return; }
+        string note = alias.GetText().Trim();
+        if (!remove && !DeviceList.ValidNote(note)) { message = "备注请用单行文字，最多 120 个 UTF-8 字节。"; this.Render(); return; }
+        if (token != "") { this.Send(remove ? "delete" : "edit"); return; }
+        int at = store.local.Find(editing);
+        if (at >= 0) {
+            if (remove) { store.Remember(editing, ""); store.local.rows.RemoveAt(at); }
+            else { store.local.rows[at].note = note; }
+            store.Save();
+        }
+        this.Navigate("list");
+    }
+
+    private void Login() { this.Authenticate("login"); }
+    private void Authenticate(string op) {
+        if (job != null || token != "" || screen != "account") { return; }
+        DeviceRequest setup = new DeviceRequest(op);
+        if (!setup.Setup(server.GetText())) { message = "请填写 HTTPS 地址，或粘贴管理员提供的完整连接码。"; this.Render(); return; }
+        endpoint = setup.Authority();
+        string configured = session.AccountPin();
+        if (configured != "") {
+            DeviceRequest fixedServer = new DeviceRequest(op);
+            if (!fixedServer.Endpoint(session.AccountServer()) || endpoint != fixedServer.Authority() || !DeviceRequest.ValidPin(configured) || (setup.pin != "" && setup.pin != configured)) {
+                message = "此客户端已固定账号服务器，请核对配置中的地址和指纹。"; this.Render(); return;
+            }
+            activePin = configured;
+        } else {
+            string saved = store.ReadPin(endpoint);
+            activePin = setup.pin == "" ? saved : setup.pin;
+            if (activePin == "!") { message = "无法读取已保存的指纹，请重新粘贴可信的连接码。"; this.Render(); return; }
+            if (saved != "" && saved != activePin && confirmPin != op + endpoint + "#" + activePin) {
+                confirmPin = op + endpoint + "#" + activePin;
+                message = "服务器指纹已变更。请先向管理员核对连接码，确认后再点一次原按钮。"; this.Render(); return;
+            }
+        }
+        confirmPin = "";
+        if (username.GetText().Trim() == "" || password.GetText() == "") { message = "请填写用户名和账号密码。"; this.Render(); return; }
+        this.Send(op);
+    }
+
+    private void Refresh() {
+        paused = false;
+        if (token != "" && job == null) { this.Send(pending.Count > 0 ? "seen" : "list"); }
+    }
+
+    private void Send(string action) {
+        if (job != null) { return; }
+        DeviceRequest request = new DeviceRequest(action);
+        bool auth = action == "register" || action == "login";
+        if (!auth && token == "") { return; }
+        if (!request.Endpoint(endpoint)) { message = "请检查 HTTPS 地址和端口。"; this.Render(); return; }
+        request.pin = activePin;
+        request.token = token;
+        if (auth) {
+            request.Credentials(username.GetText().Trim(), password.GetText());
+            this.ClearPassword();
+        } else if (action == "bind" || action == "heartbeat") {
+            if (action == "bind") { proof = store.Binding(true); }
+            if (proof == "") { message = "无法读取本机绑定凭据，请检查存储权限。"; this.Render(); return; }
+            request.Presence(store.id, proof);
+            heartbeatAt = Environment.TickCount64 + 30000;
+        } else if (action == "unbind") { request.Device(screen == "account" ? store.id : editing, ""); }
+        else if (action == "seen") { request.Device(pending[0], ""); }
+        else if (action == "import") { request.body = store.local.Json(); }
+        else if (action == "edit" || action == "delete") { request.Device(editing, action == "edit" ? alias.GetText().Trim() : ""); }
+        if (action != "heartbeat") { message = ""; }
+        if (request.Start()) { job = request; if (action != "list" && action != "seen" && action != "heartbeat") { history.SmoothScrollTo(0, 0); } }
+        else { message = "未能启动同步，请重试。"; paused = true; }
+        this.Render();
+    }
+
+    private void Logout() {
+        if (job != null || token == "") { return; }
+        if (pending.Count > 0 && !confirmLogout) {
+            confirmLogout = true;
+            message = "还有记录未上传。退出将丢弃这些记录，可返回设备列表点同步重试。";
+            this.Render();
+            return;
+        }
+        this.Send("logout");
+    }
+
+    private void SignOut() {
+        store.SelectAccount("", "");
+        proof = "";
+        stale = false;
+        token = "";
+        user = "";
+        cloud = new DeviceList();
+        pending.Clear();
+        page = 0;
+        username.SetText("");
+        this.ClearPassword();
+    }
+
+    private void Complete() {
+        DeviceRequest result = job;
+        job = null;
+        refreshAt = Environment.TickCount64 + 30000;
+        string action = result.op;
+        bool auth = action == "register" || action == "login";
+        if (action == "logout" || (!auth && result.status == 401)) {
+            this.SignOut();
+            if (this.Opened()) { this.Navigate("list"); }
+            message = action != "logout" ? "登录已过期，请重新登录。" : (result.status == 204 ? "已退出登录。" : "已在本机退出，服务端未确认注销。");
+        } else if (result.status != 200) {
+            if (action != "heartbeat") { paused = true; }
+            stale = true;
+            if (result.status == 409 && (action == "bind" || action == "heartbeat")) {
+                proof = "";
+                store.ForgetBinding();
+                message = "绑定已失效或存在冲突，请同步后在本机重新确认。";
+            }
+            else if (result.status == 400) { message = auth ? "用户名需 3–32 位字母、数字或下划线，密码至少 10 个字符，最多 256 字节。" : "请检查设备 ID 和备注。"; }
+            else if (result.status == 401) { message = "用户名或账号密码有误。"; }
+            else if (result.status == 409) { message = "用户名已注册，请登录或换个名字。"; }
+            else if (result.status == 429) { message = "操作过于频繁，请稍后重试。"; }
+            else if (result.status == 404 && action == "edit") { message = "其他设备已移除此记录，请返回列表刷新。"; }
+            else if (auth && activePin == "") { message = "连接失败。自签证书请在服务器栏粘贴管理员提供的连接码，或检查网络和证书。"; }
+            else { message = "无法同步，请核对地址、服务器指纹、证书和网络。"; }
+        } else {
+            stale = false;
+            if (action != "heartbeat") { paused = false; }
+            if (auth) {
+                token = result.token; user = result.name; page = 0;
+                server.SetText(endpoint);
+                store.SelectAccount(endpoint, user);
+                proof = store.Binding(false);
+                heartbeatAt = 0;
+            }
+            if (action == "delete") { store.Remember(result.id, ""); }
+            if (action == "import") {
+                store.SelectAccount("", "");
+                List<string> ips = new List<string>();
+                foreach (AssistedDevice d in store.local.rows) { ips.Add(store.Address(d.id)); }
+                store.SelectAccount(endpoint, user);
+                for (int i = 0; i < ips.Count; i++) {
+                    string key = store.local.rows[i].id;
+                    if (ips[i] != "" && result.devices.Find(key) >= 0 && store.Address(key) == "") { store.Remember(key, ips[i]); }
+                }
+            }
+            if (!auth) {
+                foreach (AssistedDevice d in cloud.rows) {
+                    if (result.devices.Find(d.id) < 0) { store.Remember(d.id, ""); }
+                }
+            }
+            cloud = result.devices;
+            if (!this.Bound(store.id) && proof != "") { proof = ""; store.ForgetBinding(); }
+            if (action == "bind" || action == "unbind") {
+                if (screen == "edit") { this.Navigate("list"); }
+                message = action == "bind" ? "本机已绑定。在线状态仅对本账号可见。" : "已解除绑定，协助记录和备注已保留。";
+            }
+            if (action == "seen") { pending.RemoveAt(0); }
+            if (auth || action == "edit" || action == "delete" || action == "import") { this.Navigate("list"); }
+            if (auth && activePin != "" && session.AccountPin() == "" && store.ReadPin(endpoint) != activePin && !store.SavePin(endpoint, activePin)) {
+                message = "已登录，但未能保存指纹。下次登录请重新粘贴连接码。";
+            }
+            if (action == "import") { message = "已合并记录，保留云端备注，最多保存 100 台。"; }
+        }
+        if (message != "" && this.Opened()) { history.SmoothScrollTo(0, 0); }
+        this.Render();
+    }
+
+    public void Tick() {
+        if (job != null && job.Done()) { this.Complete(); }
+        string address = "";
+        string id = session.TakeAssistedDevice(out address);
+        if (id != "") {
+            page = 0;
+            store.Remember(id, address);
+            if (token == "") { store.local.Seen(id); store.Save(); }
+            else { pending.Add(id); paused = false; }
+            this.Render();
+        }
+        if (job == null && token != "" && proof != "" && Environment.TickCount64 >= heartbeatAt) { this.Send("heartbeat"); }
+        if (job == null && token != "" && !paused) {
+            if (pending.Count > 0) { this.Send("seen"); }
+            else if (screen == "list" && Environment.TickCount64 >= refreshAt) { this.Send("list"); }
+        }
+    }
+
+    public void Close() {
+        if (password != null) { this.ClearPassword(); }
+        token = "";
+        job = null;
+        root = null;
+        window = null;
+    }
+}

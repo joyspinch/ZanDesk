@@ -1,0 +1,296 @@
+using System;
+using System.Threading;
+using System.IO;
+using Zan.Drawing;
+
+// Compile without the platform adapters. This test never captures a desktop
+// or sends an input event to the OS.
+public class Frames {
+    public static int captures;
+    public static bool Supported() { return true; }
+    public static byte[] Capture() {
+        captures++;
+        File.WriteAllText("captured", "synthetic");
+        return new byte[2300];
+    }
+    public static ImageBuffer Decode(byte[] bytes) {
+        if (bytes.Length != 2300) { return null; }
+        return new ImageBuffer(16, 9);
+    }
+}
+
+public class MouseOutput {
+    public static bool Supported() { return true; }
+    static bool Record(string eventName, bool valid) {
+        string previous = File.Exists("events") ? File.ReadAllText("events") : "";
+        File.WriteAllText("events", previous + (valid ? eventName : "!"));
+        return valid;
+    }
+    public static bool Move(int x, int y) { return MouseOutput.Record("M", x == 9999 && y == 0); }
+    public static bool DoubleClick(int x, int y) { return MouseOutput.Record("D", x == 123 && y == 456); }
+    public static bool Scroll(int x, int y, int steps) { return MouseOutput.Record(steps > 0 ? "U" : "S", x == 10 && y == 20 && (steps == 5 || steps == -1)); }
+    public static bool Drag(int x, int y, int a, int b) { return MouseOutput.Record("G", x == 12 && y == 34 && a == 56 && b == 78); }
+    public static bool Key(int key) { return MouseOutput.Record(key == 13 ? "E" : "C", key == 13 || key == 323); }
+    public static bool TypeText(string text) { return MouseOutput.Record("T", text == "售后 A🙂"); }
+    public static bool Click(int x, int y, bool right) {
+        if (x == 510 && y == 9900 && right) { File.WriteAllText("clicked", "right"); }
+        else { File.WriteAllText("unexpected", "denied"); }
+        return true;
+    }
+}
+
+class SessionTest {
+    static void Check(bool ok, string reason) {
+        if (!ok) { throw new Exception(reason); }
+    }
+    static void WaitState(DeskSession session, int state) {
+        for (int i = 0; i < 400 && session.State() != state; i++) { Thread.Sleep(10); }
+        SessionTest.Check(session.State() == state, "State " + Convert.ToString(state) + " " + session.Status());
+    }
+    static void WaitControl(DeskSession guest, bool enabled) {
+        for (int i = 0; i < 200 && guest.Control() != enabled; i++) { Thread.Sleep(10); }
+        SessionTest.Check(guest.Control() == enabled, "Permission update");
+    }
+    static void Ready(DeskSession host) {
+        for (int i = 0; i < 300 && !host.InviteReady(); i++) { Thread.Sleep(10); }
+        SessionTest.Check(host.InviteReady(), "No directory acknowledgement: " + host.Status());
+        SessionTest.Check(Pairing.Digits(host.Code(), 8) && Pairing.Digits(host.Password(), 6), "Numeric credentials");
+    }
+    static bool local;
+    static void Connect(DeskSession guest, string code, string password) {
+        if (local) { guest.Start(false, code, password, File.Exists("manual") ? "127.0.0.1" : "", 0, true); }
+        else { guest.Start(false, code, password, guest.ServerIp(), guest.ServerPort()); }
+    }
+    static void Share(DeskSession host) {
+        if (local) { host.Start(true, "", "", "", 0, true); }
+        else { host.Start(true, "", "", host.ServerIp(), host.ServerPort()); }
+    }
+    static void Pair(DeskSession host, DeskSession guest) {
+        SessionTest.Connect(guest, host.Code(), host.Password());
+        SessionTest.WaitState(host, 2);
+        SessionTest.Check(guest.State() == 1 && !File.Exists("captured"), "Capture before approval");
+        SessionTest.Check(!guest.ToolsReady() && !host.ToolsReady() && !host.SendClipboard("early") && !guest.Key(13), "Tools before approval");
+    }
+    static void WaitStopped(DeskSession session) {
+        for (int i = 0; i < 200 && session.Running(); i++) { Thread.Sleep(10); }
+        SessionTest.Check(!session.Running(), "Worker not stopped");
+    }
+    static void WrongPassword(DeskSession host, DeskSession guest, string wrong, int attempt) {
+        SessionTest.Connect(guest, host.Code(), wrong);
+        string expected = attempt == 5 ? "邀请已停用" : Convert.ToString(attempt) + "/5";
+        for (int i = 0; i < 400 && !host.Status().Contains(expected); i++) {
+            SessionTest.Check(host.State() < 2, "Wrong password reached approval");
+            Thread.Sleep(10);
+        }
+        SessionTest.Check(host.Status().Contains(expected) && !File.Exists("captured") && !host.Control(), "Wrong password: " + host.Status());
+        guest.Stop();
+        SessionTest.WaitStopped(guest);
+    }
+    static void FileTest(DeskSession sender, DeskSession receiver) {
+        for (int i = 0; i < 220 && (sender.FileSession() == 0 || receiver.FileSession() == 0); i++) { Thread.Sleep(10); }
+        int serial = sender.FileSession();
+        int target = receiver.FileSession();
+        SessionTest.Check(serial != 0 && target != 0 && !FileTransfer.SafeName("../a") && !FileTransfer.SafeName("D:abc"), "File negotiation");
+        byte[] bytes = new byte[204903];
+        for (int i = 0; i < bytes.Length; i++) { bytes[i] = (byte)(i % 251); }
+        File.WriteAllBytes("sample.bin", bytes);
+        SessionTest.Check(sender.SendFile(serial, "sample.bin"), "File offer");
+        for (int i = 0; i < 200 && receiver.FileOffer() == 0; i++) { Thread.Sleep(10); }
+        SessionTest.Check(receiver.FileName() == "sample.bin" && !File.Exists("saved.bin"), "Unexpected file write");
+        receiver.CancelFile();
+        for (int i = 0; i < 200 && sender.FileBusy(); i++) { Thread.Sleep(10); }
+        SessionTest.Check(!sender.FileBusy() && sender.SendFile(serial, "sample.bin"), "Retry after refusal");
+        for (int i = 0; i < 200 && receiver.FileOffer() == 0; i++) { Thread.Sleep(10); }
+        int offer = receiver.FileOffer();
+        SessionTest.Check(offer > 0 && !receiver.AcceptFile(target, offer - 1, "saved.bin") && !receiver.AcceptFile(target, offer, "sample.bin"), "Stale or overwrite");
+        SessionTest.Check(receiver.AcceptFile(target, offer, Path.GetFullPath("saved.bin")), "File acceptance: " + receiver.FileStatus());
+        for (int i = 0; i < 500 && sender.FileBusy(); i++) { Thread.Sleep(10); }
+        SessionTest.Check(!sender.FileBusy() && File.Exists("saved.bin"), "Delivery: " + sender.FileStatus() + receiver.FileStatus());
+        byte[] result = File.ReadAllBytes("saved.bin");
+        SessionTest.Check(result.Length == bytes.Length, "Length");
+        for (int i = 0; i < bytes.Length; i++) { if (bytes[i] != result[i]) { throw new Exception("Content"); } }
+    }
+
+    static void Fallback(DeskSession host, DeskSession guest) {
+        SessionTest.Share(host);
+        SessionTest.Ready(host);
+        SessionTest.Connect(guest, host.Code(), host.Password());
+        Thread.Sleep(1250);
+        Console.WriteLine("host " + host.Status() + " | guest " + guest.Status());
+        SessionTest.WaitState(host, 2);
+        SessionTest.Check(!File.Exists("captured") && !host.Control() && !guest.Control(), "No capture before approval");
+        host.Approve();
+        SessionTest.WaitState(guest, 3);
+        ImageBuffer image = null;
+        for (int i = 0; i < 200 && image == null; i++) { image = guest.TakeImage(); Thread.Sleep(10); }
+        SessionTest.Check(image != null && image.Width == 16, "Relayed frame");
+        image.Dispose();
+        SessionTest.Check(host.Relayed() && guest.Relayed() && !guest.Control(), "Encrypted fallback, view only");
+        SessionTest.FileTest(guest, host);
+        host.Stop();
+        SessionTest.WaitState(guest, 0);
+        Console.WriteLine("PASS fallback, approval, synthetic image, file negotiation, shutdown");
+    }
+
+    static void Main() {
+        for (int k = 65; k <= 90; k++) {
+            int expected = AssistTools.ValidKey(k + 256) ? k + 256 : 0;
+            SessionTest.Check(AssistTools.Shortcut(k, 1, false) == expected && AssistTools.Shortcut(k, 9, true) == expected &&
+                AssistTools.Shortcut(k, 17, true) == expected && AssistTools.Shortcut(k, 0, false) == 0 && AssistTools.Shortcut(k, 5, false) == 0, "Shortcut normalization");
+        }
+        SessionTest.Check(AssistTools.Shortcut(90, 11, true) == 345 && AssistTools.Shortcut(67, 8, false) == 0, "Redo and system hotkey");
+        SessionTest.Check(AssistTools.PhysicalKey(13, 0, false, false) == 13 && AssistTools.PhysicalKey(13, 0, false, true) == 0 &&
+            AssistTools.PhysicalKey(32, 0, false, false) == 0 && AssistTools.PhysicalKey(67, 0, false, false) == 0 &&
+            AssistTools.PhysicalKey(37, 0, true, true) == 0 && AssistTools.PhysicalKey(37, 0, true, false) == 37 &&
+            AssistTools.PhysicalKey(67, 9, true, false) == 323 && AssistTools.PhysicalKey(67, 1, false, false) == 323, "IME and physical keys");
+        SessionTest.Check(AssistTools.Committed(0x4E2D, 0, false) == "中" && AssistTools.Committed(0x1F642, 0, true) == "🙂" &&
+            AssistTools.Committed(32, 0, false) == " " && AssistTools.Committed(13, 0, false) == "" && AssistTools.Committed(8, 0, true) == "" &&
+            AssistTools.Committed(0xD800, 0, false) == "" && AssistTools.Committed(99, 9, true) == "" && AssistTools.Committed(67, 1, false) == "" &&
+            AssistTools.Committed(64, 5, false) == "@" && AssistTools.Committed(0xE9, 4, true) == "é", "Committed text and modifier filtering");
+        local = File.Exists("lan");
+        if (local) {
+            SessionTest.Check(LanInvite.Local("192.168.12.3") && LanInvite.Local("10.1.2.3") && LanInvite.Local("172.31.255.1") &&
+                !LanInvite.Local("192.0.2.3") && !LanInvite.Local("0.0.0.0") && !LanInvite.Local("example.com"), "LAN target validation");
+        }
+        DeskSession host = new DeskSession();
+        DeskSession guest = new DeskSession();
+        host.SetDeviceId("0000000100234567");
+        try {
+            if (File.Exists("fallback")) { SessionTest.Fallback(host, guest); return; }
+            SessionTest.Share(host);
+            SessionTest.Ready(host);
+            string old = host.Code();
+            string oldPassword = host.Password();
+            host.Rotate();
+            SessionTest.Ready(host);
+            string code = host.Code();
+            string password = host.Password();
+            SessionTest.Check(code == "00000001" && code == old && password != oldPassword, "Manual rotation");
+            SessionTest.Connect(guest, "99999998", oldPassword);
+            if (local) {
+                Thread.Sleep(700);
+                SessionTest.Check(host.InviteReady() && guest.State() == 1 && !File.Exists("captured"), "Wrong local invite matched");
+            } else {
+                for (int i = 0; i < 200 && !guest.Status().Contains("未找到邀请"); i++) { Thread.Sleep(10); }
+                SessionTest.Check(guest.Status().Contains("未找到邀请"), "Missing invite was not reported");
+            }
+            guest.Stop();
+            SessionTest.WaitStopped(guest);
+            for (int attempt = 1; attempt <= 5; attempt++) {
+                SessionTest.Ready(host);
+                SessionTest.Check(host.Code() == code && host.Password() == password, "Rotated before lockout");
+                SessionTest.WrongPassword(host, guest, oldPassword, attempt);
+            }
+            SessionTest.WaitStopped(host);
+            SessionTest.Check(host.State() == 0 && host.Code() == "" && host.Password() == "", "Lockout");
+            SessionTest.Share(host);
+            SessionTest.Ready(host);
+            SessionTest.Check(host.Code() == code && host.Password() != password, "Reused disabled credentials");
+            SessionTest.WrongPassword(host, guest, password, 1);
+            SessionTest.Ready(host);
+            code = host.Code();
+            password = host.Password();
+            SessionTest.Pair(host, guest);
+            host.Stop();
+            SessionTest.WaitState(guest, 0);
+            SessionTest.WaitStopped(host);
+            SessionTest.WaitStopped(guest);
+            SessionTest.Share(host);
+            SessionTest.Ready(host);
+            SessionTest.Check(host.Code() == code && host.Password() != password, "Invitation reused");
+            SessionTest.Pair(host, guest);
+            string address = "";
+            SessionTest.Check(guest.TakeAssistedDevice(out address) == "" && address == "", "History before approval");
+            host.Approve();
+            SessionTest.WaitState(guest, 3);
+            ImageBuffer image = null;
+            for (int i = 0; i < 200 && image == null; i++) { image = guest.TakeImage(); Thread.Sleep(10); }
+            SessionTest.Check(image != null && image.Width == 16, "Image missing");
+            image.Dispose();
+            string assisted = "";
+            for (int i = 0; i < 150 && assisted == ""; i++) { assisted = guest.TakeAssistedDevice(out address); Thread.Sleep(10); }
+            SessionTest.Check(assisted == "0000000100234567", "Approved device ID");
+            SessionTest.Check(address == (local ? "127.0.0.1" : ""), "Local endpoint isolation");
+            SessionTest.Check(!guest.Control(), "Should be view-only");
+            SessionTest.Check(host.ToolsReady() && guest.ToolsReady(), "Tools negotiation");
+            SessionTest.Check(!guest.Move(0, 0) && !guest.Key(13) && !guest.TypeText("early"), "View-only input");
+            if (local && File.Exists("manual")) {
+                int before = Frames.captures;
+                Thread.Sleep(2000);
+                ImageBuffer duplicate = guest.TakeImage();
+                SessionTest.Check(duplicate == null && Frames.captures - before <= 5 && Frames.captures > before, "Static image throttling");
+                Console.WriteLine("PASS static desktop, two seconds, captures: " + Convert.ToString(Frames.captures - before) + ", duplicate images: 0");
+            }
+            SessionTest.FileTest(guest, host);
+            string block = "12345678";
+            for (int i = 0; i < 12; i++) { block += block; }
+            string sample = "  中文\t\r\n🙂 ";
+            SessionTest.Check(!host.SendClipboard("") && !guest.SendClipboard(block + "a"), "Clipboard bounds");
+            SessionTest.Check(host.SendClipboard(sample) && guest.SendClipboard(block), "Duplex submit");
+            for (int i = 0; i < 400 && (guest.IncomingClipboard() == "" || host.IncomingClipboard() == ""); i++) { Thread.Sleep(10); }
+            SessionTest.Check(guest.IncomingClipboard() == sample && host.IncomingClipboard() == block, "Clipboard content: " + guest.ToolStatus());
+            host.DismissClipboard();
+            SessionTest.Check(host.IncomingClipboard() == "", "Dismiss");
+            guest.Click(1, 2, false);
+            host.ToggleControl();
+            SessionTest.WaitControl(guest, true);
+            SessionTest.Check(guest.FileSession() == 0 && host.FileSession() == 0 && !host.SendFile(1, "sample.bin"), "File while controlled");
+            guest.Click(510, 9900, true);
+            for (int i = 0; i < 200 && !File.Exists("clicked"); i++) { Thread.Sleep(10); }
+            SessionTest.Check(File.Exists("clicked"), "Authorized click missing");
+            SessionTest.Check(!guest.Key(1) && !guest.Scroll(0, 0, 0) && !guest.Scroll(0, 0, -6) && !guest.Move(-1, 0) &&
+                !guest.Drag(0, 0, 0, 10000) && !guest.TypeText("x\ny") && !guest.TypeText(block) && !host.Key(13), "Invalid input");
+            SessionTest.Check(guest.Move(9999, 0) && guest.DoubleClick(123, 456) && guest.Scroll(10, 20, 5) && guest.Scroll(10, 20, -1) &&
+                guest.Drag(12, 34, 56, 78) && guest.Key(323) && guest.TypeText("售后 A🙂") && guest.Key(13), "Input submit");
+            for (int i = 0; i < 200 && (!File.Exists("events") || File.ReadAllText("events").Length < 8); i++) { Thread.Sleep(10); }
+            SessionTest.Check(File.ReadAllText("events") == "MDUSGCTE", "Input order: " + guest.ToolStatus());
+            host.ToggleControl();
+            guest.Key(13);
+            guest.Click(10, 20, false);
+            SessionTest.WaitControl(guest, false);
+            SessionTest.Check(!File.Exists("unexpected") && !guest.Key(13) && guest.IncomingClipboard() == "", "Revoke");
+            host.ToggleControl();
+            SessionTest.WaitControl(guest, true);
+            SessionTest.Check(host.SendClipboard("end"), "Clipboard after re-grant");
+            for (int i = 0; i < 200 && guest.IncomingClipboard() == ""; i++) { Thread.Sleep(10); }
+            SessionTest.Check(guest.IncomingClipboard() == "end" && File.ReadAllText("events") == "MDUSGCTE", "Stale input on re-grant");
+            guest.Stop();
+            SessionTest.WaitState(host, 0);
+            SessionTest.WaitStopped(host);
+            SessionTest.WaitStopped(guest);
+            SessionTest.Check(guest.TakeAssistedDevice(out address) == "", "Duplicate device event");
+            SessionTest.Check(!guest.ToolsReady() && !host.ToolsReady() && guest.IncomingClipboard() == "" && !guest.Control(), "Shutdown cleanup");
+            string secret = "20193485260719";
+            host.SetVerifier(Pairing.MakeVerifier(secret));
+            SessionTest.Share(host);
+            for (int i = 0; i < 300 && !host.InviteReady(); i++) { Thread.Sleep(10); }
+            SessionTest.Check(host.FixedPassword() && host.Password() == "" && host.InviteReady(), "Fixed setup");
+            SessionTest.Connect(guest, host.Code(), "20193485260718");
+            for (int i = 0; i < 300 && !host.Status().Contains("1/5"); i++) { Thread.Sleep(10); }
+            SessionTest.Check(host.State() == 1 && host.Status().Contains("1/5"), "Incorrect fixed password");
+            guest.Stop(); SessionTest.WaitStopped(guest);
+            SessionTest.Connect(guest, host.Code(), secret);
+            SessionTest.WaitState(host, 2);
+            SessionTest.Check(!guest.Control() && guest.State() == 1, "Fixed password consent");
+            host.Stop(); SessionTest.WaitStopped(host); SessionTest.WaitStopped(guest);
+            host.Start(true, "", "", local ? "" : host.ServerIp(), host.ServerPort(), local, true);
+            for (int i = 0; i < 300 && !host.InviteReady(); i++) { Thread.Sleep(10); }
+            SessionTest.Check(host.Quick() && host.Code() == "00000001", "Fixed reconnect armed");
+            guest.Start(false, "00000001", secret, local ? "127.0.0.1" : guest.ServerIp(), guest.ServerPort(), local, false, "0000000100234567");
+            SessionTest.WaitState(guest, 3);
+            SessionTest.Check(guest.Control() && !host.Quick(), "Fixed reconnect authorization");
+            host.ToggleControl(); SessionTest.WaitControl(guest, false);
+            host.Stop(); SessionTest.WaitStopped(host); SessionTest.WaitStopped(guest);
+            SessionTest.Share(host);
+            for (int i = 0; i < 300 && !host.InviteReady(); i++) { Thread.Sleep(10); }
+            guest.Start(false, "00000001", secret, local ? "127.0.0.1" : guest.ServerIp(), guest.ServerPort(), local, false, "0000000199999999");
+            SessionTest.WaitState(host, 2);
+            host.Approve(); SessionTest.WaitState(guest, 0);
+            SessionTest.Check(guest.Status().Contains("不匹配") && !guest.Control() && guest.TakeImage() == null, "ID collision blocked");
+            SessionTest.WaitStopped(host); SessionTest.WaitStopped(guest);
+            host.SetVerifier("");
+            SessionTest.Check(!host.FixedPassword(), "Clear fixed password");
+            File.WriteAllText("session-pass", "PASS stable ID, fixed reconnect, ID collision rejection, password rotation, lockout, retry, denial, new invitation, fixed verifier, approval, synthetic image, view-only, 32 KiB duplex clipboard, file refusal, no overwrite, exact binary transfer, ordered pointer, keys and Unicode, revoke, re-grant and shutdown");
+        } finally { host.Stop(); guest.Stop(); }
+    }
+}

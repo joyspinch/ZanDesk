@@ -12,5 +12,5 @@ for package, exe, config in zip(sys.argv[2:], ['ZanDesk.exe', 'ZanDeskServer.exe
         for name, path in files.items():
             assert z.read(name) == path.read_bytes(), name
         if config == 'app':
-            for asset in [b'client-defaults.json', b'desk-window.html', b'assistance.svg', b'desk-logo.png']:
+            for asset in [b'client-defaults.json', b'desk-window.html', b'assistance.svg', b'desk-logo.png', b'desk-version.txt']:
                 assert asset in z.read(exe), asset

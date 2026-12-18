@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$SigningThumbprint, [string]$TimestampServer)
+param([string]$SigningThumbprint, [string]$TimestampServer, [string]$UpdateUrl)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
 function Invoke-Checked($Program, [string[]]$Parameters) {
@@ -12,13 +12,17 @@ $env:PYTHON = 'python'
 $version = (Get-Content VERSION -Raw).Trim()
 $rev = git rev-parse --short=12 HEAD
 if (!$rev -or (git status --porcelain)) { throw 'Build from a clean commit' }
+if ($UpdateUrl -and !$SigningThumbprint) { throw 'Automatic updates require a signing certificate' }
 $channel = 'preview'
 if ($SigningThumbprint) {
     if ($TimestampServer -notmatch '^https?://') { throw 'Timestamp server required' }
+    $cert = Get-Item -LiteralPath "Cert:/CurrentUser/My/$SigningThumbprint"
+    if (!$cert.HasPrivateKey -or $cert.NotAfter -le (Get-Date) -or $cert.Subject -eq $cert.Issuer) { throw 'Choose a valid production signing certificate' }
     $channel = 'signed'
 }
 $env:OUT_DIR = "build/windows/$version-$rev-$channel"
 $out = $env:OUT_DIR
+Invoke-Checked python @('-I', 'tests/database.py')
 foreach ($step in 'test-accounts','test','desktop','server') {
     Invoke-Checked $bash @('build.sh', $step)
 }
@@ -43,5 +47,16 @@ foreach ($name in 'ZanDesk','ZanDeskServer') {
     $packages += $file
 }
 Invoke-Checked python @('-I','tests/windows_release.py',$out,$packages[0],$packages[1])
+$msix = "ZanDesk-$version-$rev-$channel-win-x64.msix"
+$msixParams = @('-I', 'tools/package_msix.py', "$out/ZanDesk.exe", "$out/$msix")
+if ($SigningThumbprint) { $msixParams += @('--publisher', $cert.Subject) }
+if ($UpdateUrl) { $msixParams += @('--update-url', $UpdateUrl) }
+Invoke-Checked python $msixParams
+if ($SigningThumbprint) {
+    Invoke-Checked signtool @('sign','/sha1',$SigningThumbprint,'/fd','SHA256','/tr',$TimestampServer,'/td','SHA256',"$out/$msix")
+    Invoke-Checked signtool @('verify','/pa',"$out/$msix")
+}
+$packages += $msix
+if ($UpdateUrl) { $packages += 'ZanDesk.appinstaller' }
 $packages | ForEach-Object { (Get-FileHash "$out/$_").Hash.ToLower() + '  ' + $_ } | Set-Content "$out/SHA256SUMS" -Encoding ascii
 Write-Output "Verified $out"

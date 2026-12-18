@@ -166,9 +166,23 @@ python -I tools/database.py restore private/snapshot.db private/recovered.db
 
 脚本禁用自动工具链下载、模块代理、工作区和 CGO，核对模块缓存、实际链接的模块及其校验和。全部目标通过后生成 `packages/SHA256SUMS` 和未签名的 ZIP。每个包附带 `DEPENDENCIES.json` 及 `THIRD-PARTY-NOTICES.txt`，覆盖 Go 工具链和所链接模块根目录的许可与声明文件。仍需人工复核嵌套组件及许可义务。失败时在本次目录的 `status.json` 查看阶段、目标和错误类型。运行 `python -I tests/release_server.py` 检查同机两次独立构建的哈希、失败隔离、旧产物保护及本机回环监控。
 
+## 客户端构建环境
+
+Windows x64 主机使用 `zan-sdk.lock.json` 锁定本地构建输入。首次准备时将下方的 DLL 路径换成本机配套文件。默认从相邻的 `../zan-lang` 读取 Git 对象、预编译工具、MinGW 库和包目录，亦可传 `--repo` 指定位置。已有匹配快照时直接复用，不必重复准备。
+
+```powershell
+python -I tools/zan_sdk.py --llvm "C:\LLVM\bin\LLVM-C.dll" --out build/zan-0.2.22
+python -I tests/release_client.py
+python -I tools/release_client.py --target apple --out build/apple-run-01
+```
+
+快照保存在 `build/zan-0.2.22/sdk`，其他位置可通过 `ZANDESK_SDK` 指定。运行库、加速库、标准库和 Apple 链接文件取自锁定的 Git 提交。编译器、GUI 生成器、LLVM、MinGW 与 Zan 包按实际文件哈希校验。准备和构建均要求新输出目录。升级时可使用 `--candidate` 在独立目录生成候选锁，经比对及回归后更新仓库锁。保留旧快照供回退，禁止将私有工具链装入应用包。
+
+`tools/release_client.py` 从 ZanDesk 的 HEAD 提取源码，使用临时运行库缓存，编译前后校验 SDK。`--target apple` 交叉构建两个 macOS 架构和通用 iPhone/iPad 包，`--target windows` 运行本地回归并生成未加版本资源的 Windows 客户端，省略参数时依次执行两组。查看 `status.json` 定位失败阶段。全部所选目标通过后在 `artifacts` 生成文件和 `SHA256SUMS`。`DEPENDENCIES.json` 记录快照提供的全部包，可能包含未链接的组件。Apple 产物的许可说明随附在同一目录。签名和真机验收需单独进行。
+
 ## Windows 发布
 
-在已提交的干净工作区，按上节准备 Go 和模块缓存，安装 Git for Windows、Python 3.11、Pillow、cryptography 和 Windows SDK。将 `ZANC` 指向配套的 Zan 编译器。运行 `pwsh -NoProfile -File tools/release_windows.ps1` 可生成带版本号和提交号的预览包，输出在 `build/windows`。脚本使用上述离线构建生成服务端和依赖清单，运行数据库、账号和会话回归，检查可执行文件版本、压缩包内容、MSIX 及校验清单。相同版本和提交重复构建时输出到独立目录。
+在已提交的干净工作区，按前文准备 Go、模块缓存及客户端快照，安装 Git for Windows、Python 3.11、Pillow、cryptography 和 Windows SDK。运行 `pwsh -NoProfile -File tools/release_windows.ps1` 可生成带版本号和提交号的预览包，输出在 `build/windows`。脚本使用上述离线构建生成服务端和依赖清单，运行数据库、账号和会话回归，检查可执行文件版本、压缩包内容、MSIX 及校验清单。相同版本和提交重复构建时输出到独立目录。开发时直接运行 `build.sh` 仍使用 `ZANC`，不执行快照校验。
 
 正式构建需令 `signtool` 在 PATH 中可用，传入 `-SigningThumbprint` 和 `-TimestampServer`。额外提供 `-UpdateUrl` 指定可信 HTTPS 目录时生成 `ZanDesk.appinstaller`。用户需从该描述文件安装才能启用 Windows App Installer 启动时检查更新。发布前递增 `VERSION`，验证发布者一致性和升级路径。脚本不上传产物。预览包与正式包的应用标识隔离。
 

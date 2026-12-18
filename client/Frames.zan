@@ -25,26 +25,32 @@ public partial class Frames {
         #elif MACOS
         return true;
         #elif LINUX
-        ImageBuffer unused = null;
-        return Frames.TryX11(false, out unused);
+        ImageBuffer? unused = null;
+        return Frames.TryX11(false, 0, 0, out unused);
         #else
         return false;
         #endif
     }
 
-    public static byte[] Capture() {
+    // 0 = legacy, 1 = low bandwidth, 2 = balanced, 3 = full HD.
+    private static int WidthLimit(int mode) { return mode == 3 ? 1920 : (mode == 2 ? 1280 : (mode == 1 ? 800 : Frames.MaxWidth)); }
+    private static int HeightLimit(int mode) { return mode == 3 ? 1080 : (mode == 1 ? 450 : Frames.MaxHeight); }
+
+    public static byte[]? Capture(int mode = 0) {
+        int maxWidth = Frames.WidthLimit(mode);
+        int maxHeight = Frames.HeightLimit(mode);
         try {
-            ImageBuffer image = null;
+            ImageBuffer? image = null;
             #if WINDOWS
-            image = Frames.CapturePrimary();
+            image = Frames.CapturePrimary(maxWidth, maxHeight);
             #elif MACOS
-            image = Frames.CaptureMac();
+            image = Frames.CaptureMac(maxWidth, maxHeight);
             #elif LINUX
-            Frames.TryX11(true, out image);
+            Frames.TryX11(true, maxWidth, maxHeight, out image);
             #endif
             if (image == null) return null;
             try {
-                return Frames.Encode(image);
+                return Frames.Encode(image, mode);
             } finally {
                 image.Dispose();
             }
@@ -53,13 +59,13 @@ public partial class Frames {
         }
     }
 
-    public static byte[] Encode(ImageBuffer image) {
+    public static byte[]? Encode(ImageBuffer? image, int mode = 0) {
         if (image == null || image.IsEmpty || (long)image.Stride != (long)image.Width * 4L) return null;
         try {
             int width = 0;
             int height = 0;
-            Frames.Fit(image.Width, image.Height, Frames.MaxWidth, Frames.MaxHeight, out width, out height);
-            byte[] data = Frames.EncodeAtSize(image, width, height);
+            Frames.Fit(image.Width, image.Height, Frames.WidthLimit(mode), Frames.HeightLimit(mode), out width, out height);
+            byte[]? data = Frames.EncodeAtSize(image, width, height);
             if (data != null) return data;
 
             // Trade resolution for compression once the lowest quality exceeds the frame budget.
@@ -71,9 +77,9 @@ public partial class Frames {
     }
 
     // The caller owns the returned buffer and must Dispose it.
-    public static ImageBuffer Decode(byte[] data) {
+    public static ImageBuffer? Decode(byte[] data) {
         if (data == null || data.Length < 4 || data.Length > Frames.MaxBytes) return null;
-        ImageBuffer image = null;
+        ImageBuffer? image = null;
         try {
             // Validate and decode the same bytes even when the caller shares its input buffer.
             byte[] jpeg = new byte[data.Length];
@@ -110,7 +116,7 @@ public partial class Frames {
         }
     }
 
-    private static byte[] EncodeAtSize(ImageBuffer image, int width, int height) {
+    private static byte[]? EncodeAtSize(ImageBuffer image, int width, int height) {
         if (image.Width == width && image.Height == height) return Frames.EncodeWithinBudget(image);
         ImageBuffer scaled = new ImageBuffer(width, height);
         if (scaled.IsEmpty) return null;
@@ -123,7 +129,7 @@ public partial class Frames {
         }
     }
 
-    private static byte[] EncodeWithinBudget(ImageBuffer image) {
+    private static byte[]? EncodeWithinBudget(ImageBuffer image) {
         for (int quality = 75; quality >= 25; quality -= 25) {
             byte[] data = image.ToJpegBytes(quality);
             if (data == null) return null;
@@ -181,7 +187,7 @@ public partial class Frames {
         if (!Frames.Segment(data, ref pos, 0xC0, 17) || data[frame] != 8) return false;
         height = Frames.ReadBe16(data, frame + 1);
         width = Frames.ReadBe16(data, frame + 3);
-        if (width < 1 || width > Frames.MaxWidth || height < 1 || height > Frames.MaxHeight
+        if (width < 1 || width > Frames.WidthLimit(3) || height < 1 || height > Frames.HeightLimit(3)
             || !Frames.MatchBytes(data, frame + 5, Frames.FrameComponents)) return false;
 
         if (!Frames.HuffmanTable(data, ref pos, 0x00, 12) || !Frames.HuffmanTable(data, ref pos, 0x10, 162)

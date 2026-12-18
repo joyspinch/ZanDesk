@@ -26,7 +26,7 @@ public partial class Frames {
         } finally { Interop.Unload(lib); }
     }
 
-    private static ImageBuffer CaptureMac() {
+    private static ImageBuffer? CaptureMac(int maxWidth, int maxHeight) {
         nint lib = Interop.Load(Frames.Quartz);
         if (lib == 0) { return null; }
         nint screen = 0;
@@ -58,7 +58,7 @@ public partial class Frames {
             if (w < 1 || h < 1) { return null; }
             int width = 0;
             int height = 0;
-            Frames.Fit(w, h, Frames.MaxWidth, Frames.MaxHeight, out width, out height);
+            Frames.Fit(w, h, maxWidth, maxHeight, out width, out height);
             space = NativeMemory.InvokeWithCC<nint>("c", color);
             if (space == 0) { return null; }
             ImageBuffer image = new ImageBuffer(width, height);

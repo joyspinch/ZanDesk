@@ -8,7 +8,7 @@ using Zan.Drawing;
 public class Frames {
     public static int captures;
     public static bool Supported() { return true; }
-    public static byte[] Capture() {
+    public static byte[] Capture(int mode = 0) {
         captures++;
         File.WriteAllText("captured", "synthetic");
         return new byte[2300];
@@ -126,6 +126,16 @@ class SessionTest {
         SessionTest.Check(image != null && image.Width == 16, "Relayed frame");
         image.Dispose();
         SessionTest.Check(host.Relayed() && guest.Relayed() && !guest.Control(), "Encrypted fallback, view only");
+        if (File.Exists("test-outage")) {
+            host.ToggleControl();
+            SessionTest.WaitControl(guest, true);
+            File.WriteAllText("outage", "start");
+            for (int i = 0; i < 450 && (!host.Interrupted() || !guest.Interrupted()); i++) { Thread.Sleep(10); }
+            SessionTest.Check(host.Interrupted() && guest.Interrupted() && !host.Control() && !guest.Key(13), "Outage revokes control");
+            for (int i = 0; i < 450 && (host.Interrupted() || guest.Interrupted()); i++) { Thread.Sleep(10); }
+            SessionTest.Check(!host.Interrupted() && !guest.Interrupted() && host.State() == 3 && guest.State() == 3 && !guest.Control() && !host.Control(), "Authenticated view resumed");
+            Console.WriteLine("PASS short outage recovery without restoring control");
+        }
         SessionTest.FileTest(guest, host);
         host.Stop();
         SessionTest.WaitState(guest, 0);
@@ -220,6 +230,28 @@ class SessionTest {
                 ImageBuffer duplicate = guest.TakeImage();
                 SessionTest.Check(duplicate == null && Frames.captures - before <= 5 && Frames.captures > before, "Static image throttling");
                 Console.WriteLine("PASS static desktop, two seconds, captures: " + Convert.ToString(Frames.captures - before) + ", duplicate images: 0");
+            }
+            SessionTest.Check(DeskSession.FrameInterval(2, 12000, false, 0, true) == 33 &&
+                DeskSession.FrameInterval(2, 200000, true, 0, true) >= 150, "Direct and relay pacing");
+            if (local && File.Exists("manual")) {
+                SessionTest.Check(guest.Quality().Contains("均衡"), "Display negotiation");
+                guest.CycleQuality();
+                for (int i = 0; i < 180 && !guest.Quality().Contains("高清"); i++) { Thread.Sleep(10); }
+                SessionTest.Check(guest.Quality().Contains("高清"), "Display mode ack");
+                host.ToggleControl();
+                SessionTest.WaitControl(guest, true);
+                SessionTest.Check(host.SecondsLeft(true) > 290, "Grant countdown");
+                host.TogglePause();
+                for (int i = 0; i < 180 && !guest.Paused(); i++) { Thread.Sleep(10); }
+                int count = Frames.captures;
+                host.ToggleControl();
+                Thread.Sleep(480);
+                SessionTest.Check(guest.Paused() && !host.Control() && !guest.Control() && !guest.Key(13) &&
+                    !host.SendClipboard("suspended") && Frames.captures == count, "Paused capture and tools");
+                host.TogglePause();
+                for (int i = 0; i < 180 && guest.Paused(); i++) { Thread.Sleep(10); }
+                SessionTest.Check(!guest.Paused() && !guest.Control() && !host.Control(), "Resume as view only");
+                Console.WriteLine("PASS quality negotiation, pause, revoked grant and view-only resume");
             }
             SessionTest.FileTest(guest, host);
             string block = "12345678";

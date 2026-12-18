@@ -102,7 +102,7 @@ public class Pairing {
         Array.Copy(local, 0, offer, 4, Pairing.Width);
     }
 
-    public byte[] Accept(byte[] packet, int n) {
+    public byte[]? Accept(byte[] packet, int n) {
         if (n != 4 + Pairing.Width + (host ? 0 : 16) || packet.Length < n || packet[0] != 90 ||
             packet[1] != 68 || packet[2] != 2 || packet[3] != (host ? 2 : 1)) { return null; }
         byte[] remote = new byte[Pairing.Width];
@@ -112,7 +112,7 @@ public class Pairing {
         byte[] transcript = host ? Pairing.HashPair(remote, local) : Pairing.HashPair(local, remote);
         BigInt u = Pairing.Integer(transcript);
         if (u.IsZero()) { return null; }
-        BigInt shared = null;
+        BigInt? shared = null;
         if (host) {
             BigInt factor = BigInt.ModPow(verifier, u, modulus);
             shared = BigInt.ModPow(BigInt.Mul(other, factor), exponent, modulus);
@@ -125,7 +125,7 @@ public class Pairing {
             BigInt baseValue = BigInt.Sub(BigInt.Add(other, modulus), mask);
             shared = BigInt.ModPow(baseValue, BigInt.Add(exponent, BigInt.Mul(u, x)), modulus);
         }
-        if (BigInt.Cmp(shared, BigInt.One()) <= 0) { return null; }
+        if (shared == null || BigInt.Cmp(shared, BigInt.One()) <= 0) { return null; }
         return Hkdf.Derive(transcript, shared.ToBytesBE(Pairing.Width), Encoding.GetBytes(context), 64);
     }
 }

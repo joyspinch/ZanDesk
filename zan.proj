@@ -2,3 +2,4 @@ name = ZanDeskServer
 type = console
 entry = src/main.zan
 target = exe
+capabilities = ["Clipboard", "File", "Native", "Net", "Process"]

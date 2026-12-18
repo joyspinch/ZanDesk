@@ -17,7 +17,7 @@ using Zan.Gui.Platform.Android;
 #endif
 
 public class DeskDesktop : AppLoopParticipant {
-    private const int PollInterval = 50;
+    private const int PollInterval = 30;
     private const int Waiting = 1;
     private const int Confirmation = 2;
     private const int Connected = 3;
@@ -35,7 +35,7 @@ public class DeskDesktop : AppLoopParticipant {
     private DevicePanel devices = new DevicePanel();
     private int nextPoll;
     private App window;
-    private Control document;
+    private Control? document;
     private bool closing;
     private bool rightMode;
     private bool showHostPassword;
@@ -74,6 +74,10 @@ public class DeskDesktop : AppLoopParticipant {
     private Button rotate;
     private Button theme;
     private Button settingsToggle;
+    private long confirmQuickUntil;
+    private string report = "";
+    private string originalAddress = "";
+    private int originalPort;
     private Control serverSettings;
     private Control setup;
     private Control active;
@@ -146,7 +150,8 @@ public class DeskDesktop : AppLoopParticipant {
 #endif
         App app = new App(DeskDesktop.Title, 1000, DeskDesktop.MobileDevice() ? 720 : 700);
         DeskDesktop desktop = new DeskDesktop();
-        AppLoopRegistration timer = null;
+        bool startupFailed = false;
+        AppLoopRegistration? timer = null;
         try {
             app.SetMinSize(360, 360);
             Control root = desktop.Build(app);
@@ -169,12 +174,16 @@ public class DeskDesktop : AppLoopParticipant {
                 root.Arrange(x, y, width, height);
                 root.RenderTree(app);
             });
+        } catch (FileNotFoundException) {
+            Console.WriteLine("ZanDesk 缺少必要资源，请重新安装完整客户端。");
+            startupFailed = true;
         } finally {
             if (timer != null) { timer.Invalidate(); }
             app.SetFrameBody(null);
             app.SetRootControl(null);
             desktop.Close();
         }
+        if (startupFailed) { Environment.Exit(1); }
     }
 
     public DeskDesktop() {
@@ -228,6 +237,8 @@ public class DeskDesktop : AppLoopParticipant {
         handlers.Add("start-guest", this.StartGuest);
         handlers.Add("approve-share", this.Approve);
         handlers.Add("stop-session", this.Stop);
+        handlers.Add("pause-sharing", session.TogglePause);
+        handlers.Add("display-quality", session.CycleQuality);
         handlers.Add("toggle-control", this.ToggleControl);
         handlers.Add("copy-ip", this.CopyIP);
         handlers.Add("next-ip", this.NextIP);
@@ -249,6 +260,9 @@ public class DeskDesktop : AppLoopParticipant {
         handlers.Add("mode-regular", () => this.SetMode(false));
         handlers.Add("mode-lan", () => this.SetMode(true));
         handlers.Add("settings", this.ToggleSettings);
+        handlers.Add("local-check", this.LocalCheck);
+        handlers.Add("copy-report", this.CopyReport);
+        handlers.Add("restore-default", this.RestoreDefault);
         handlers.Add("theme", this.ToggleTheme);
         handlers.Add("click-mode", this.ToggleClickMode);
         handlers.Add("tools-toggle", this.ToggleTools);
@@ -323,6 +337,8 @@ public class DeskDesktop : AppLoopParticipant {
         lanAddress.Submit.Add(() => inviteInput.Focus());
         addressInput = (Input)root.Find("server-address");
         string defaultAddress = session.ServerIp();
+        originalAddress = defaultAddress;
+        originalPort = session.ServerPort();
         addressInput.SetText(defaultAddress);
         portInput = (Input)root.Find("server-port");
         addressInput.Change.Add(() => this.SetFeedback(serverError, ""));
@@ -394,16 +410,16 @@ public class DeskDesktop : AppLoopParticipant {
     private void PasswordOptions(bool show) {
         fixedNew.SetText(""); fixedRepeat.SetText("");
         fixedNew.reveal = false; fixedRepeat.reveal = false;
-        this.SetFeedback((Label)document.Find("fixed-notice"), "");
+        this.SetFeedback((Label)document!.Find("fixed-notice"), "");
         this.SetShown(passwordOptions, show);
-        DeskDesktop.SetText((Button)document.Find("password-mode"), session.FixedPassword() ? "固定密码 · 设置" : "随机密码 · 设置");
+        DeskDesktop.SetText((Button)document!.Find("password-mode"), session.FixedPassword() ? "固定密码 · 设置" : "随机密码 · 设置");
         if (show) { this.SetSettingsShown(false); setup.SmoothScrollTo(0, 0); }
     }
 
     private void UpdatePassword(bool random) {
         if (session.State() != 0 || !passwordOptions.Visible) { return; }
         string value = random ? "" : fixedNew.GetText();
-        Label hint = (Label)document.Find("fixed-notice");
+        Label hint = (Label)document!.Find("fixed-notice");
         if (!random && !Pairing.FixedDigits(value)) { this.SetFeedback(hint, "固定密码需 12–20 位数字，请避免连续数字和重复数字。"); return; }
         if (!random && value != fixedRepeat.GetText()) { this.SetFeedback(hint, "两次输入不一致。"); return; }
         if (!devices.SetFixed(value)) { this.SetFeedback(hint, "设置失败，请检查本机存储或稍后重试。"); return; }
@@ -418,13 +434,13 @@ public class DeskDesktop : AppLoopParticipant {
         lanMode = local;
         this.SetSettingsShown(false);
         this.SetShown(settingsToggle, !local);
-        this.SetSelected((Button)document.Find("mode-regular"), !local);
-        this.SetSelected((Button)document.Find("mode-lan"), local);
-        this.SetShown(document.Find("lan-fields"), local);
-        this.SetShown(document.Find("home-ip"), local && session.CanHost());
+        this.SetSelected((Button)document!.Find("mode-regular"), !local);
+        this.SetSelected((Button)document!.Find("mode-lan"), local);
+        this.SetShown(document!.Find("lan-fields"), local);
+        this.SetShown(document!.Find("home-ip"), local && session.CanHost());
         if (local && session.CanHost()) { this.ReadIPs(); }
         this.SetFeedback(lanError, "");
-        DeskDesktop.SetLabel((Label)document.Find("connection-hint"), local ? "双方选择局域网直连，自动发现或填写 IP。" : "请对方开启协助，提供设备 ID 和控制密码。");
+        DeskDesktop.SetLabel((Label)document!.Find("connection-hint"), local ? "双方选择局域网直连，自动发现或填写 IP。" : "请对方开启协助，提供设备 ID 和控制密码。");
         setup.SmoothScrollTo(0, 0);
         window.RequestRedraw();
     }
@@ -463,9 +479,9 @@ public class DeskDesktop : AppLoopParticipant {
     }
 
     private void IPRow(string key, string value, string caption) {
-        DeskDesktop.SetLabel((Label)document.Find(key + "-address"), value);
-        this.SetShown(document.Find(key + "-next"), localIPs.Count > 1);
-        Button copy = (Button)document.Find(key + "-copy");
+        DeskDesktop.SetLabel((Label)document!.Find(key + "-address"), value);
+        this.SetShown(document!.Find(key + "-next"), localIPs.Count > 1);
+        Button copy = (Button)document!.Find(key + "-copy");
         this.SetShown(copy, localIPs.Count > 0);
         DeskDesktop.SetText(copy, caption);
     }
@@ -498,7 +514,7 @@ public class DeskDesktop : AppLoopParticipant {
     }
 
     private void NextCredential() {
-        if (this.CheckInvite(DeskCredentialInput.Normalize(inviteInput.GetText()))) { passwordInput.Focus(); }
+        if (this.CheckInvite(DeskCredentialInput.Normalize(inviteInput.GetText()) ?? "")) { passwordInput.Focus(); }
     }
 
     private void NextServerField() {
@@ -532,6 +548,28 @@ public class DeskDesktop : AppLoopParticipant {
         return true;
     }
 
+    private void RestoreDefault() {
+        addressInput.SetText(originalAddress);
+        portInput.SetText(Convert.ToString(originalPort));
+        this.LocalCheck();
+    }
+
+    private void LocalCheck() {
+        string version = File.EmbedExists("desk-version.txt") ? File.ReadAllText("desk-version.txt").Trim() : "开发版";
+        int port = 0;
+        string address = "";
+        bool valid = this.CheckServer(out address, out port);
+        report = "ZanDesk " + version + " · 地址格式" + (valid ? "正确" : "有误") +
+            " · " + (session.CanHost() ? "支持共享" : "仅可协助") + " · " + (session.CanControl() ? "支持键鼠" : "键鼠不可用") +
+            " · " + (devices.LocalNumber() != "" ? "已保存本机标识" : "无本机标识") + " · " + session.RouteSummary();
+        DeskDesktop.SetLabel((Label)document!.Find("local-report"), report + "。本机检查不测试服务器可达性。");
+    }
+
+    private void CopyReport() {
+        this.LocalCheck();
+        this.SetFeedback(serverError, Clipboard.SetText(report) ? "已复制摘要，不含地址、账号、设备 ID 和密码。" : "无法写入剪贴板。");
+    }
+
     private void FinishSettings() {
         string address = "";
         int port = 0;
@@ -550,6 +588,13 @@ public class DeskDesktop : AppLoopParticipant {
 
     private void Start(bool host, bool quick = false) {
         if (devices.Opened() || session.State() != 0 || (host && !session.CanHost())) { return; }
+        if (quick && Environment.TickCount64 >= confirmQuickUntil) {
+            confirmQuickUntil = Environment.TickCount64 + 10000;
+            notice = "固定密码验证后对方将立即获得键鼠权限。仅限已核实身份的协助人员。再次点击确认。";
+            this.Refresh();
+            return;
+        }
+        confirmQuickUntil = 0;
         string address = "";
         int port = 0;
         if (lanMode) {
@@ -592,7 +637,7 @@ public class DeskDesktop : AppLoopParticipant {
     private void SetSettingsShown(bool shown) {
         serverSettings.Visible = shown;
         if (shown && setup.bh > 0) { setup.SmoothScrollTo(0, 0); }
-        DeskDesktop.SetText(settingsToggle, shown ? "完成设置" : "服务器设置");
+        DeskDesktop.SetText(settingsToggle, shown ? "完成设置" : "设置与诊断");
         window.RequestRedraw();
     }
 
@@ -638,7 +683,7 @@ public class DeskDesktop : AppLoopParticipant {
     private void PasteCredential(bool password) {
         if (session.State() != 0) { return; }
         string raw = Clipboard.GetText();
-        string digits = DeskCredentialInput.Normalize(raw);
+        string digits = DeskCredentialInput.Normalize(raw) ?? "";
         int length = password ? DeskDesktop.PasswordLength : DeskDesktop.InviteLength;
         DeskCredentialInput field = password ? passwordInput : inviteInput;
         Label error = password ? passwordError : inviteError;
@@ -852,17 +897,17 @@ public class DeskDesktop : AppLoopParticipant {
     private void RefreshFiles(bool visible, bool control) {
         if (!visible || control || fileSession != session.FileSession() || session.FileBusy()) { filePath = ""; fileHint = ""; }
         bool enabled = visible && session.FileSession() > 0;
-        this.SetShown(document.Find("file-tools"), enabled || (visible && control && !DeskDesktop.MobileDevice()));
+        this.SetShown(document!.Find("file-tools"), enabled || (visible && control && !DeskDesktop.MobileDevice()));
         if (!visible) { return; }
         bool picking = enabled && filePath == "" && !session.FileBusy();
-        this.SetShown(document.Find("file-paste"), picking);
-        this.SetShown(document.Find("file-pick"), picking);
-        this.SetShown(document.Find("file-send"), enabled && filePath != "");
-        this.SetShown(document.Find("file-accept"), enabled && session.FileOffer() > 0);
-        this.SetShown(document.Find("file-cancel"), enabled && !picking);
+        this.SetShown(document!.Find("file-paste"), picking);
+        this.SetShown(document!.Find("file-pick"), picking);
+        this.SetShown(document!.Find("file-send"), enabled && filePath != "");
+        this.SetShown(document!.Find("file-accept"), enabled && session.FileOffer() > 0);
+        this.SetShown(document!.Find("file-cancel"), enabled && !picking);
         string info = filePath != "" ? "即将发送 · " + filePath : (fileHint != "" ? fileHint : session.FileStatus());
         if (control) { info = "传文件前请先撤销键鼠权限。"; }
-        DeskDesktop.SetLabel((Label)document.Find("file-info"), info == "" ? "单个文件 · 最大 64 MiB，接收方确认后传输。" : info);
+        DeskDesktop.SetLabel((Label)document!.Find("file-info"), info == "" ? "单个文件 · 最大 64 MiB，接收方确认后传输。" : info);
     }
 
     private void SendClipboard() {
@@ -1126,8 +1171,9 @@ public class DeskDesktop : AppLoopParticipant {
 
     private void RefreshTools(bool connected, bool host, bool control) {
         bool ready = connected && session.ToolsReady();
+        bool suspended = connected && (session.Paused() || session.Interrupted());
         bool enhanced = ready && !host && control;
-        bool legacy = connected && !ready && !host && control;
+        bool legacy = connected && !suspended && !ready && !host && control;
         if (advancedInput != enhanced) {
             advancedInput = enhanced;
             this.ResetRemoteInput();
@@ -1147,7 +1193,13 @@ public class DeskDesktop : AppLoopParticipant {
         string clipboardLabel = pending ? "剪贴板 · " + size : "剪贴板";
         string panel = enhanced ? toolPanel : "clipboard";
         this.SetShown(hostPermission, host);
-        this.SetShown(toggleControl, host && session.CanControl() && !session.FileBusy());
+        Button pause = (Button)document!.Find("pause-sharing");
+        this.SetShown(pause, host && !session.Interrupted());
+        DeskDesktop.SetText(pause, session.Paused() ? "恢复共享" : "暂停共享");
+        Button quality = (Button)document!.Find("display-quality");
+        this.SetShown(quality, !host && ready && session.QualityReady());
+        if (!host && toolsOpen && ready) { DeskDesktop.SetText(quality, "切换画质 · " + session.Quality()); }
+        this.SetShown(toggleControl, !suspended && host && session.CanControl() && !session.FileBusy());
         this.SetShown(toolsToggle, ready || legacy);
         this.SetShown(tools, toolsOpen && (ready || legacy));
         this.SetShown(toolTabs, enhanced);
@@ -1176,6 +1228,19 @@ public class DeskDesktop : AppLoopParticipant {
         DeskDesktop.SetLabel(hostPermissionNote, control
             ? (ready ? "对方已获键鼠操作权限。" : "对方已获鼠标单击和右击权限。")
             : "对方目前只能观看屏幕。");
+        if (host && control) {
+            DeskDesktop.SetLabel(hostPermissionNote, "操作授权剩余 " + Convert.ToString(session.SecondsLeft(true)) + " 秒");
+        }
+        if (host && session.EmergencyKey()) {
+            DeskDesktop.SetLabel(viewerHint, "正在共享 · Ctrl+Alt+F11 紧急结束");
+        }
+        if (session.SecondsLeft(false) <= 120) {
+            DeskDesktop.SetLabel(viewerHint, "协助将在 " + Convert.ToString(session.SecondsLeft(false)) + " 秒后结束");
+        }
+        if (suspended) {
+            DeskDesktop.SetLabel(viewerHint, session.Interrupted() ? "网络中断，等待恢复…" : "共享已暂停");
+            DeskDesktop.SetLabel(hostPermissionNote, "已撤销操作权限");
+        }
         DeskDesktop.SetLabel(clipboardSummary, pending ? "收到对方文本（" + size + "）" : "");
 #if ANDROID
         string touchHint = "滑动移动指针，长按右击，双指滚动。";
@@ -1194,7 +1259,7 @@ public class DeskDesktop : AppLoopParticipant {
         bool waiting = state == DeskDesktop.Waiting;
         bool confirm = state == DeskDesktop.Confirmation;
         bool connected = state == DeskDesktop.Connected;
-        bool remoteView = connected && !host;
+        bool remoteView = connected && !host && !session.Paused() && !session.Interrupted();
         bool control = connected && session.Control();
         if (state != previousState) {
             notice = "";
@@ -1209,7 +1274,7 @@ public class DeskDesktop : AppLoopParticipant {
                 observedToolStatus = "";
             }
             previousState = state;
-            document.SwitchClass("desk-live", connected);
+            document!.SwitchClass("desk-live", connected);
             window.RequestRedraw();
         }
         string message = session.Status();
@@ -1222,8 +1287,13 @@ public class DeskDesktop : AppLoopParticipant {
         bool ready = DeskDesktop.HasLength(code, DeskDesktop.InviteLength)
             && (session.FixedPassword() || DeskDesktop.HasLength(password, DeskDesktop.PasswordLength));
         this.SetShown(revealPassword, !session.FixedPassword());
-        this.SetShown(document.Find("copy-password"), !session.FixedPassword());
-        this.SetShown(document.Find("quick-share"), idle && session.FixedPassword() && session.CanControl() && devices.LocalNumber() != "");
+        this.SetShown(document!.Find("copy-password"), !session.FixedPassword());
+        if (confirmQuickUntil > 0 && (Environment.TickCount64 >= confirmQuickUntil || !idle || devices.Opened() || !session.FixedPassword())) {
+            confirmQuickUntil = 0;
+            notice = "";
+        }
+        DeskDesktop.SetText((Button)document!.Find("quick-action"), confirmQuickUntil > 0 ? "确认授权本次直接控制" : "允许本次直接控制");
+        this.SetShown(document!.Find("quick-share"), idle && session.FixedPassword() && session.CanControl() && devices.LocalNumber() != "");
         if (!ready) { showHostPassword = false; }
 
         this.SetShown(header, !connected);
@@ -1233,7 +1303,7 @@ public class DeskDesktop : AppLoopParticipant {
         this.SetShown(viewer, connected);
         this.SetShown(image, remoteView);
         this.SetShown(invitation, ready);
-        this.SetShown(document.Find("invite-ip"), lanMode && host && waiting);
+        this.SetShown(document!.Find("invite-ip"), lanMode && host && waiting);
         this.SetShown(rotate, ready && !session.FixedPassword());
         this.SetShown(approve, confirm && host);
         this.RefreshTools(connected, host, control);
@@ -1245,7 +1315,7 @@ public class DeskDesktop : AppLoopParticipant {
             string heading = host
                 ? (confirm ? "对方请求查看你的屏幕" : (ready ? "等待对方连接" : (session.Paired() ? "正在建立安全连接" : "正在创建共享邀请")))
                 : (confirm ? "等待对方同意" : "正在连接设备");
-            string detail = host ? (confirm ? "请核实对方身份，关闭私密内容。同意后，对方能看到整个主屏幕，暂时无法操作鼠标和键盘。"
+            string detail = host ? (confirm ? "请核实对方身份，关闭私密内容。同意后对方可查看整个主屏，暂时无法操作。涉及转账、验证码或陌生客服，请拒绝共享。"
                 : (ready ? "请将设备 ID 和控制密码分别告诉信任的人。5 分钟内有效，查看屏幕需你确认。" : message))
                 : (confirm ? "请提醒对方点击「同意查看屏幕」。" : message);
             if (session.Relayed() && confirm && host) { detail = "本次使用加密中继。" + detail; }
@@ -1272,7 +1342,7 @@ public class DeskDesktop : AppLoopParticipant {
         }
         DeskDesktop.SetLabel(inviteCode, ready ? code.Substring(0, 4) + " " + code.Substring(4, 4) : "");
         DeskDesktop.SetLabel(hostPassword, !ready ? "" : (session.FixedPassword() ? "已设固定密码" : (showHostPassword ? password : "••••••")));
-        ImageBuffer frame = session.TakeImage();
+        ImageBuffer? frame = session.TakeImage();
         if (frame != null) {
             try {
                 if (remoteView) { image.Publish(frame); }
@@ -1297,7 +1367,7 @@ public class DeskDesktop : AppLoopParticipant {
             this.ClearRemoteText();
             devices.Close();
             if (document != null) {
-                DeskDesktop.UnwireControls(document);
+                DeskDesktop.UnwireControls(document!);
                 document = null;
             }
 #if ANDROID
@@ -1348,7 +1418,7 @@ public class DeskDesktop : AppLoopParticipant {
 }
 
 public class DeskCredentialInput : Input {
-    public static string Normalize(string value) {
+    public static string? Normalize(string value) {
         if (value == null || value.Length > 128) { return null; }
         string digits = value.Replace(" ", "").Replace("-", "").Replace("\t", "")
             .Replace("\r", "").Replace("\n", "").Replace(" ", "").Replace("‑", "");

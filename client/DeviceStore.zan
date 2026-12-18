@@ -157,6 +157,39 @@ public class DeviceStore {
         } catch (Exception) { keys.Clear(); addresses.Clear(); warning = "本机直连地址读取失败。"; }
     }
 
+    // Only approved device IDs are queued. Never persist tokens, passwords or request bodies.
+    private string pendingScope = "";
+    public string queueWarning = "";
+    public List<string> LoadPending() {
+        List<string> ids = new List<string>();
+        pendingScope = "";
+        queueWarning = "";
+        if (!writable || scope == "") { queueWarning = "本机存储不可用，待同步记录只能暂存于内存。"; return ids; }
+        try {
+            string path = Path.Combine(folder, "pending-" + scope + ".json");
+            if (File.Exists(path)) {
+                DeviceList data = new DeviceList();
+                JsonDoc.ParseScoped(File.ReadAllText(path), data.Read);
+                foreach (AssistedDevice row in data.rows) { ids.Add(row.id); }
+            }
+            pendingScope = scope;
+        } catch (Exception) { queueWarning = "无法读取待同步记录，原文件已保留。请检查本机存储。"; }
+        return ids;
+    }
+    public bool SavePending(List<string> ids) {
+        if (!writable || pendingScope == "" || scope != pendingScope || ids.Count > DeviceList.Limit) { return false; }
+        DeviceList data = new DeviceList();
+        foreach (string key in ids) {
+            if (!Pairing.Digits(key, 16) || data.Find(key) >= 0) { return false; }
+            data.rows.Add(new AssistedDevice(key, ""));
+        }
+        try {
+            this.Write("pending-" + scope + ".json", data.Json(), true);
+            queueWarning = "";
+            return true;
+        } catch (Exception) { queueWarning = "待同步记录未能写入本机，请在退出前同步。"; return false; }
+    }
+
     private void ReadAddresses(JsonDoc doc) {
         int routes = doc.Get(0, "routes");
         int at = doc.FirstChild(routes);

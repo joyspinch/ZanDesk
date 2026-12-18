@@ -23,8 +23,8 @@ public class FileTransfer {
     int stopId;
     long expires;
     long retry;
-    FileStream stream;
-    byte[] block;
+    FileStream? stream;
+    byte[]? block;
     string temp = "";
     string destination = "";
 
@@ -58,6 +58,7 @@ public class FileTransfer {
         try {
             if (!File.Exists(source) || Directory.Exists(source)) { return false; }
             stream = FileStream.OpenRead(source);
+            if (stream == null) { return false; }
             long length = stream.Length();
             if (length < 1 || length > FileTransfer.Limit) { this.Close("请选择 1 字节到 64 MiB 的文件。"); return false; }
             size = (int)length;
@@ -128,10 +129,11 @@ public class FileTransfer {
             int count = Math.Min(PeerLink.Chunk, size - offset);
             if (a != size || count <= 0 || body.Length != PeerLink.Header + count) { return; }
             try {
-                if (stream.WriteBytes(body, PeerLink.Header, count) != count) { throw new IOException("Short write"); }
+                if (stream == null || stream.WriteBytes(body, PeerLink.Header, count) != count) { throw new IOException("Short write"); }
                 offset += count;
                 expires = now + 15000;
                 if (offset == size) {
+                    if (stream == null) { throw new IOException("Closed destination"); }
                     stream.Flush(); stream.Close(); stream = null;
                     if (File.GetSize(temp) != size) { throw new IOException("Incomplete write"); }
                     File.Move(temp, destination, false);
@@ -161,7 +163,7 @@ public class FileTransfer {
             int n = Math.Min(FileTransfer.Window, size - offset);
             if (block == null) {
                 block = new byte[n];
-                if (stream.ReadBytes(block, 0, n) != n) { throw new IOException("Short read"); }
+                if (stream == null || stream.ReadBytes(block, 0, n) != n) { throw new IOException("Short read"); }
             }
             for (int i = 0; i < n; i += PeerLink.Chunk) {
                 link.SendTool(PeerLink.FileData, id, size, offset + i, block, i);

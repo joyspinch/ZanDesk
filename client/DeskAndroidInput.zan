@@ -21,8 +21,8 @@ public class DeskAndroidInput : DeskCredentialInput {
     private static nint copyMethod;
     private static nint dismissMethod;
     private static object pendingLock = new object();
-    private static DeskAndroidInput pending;
-    private static App pendingApp;
+    private static DeskAndroidInput? pending;
+    private static App? pendingApp;
     private static int pendingTicket;
     private static int nextTicket;
 
@@ -173,7 +173,7 @@ public class DeskAndroidInput : DeskCredentialInput {
         NativeMemory.InvokeWithCC<int>("c", AndroidJni.Fn(env, 22), env, cls);
     }
 
-    private static void SetPending(DeskAndroidInput input, App app, int ticket) {
+    private static void SetPending(DeskAndroidInput? input, App? app, int ticket) {
         lock (DeskAndroidInput.pendingLock) {
             DeskAndroidInput.pending = input;
             DeskAndroidInput.pendingApp = app;
@@ -183,16 +183,16 @@ public class DeskAndroidInput : DeskCredentialInput {
 
     [UnmanagedCallersOnly]
     private static void Complete(nint env, nint cls, int ticket, nint value) {
-        DeskAndroidInput input = null;
-        App app = null;
+        DeskAndroidInput? input = null;
+        App? app = null;
         lock (DeskAndroidInput.pendingLock) {
             if (DeskAndroidInput.pendingTicket != ticket) { return; }
             input = DeskAndroidInput.pending;
             app = DeskAndroidInput.pendingApp;
         }
         if (input == null || app == null) { return; }
-        string text = value != (nint)0 ? AndroidJni.ReadJString(env, value) : null;
-        app.Post(() => input.Finish(ticket, text));
+        string? text = value != (nint)0 ? AndroidJni.ReadJString(env, value) : null;
+        app.Post(() => input!.Finish(ticket, text));
     }
 
     public void DiscardEdit() {
@@ -214,18 +214,18 @@ public class DeskAndroidInput : DeskCredentialInput {
         NativeMemory.Free(args);
     }
 
-    private void Finish(int ticket, string value) {
+    private void Finish(int ticket, string? value) {
         if (DeskAndroidInput.pending != this || DeskAndroidInput.pendingTicket != ticket) { return; }
         DeskAndroidInput.SetPending(null, null, 0);
         if (value == null) { return; }
-        string normalized = Filter != null ? DeskCredentialInput.Normalize(value) : value;
+        string? normalized = Filter != null ? DeskCredentialInput.Normalize(value) : value;
         this.SetText(normalized ?? value);
         Change.Raise(this);
         this.RequestRedraw();
     }
 
     public static void Close() {
-        DeskAndroidInput input = DeskAndroidInput.pending;
+        DeskAndroidInput? input = DeskAndroidInput.pending;
         if (input != null) { input.DiscardEdit(); }
         AndroidPlatform platform = AndroidPlatform.current;
         if (DeskAndroidInput.editorClass == (nint)0 || platform == null) { return; }

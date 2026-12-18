@@ -156,7 +156,7 @@
             <label class="desk-caption desk-tagline">远程协助</label>
         </flex>
         <button id="history-back" class="medium text" icon="arrow-left" data-on-click="history-back">返回首页</button>
-        <button id="settings-toggle" class="medium text" icon="settings" data-on-click="settings">服务器设置</button>
+        <button id="settings-toggle" class="medium text" icon="settings" data-on-click="settings">设置与诊断</button>
         <button id="theme" class="medium text" icon="moon" data-on-click="theme">深色模式</button>
     </flex>
 
@@ -193,6 +193,13 @@
                     </flex>
                 </flex>
                 <label id="server-error" class="desk-feedback"></label>
+                <label class="desk-caption">完成设置后仅本次运行生效。请只使用可信服务。</label>
+                <flex class="desk-row desk-actions">
+                    <button class="medium" data-on-click="restore-default">恢复默认地址</button>
+                    <button class="medium" data-on-click="local-check">本机诊断</button>
+                    <button class="medium text" data-on-click="copy-report">复制诊断摘要</button>
+                </flex>
+                <label id="local-report" class="desk-caption"></label>
             </flex>
             <label id="setup-notice" class="desk-caption desk-notice"></label>
             <flex class="desk-column desk-section desk-entry">
@@ -221,7 +228,7 @@
                     </flex>
                     <button id="start-host" class="large primary desk-cta" icon="plus" data-on-click="start-host">开启协助</button>
                     <flex id="quick-share" class="desk-column desk-fields">
-                        <button class="medium desk-cta" data-on-click="start-quick">允许本次直接控制</button>
+                        <button id="quick-action" class="medium desk-cta" data-on-click="start-quick">允许本次直接控制</button>
                         <label class="desk-caption">5 分钟内首次验证固定密码后，可直接查看屏幕并操作键鼠。</label>
                     </flex>
                 </flex>
@@ -416,9 +423,11 @@
         </flex>
         <flex id="host-permission" class="desk-row desk-actions desk-toolbar">
             <label id="host-permission-note" class="desk-caption desk-toolbar-label desk-fill"></label>
+            <button id="pause-sharing" class="small desk-tool" data-on-click="pause-sharing">暂停共享</button>
             <button id="toggle-control" class="small desk-tool" data-on-click="toggle-control">授权键鼠操作</button>
         </flex>
         <flex id="tools" class="desk-column desk-toolbar">
+            <button id="display-quality" class="small desk-tool" data-on-click="display-quality">画质</button>
             <flex id="tool-tabs" class="desk-row desk-actions desk-tool-row">
                 <button id="pointer-tab" class="small text desk-tool" data-on-click="tool-tab" data-arg="pointer">鼠标</button>
                 <button id="keyboard-tab" class="small text desk-tool" data-on-click="tool-tab" data-arg="keyboard">键盘</button>

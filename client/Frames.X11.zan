@@ -7,7 +7,7 @@ public partial class Frames {
     [DllImport("crt", EntryPoint = "free")]
     private static extern void FreeX11Reply(nint reply);
 
-    private static bool TryX11(bool capture, out ImageBuffer image) {
+    private static bool TryX11(bool capture, int maxWidth, int maxHeight, out ImageBuffer? image) {
         image = null;
         string display = Environment.GetEnvironmentVariable("DISPLAY");
         if (display == null || !display.StartsWith(":")) return false;
@@ -60,7 +60,7 @@ public partial class Frames {
             try {
                 if (Frames.X11Byte(reply, 1) != 24 || Frames.X11UInt(reply, 8) != visual
                     || Frames.X11UInt(reply, 4) != (uint)(width * height)) return false;
-                image = Frames.ResizeX11Image(reply + (nint)32, width, height);
+                image = Frames.ResizeX11Image(reply + (nint)32, width, height, maxWidth, maxHeight);
                 return image != null;
             } finally {
                 Frames.FreeX11Reply(reply);
@@ -184,10 +184,10 @@ public partial class Frames {
         }
     }
 
-    private static ImageBuffer ResizeX11Image(nint pixels, int sourceWidth, int sourceHeight) {
+    private static ImageBuffer? ResizeX11Image(nint pixels, int sourceWidth, int sourceHeight, int maxWidth, int maxHeight) {
         int width = 0;
         int height = 0;
-        Frames.Fit(sourceWidth, sourceHeight, Frames.MaxWidth, Frames.MaxHeight, out width, out height);
+        Frames.Fit(sourceWidth, sourceHeight, maxWidth, maxHeight, out width, out height);
         ImageBuffer image = new ImageBuffer(width, height);
         if (image.IsEmpty) return null;
         try {

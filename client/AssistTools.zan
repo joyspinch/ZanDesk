@@ -27,13 +27,13 @@ public class AssistTools {
     const int MaxAttempts = 7;
     const int QueueLimit = 32;
     List<ToolRequest> inputs = new List<ToolRequest>();
-    ToolRequest clipboard;
+    ToolRequest? clipboard;
     int serial;
     int lastInput;
     int inputResult;
     int clipId;
     int received;
-    byte[] buffer;
+    byte[]? buffer;
     long expires;
     public string incoming = "";
     public string status = "";
@@ -81,7 +81,7 @@ public class AssistTools {
         return k == 321 || k == 323 || k == 342 || k == 344 || k == 346 || k == 345 || k == 339 || k == 326;
     }
 
-    static string Decode(byte[] data, int start, bool clip) {
+    static string? Decode(byte[] data, int start, bool clip) {
         int n = data.Length - start;
         if (n < 1 || n > (clip ? AssistTools.ClipLimit : AssistTools.TextLimit)) { return null; }
         for (int i = start; i < data.Length; i++) {
@@ -183,7 +183,7 @@ public class AssistTools {
     public void Flush(PeerLink link, long now, int token) {
         if (buffer != null && now >= expires) { buffer = null; received = -1; }
         if (token > 0 && inputs.Count > 0) { this.Send(link, now, inputs[0], false, token); }
-        if (clipboard != null) { this.Send(link, now, clipboard, true, 0); }
+        if (clipboard != null) { this.Send(link, now, clipboard!, true, 0); }
     }
 
     // Receipt fields: request ID, original message kind, next byte offset (input: 1) or -1.
@@ -223,7 +223,7 @@ public class AssistTools {
         received += n;
         expires = now + 3000;
         if (received == size) {
-            string text = AssistTools.Decode(buffer, 0, true);
+            string? text = AssistTools.Decode(buffer!, 0, true);
             buffer = null;
             if (text == null) { received = -1; } else { incoming = text; }
         }
@@ -243,7 +243,7 @@ public class AssistTools {
         int p = PeerLink.Header;
         int n = packet.Length - p;
         if (op == AssistTools.Text) {
-            string text = AssistTools.Decode(packet, p, false);
+            string? text = AssistTools.Decode(packet, p, false);
             return text != null && MouseOutput.TypeText(text);
         }
         if (op == AssistTools.Key) {

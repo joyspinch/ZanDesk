@@ -43,13 +43,13 @@ public partial class Frames {
     private static int PrimaryWidth() { return Frames.GetSystemMetrics(0); } // SM_CXSCREEN
     private static int PrimaryHeight() { return Frames.GetSystemMetrics(1); } // SM_CYSCREEN
 
-    private static ImageBuffer CapturePrimary() {
+    private static ImageBuffer? CapturePrimary(int maxWidth, int maxHeight) {
         int sourceWidth = Frames.PrimaryWidth();
         int sourceHeight = Frames.PrimaryHeight();
         if (sourceWidth <= 0 || sourceHeight <= 0) return null;
         int width = 0;
         int height = 0;
-        Frames.Fit(sourceWidth, sourceHeight, Frames.MaxWidth, Frames.MaxHeight, out width, out height);
+        Frames.Fit(sourceWidth, sourceHeight, maxWidth, maxHeight, out width, out height);
 
         nint screen = Frames.GetDC(0);
         if (screen == 0) return null;

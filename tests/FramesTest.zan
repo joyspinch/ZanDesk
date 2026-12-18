@@ -7,6 +7,9 @@ public class FramesTest {
         FramesTest.CheckFit(1600, 900, 1024, 576);
         FramesTest.CheckFit(600, 1200, 360, 720);
         FramesTest.CheckFit(1, 1440, 1, 720);
+        FramesTest.CheckFit(1920, 1080, 1920, 1080, 3);
+        FramesTest.CheckFit(1920, 1080, 1280, 720, 2);
+        FramesTest.CheckFit(1920, 1080, 800, 450, 1);
         FramesTest.CheckBudget();
         FramesTest.Check(Frames.Encode(null) == null, "null image");
         ImageBuffer empty = new ImageBuffer(0, 0);
@@ -41,10 +44,10 @@ public class FramesTest {
         }
     }
 
-    private static void CheckFit(int width, int height, int expectedWidth, int expectedHeight) {
+    private static void CheckFit(int width, int height, int expectedWidth, int expectedHeight, int mode = 0) {
         using (ImageBuffer input = new ImageBuffer(width, height)) {
             input.Clear(0xFF4080C0);
-            byte[] jpeg = Frames.Encode(input);
+            byte[] jpeg = Frames.Encode(input, mode);
             FramesTest.Check(jpeg != null && jpeg.Length <= 200000, "scaled JPEG encodes");
             ImageBuffer result = Frames.Decode(jpeg);
             if (result == null) {
@@ -101,8 +104,8 @@ public class FramesTest {
         int dht = FramesTest.FindSegment(jpeg, 0xC4);
         FramesTest.Check(sof >= 0 && sos >= 0 && dht >= 0, "baseline segments present");
         FramesTest.CheckChange(jpeg, sof + 1, 0xC2, "progressive marker rejected");
-        FramesTest.CheckChange(jpeg, sof + 5, 3, "height greater than 720 rejected");
-        FramesTest.CheckChange(jpeg, sof + 7, 4, "width greater than 1024 rejected");
+        FramesTest.CheckChange(jpeg, sof + 5, 5, "height greater than 1080 rejected");
+        FramesTest.CheckChange(jpeg, sof + 7, 8, "width greater than 1920 rejected");
         FramesTest.CheckChange(jpeg, sof + 8, 0, "zero width rejected");
         FramesTest.CheckChange(jpeg, sof + 3, 255, "invalid segment length rejected");
         FramesTest.CheckChange(jpeg, sof + 11, 0x22, "subsampled components rejected");

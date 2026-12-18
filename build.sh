@@ -15,7 +15,7 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) suffix=.exe;; esac
 compile() { "$compiler" --auto-stdlib "${flags[@]}" "$@"; }
 client() {
     compile client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan client/Frames*.zan client/Pairing.zan client/PeerLink.zan \
-        helper/MouseOutput.zan --embed config/app.json=client-defaults.json --embed client/DeskWindow.html=desk-window.html --embed client/assistance.svg=assistance.svg --embed icons/ZanDesk.png=desk-logo.png "$@"
+        helper/MouseOutput.zan --embed VERSION=desk-version.txt --embed config/app.json=client-defaults.json --embed client/DeskWindow.html=desk-window.html --embed client/assistance.svg=assistance.svg --embed icons/ZanDesk.png=desk-logo.png "$@"
 }
 server() {
     (cd accounts && go build -trimpath -ldflags="-s -w" -o "../$out/ZanDeskServer$suffix" .)

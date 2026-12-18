@@ -46,16 +46,21 @@ def check_directory(endpoint):
         guest = b'ZD\x01\x02' + tag
         cancel = b'ZD\x01\x06' + tag
         waiting = b'ZD\x01\x03' + tag
-        for _ in range(15):
-            a.sendto(host, endpoint)
-            try:
-                assert a.recv(64) == waiting
-                break
-            except (socket.timeout, ConnectionResetError):
-                # Windows reports ICMP port-unreachable while the service starts.
-                time.sleep(.05)
-        else:
-            raise RuntimeError('No directory response')
+        # Keep startup retries on another socket. Delayed readiness replies must
+        # not be confused with replies to the endpoint-isolation checks below.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.settimeout(.2)
+            for _ in range(25):
+                probe.sendto(guest, endpoint)
+                try:
+                    assert probe.recv(64) == b'ZD\x01\x05' + tag
+                    break
+                except (socket.timeout, ConnectionResetError):
+                    time.sleep(.05)
+            else:
+                raise RuntimeError('No directory response')
+        a.sendto(host, endpoint)
+        assert a.recv(64) == waiting
 
         other.sendto(cancel, endpoint)
         no_reply(other)
@@ -153,7 +158,7 @@ def run(work):
         stop(server)
     server = subprocess.Popen([build / ('ZanDeskServer' + ext)], cwd=work)
     try:
-        subprocess.run([build / ('SessionTest' + ext)], cwd=work, timeout=34, check=True)
+        subprocess.run([build / ('SessionTest' + ext)], cwd=work, timeout=70, check=True)
         print((work / 'session-pass').read_text())
     finally:
         stop(server)
@@ -169,7 +174,7 @@ if __name__ == '__main__':
             (work / 'lan').touch()
             if mode == 'manual':
                 (work / 'manual').touch()
-            subprocess.run([build / ('SessionTest' + ext)], cwd=work, timeout=35, check=True)
+            subprocess.run([build / ('SessionTest' + ext)], cwd=work, timeout=70, check=True)
             print('LAN', mode, (work / 'session-pass').read_text())
     with tempfile.TemporaryDirectory() as folder:
         check_remap(Path(folder))

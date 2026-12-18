@@ -15,7 +15,73 @@ public class DeskSession {
     const int IdleMs = 10000;
     const int SessionMs = 1800000;
     const int GrantMs = 300000;
-    const int FrameMs = 250;
+    bool hotkey;
+    public bool EmergencyKey() { lock (this) { return hotkey; } }
+#if WINDOWS && !ZANDESK_LAN_TEST
+    // Register a single OS shortcut on the session worker; no keyboard hook.
+    [DllImport("user32", EntryPoint = "RegisterHotKey")]
+    private static extern int RegisterStop(nint window, int id, int modifiers, int key);
+    [DllImport("user32", EntryPoint = "UnregisterHotKey")]
+    private static extern int UnregisterStop(nint window, int id);
+    [DllImport("user32", EntryPoint = "PeekMessageW")]
+    private static extern int ReadStop(nint message, nint window, int first, int last, int remove);
+#endif
+    int requestedMode;
+    int remoteMode;
+    int receivedFrame;
+    int acknowledgedFrame;
+    int fps;
+    int frameCount;
+    long sampleAt;
+    long endsAt;
+    bool paused;
+    int pauseGeneration;
+    bool interrupted;
+    bool requireView;
+
+    public bool Paused() { lock (this) { return paused; } }
+    public bool Interrupted() { lock (this) { return interrupted; } }
+    public int SecondsLeft(bool grant) {
+        lock (this) {
+            long left = (grant ? grantUntil : endsAt) - Stopwatch.GetMilliseconds();
+            return left <= 0 ? 0 : (int)((left + 999) / 1000);
+        }
+    }
+    public bool QualityReady() { lock (this) { return remoteMode != 0; } }
+    public string Quality() {
+        lock (this) {
+            if (remoteMode == 0) { return "兼容模式"; }
+            return (remoteMode == 1 ? "流畅" : (remoteMode == 2 ? "均衡" : "高清")) + " · " + Convert.ToString(fps) + " fps";
+        }
+    }
+    public void CycleQuality() {
+        lock (this) {
+            if (!host && state == 3 && remoteMode != 0) { requestedMode = requestedMode % 3 + 1; }
+        }
+    }
+    void SuspendTools() {
+        permission = 0;
+        action = 0;
+        tools.Reset();
+        if (files.id > 0) { files.Cancel(); }
+    }
+    public void TogglePause() {
+        lock (this) {
+            if (!host || state != 3 || interrupted) { return; }
+            paused = !paused;
+            pauseGeneration++;
+            this.SuspendTools();
+        }
+    }
+    bool MayStream(int epoch) {
+        lock (this) { return state == 3 && !paused && !interrupted && epoch == pauseGeneration; }
+    }
+    public static int FrameInterval(int mode, int size, bool relay, int quiet, bool control) {
+        int minimum = mode == 0 ? 250 : (mode == 3 ? 66 : 33);
+        // Reserve headroom for authentication, input, file transfers and relay headers.
+        int pace = size / (relay ? 1300 : 3500);
+        return Math.Max(minimum, pace) + (control ? 0 : quiet * (mode == 0 ? 125 : 175));
+    }
     const int PulseMs = 400;
     const int ClickMs = 100;
     int state;
@@ -27,6 +93,8 @@ public class DeskSession {
     bool inviteReady;
     bool paired;
     bool relayed;
+    string routeSummary = "暂无连接记录";
+    public string RouteSummary() { lock (this) { return routeSummary; } }
     public bool Paired() { lock (this) { return paired; } }
     public bool Relayed() { lock (this) { return relayed; } }
     bool approved;
@@ -56,7 +124,7 @@ public class DeskSession {
     bool negotiated;
     FileTransfer files = new FileTransfer();
     int sessionSerial;
-    public int FileSession() { lock (this) { return state == 3 && negotiated && files.supported && permission == 0 ? sessionSerial : 0; } }
+    public int FileSession() { lock (this) { return state == 3 && !paused && !interrupted && negotiated && files.supported && permission == 0 ? sessionSerial : 0; } }
     public int FileOffer() { lock (this) { return files.sending || files.accepted ? 0 : files.id; } }
     public bool FileBusy() { lock (this) { return files.id > 0; } }
     public string FileName() { lock (this) { return files.name; } }
@@ -68,10 +136,10 @@ public class DeskSession {
         }
     }
     public bool SendFile(int serial, string path) {
-        lock (this) { return serial > 0 && serial == sessionSerial && state == 3 && permission == 0 && negotiated && files.Offer(path); }
+        lock (this) { return serial > 0 && serial == sessionSerial && state == 3 && !paused && !interrupted && permission == 0 && negotiated && files.Offer(path); }
     }
     public bool AcceptFile(int serial, int offer, string path) {
-        lock (this) { return serial > 0 && serial == sessionSerial && state == 3 && permission == 0 && negotiated && files.Accept(offer, path); }
+        lock (this) { return serial > 0 && serial == sessionSerial && state == 3 && !paused && !interrupted && permission == 0 && negotiated && files.Accept(offer, path); }
     }
     public void CancelFile() { lock (this) { files.Cancel(); } }
     // Only a new viewer explicitly requesting device history receives an ID.
@@ -88,7 +156,7 @@ public class DeskSession {
     int action;
     int x;
     int y;
-    ImageBuffer image;
+    ImageBuffer? image;
 
     void Defaults(JsonDoc cfg) {
         server = cfg.Str(0, "host", "");
@@ -165,9 +233,9 @@ public class DeskSession {
     public bool InviteReady() { lock (this) { return inviteReady && state == 1; } }
     public bool CanHost() { return canHost; }
     public bool CanControl() { return canControl; }
-    public ImageBuffer TakeImage() {
+    public ImageBuffer? TakeImage() {
         lock (this) {
-            ImageBuffer next = image;
+            ImageBuffer? next = image;
             image = null;
             return next;
         }
@@ -198,7 +266,20 @@ public class DeskSession {
             if (sharing && !Frames.MacPermission()) { status = "请在系统设置的隐私与安全性中允许屏幕录制，再重新打开 ZanDesk。"; return; }
             if (sharing) { canControl = MouseOutput.Supported(); }
 #endif
+            routeSummary = local ? "局域网匹配阶段" : "服务登记阶段";
             paired = false;
+            requestedMode = 2;
+            remoteMode = 0;
+            receivedFrame = 0;
+            acknowledgedFrame = 0;
+            fps = 0;
+            frameCount = 0;
+            sampleAt = 0;
+            endsAt = 0;
+            paused = false;
+            pauseGeneration = 0;
+            interrupted = false;
+            requireView = false;
             relayed = false;
             if (expected != "" && (sharing || !Pairing.Digits(expected, 16) || expected.Substring(0, 8) != invite)) {
                 status = "设备记录与号码不符，请重新选择。"; return;
@@ -242,7 +323,7 @@ public class DeskSession {
 
     public void ToggleControl() {
         lock (this) {
-            if (!host || !canControl || state != 3 || files.id != 0) { return; }
+            if (!host || !canControl || state != 3 || paused || interrupted || files.id != 0) { return; }
             generation++;
             permission = permission == 0 ? generation : 0;
             grantUntil = Stopwatch.GetMilliseconds() + DeskSession.GrantMs;
@@ -252,12 +333,12 @@ public class DeskSession {
         }
     }
 
-    public bool ToolsReady() { lock (this) { return state == 3 && negotiated; } }
+    public bool ToolsReady() { lock (this) { return state == 3 && !paused && !interrupted && negotiated; } }
     public string ToolStatus() { lock (this) { return tools.status; } }
     public string IncomingClipboard() { lock (this) { return tools.incoming; } }
     public void DismissClipboard() { lock (this) { tools.incoming = ""; } }
     public bool SendClipboard(string text) {
-        lock (this) { return state == 3 && negotiated && tools.SendClipboard(text); }
+        lock (this) { return state == 3 && !paused && !interrupted && negotiated && tools.SendClipboard(text); }
     }
 
     bool Submit(int op, int nx, int ny, int a, int b, string text) {
@@ -288,7 +369,7 @@ public class DeskSession {
     public void Stop() { this.End("协助已结束。"); }
 
     void End(string text) {
-        ImageBuffer last = null;
+        ImageBuffer? last = null;
         lock (this) {
             state = 0;
             quickUntil = 0;
@@ -311,6 +392,12 @@ public class DeskSession {
 
     void Work() {
         try {
+#if WINDOWS && !ZANDESK_LAN_TEST
+            if (host) {
+                bool registered = DeskSession.RegisterStop(0, 0x5A44, 0x4003, 0x7A) != 0;
+                lock (this) { hotkey = registered; }
+            }
+#endif
             while (true) {
                 string code = "";
                 string password = "";
@@ -344,22 +431,31 @@ public class DeskSession {
             }
         } catch (Exception) {
             this.End(lanOnly ? "局域网连接异常，请检查本地网络权限和防火墙。" : "连接异常，请检查设备 ID 和网络后重试。");
-        } finally { lock (this) { running = false; } }
+        } finally {
+#if WINDOWS && !ZANDESK_LAN_TEST
+            if (hotkey) { DeskSession.UnregisterStop(0, 0x5A44); }
+#endif
+            lock (this) { hotkey = false; running = false; }
+        }
     }
 
-    void ShowFrame(byte[] bytes) {
-        ImageBuffer decoded = Frames.Decode(bytes);
+    void ShowFrame(byte[] bytes, int number) {
+        ImageBuffer? decoded = Frames.Decode(bytes);
         if (decoded == null) { return; }
-        ImageBuffer old = decoded;
+        ImageBuffer? old = decoded;
         lock (this) {
-            if (state == 3) { old = image; image = decoded; }
+            if (state == 3 && !paused && !interrupted) {
+                old = image; image = decoded;
+                receivedFrame = number;
+                frameCount++;
+            }
         }
         if (old != null) { old.Dispose(); }
     }
 
     void ReceiveTool(PeerLink link, byte[] body, int kind, int id, int a, int b) {
         lock (this) {
-            if (state != 3 || !negotiated || id <= 0) { return; }
+            if (state != 3 || paused || interrupted || !negotiated || id <= 0) { return; }
             if (kind >= PeerLink.FileReady) {
 #if WINDOWS || LINUX || MACOS
                 if (kind == PeerLink.FileReady) { files.supported = id == 1; }
@@ -407,7 +503,8 @@ public class DeskSession {
             } else if (!host && (kind == PeerLink.View || kind == PeerLink.Grant)) {
                 if (state == 1) { negotiated = version == PeerLink.ToolsVersion; }
                 state = 3;
-                int next = kind == PeerLink.Grant && epoch > 0 ? epoch : 0;
+                if (kind == PeerLink.View) { requireView = false; }
+                int next = !requireView && !paused && kind == PeerLink.Grant && epoch > 0 ? epoch : 0;
                 if (next != permission && permission > 0) { action = 0; tools.Reset(); }
                 if (next > 0 && files.id > 0) { files.Cancel(); }
                 permission = next;
@@ -417,10 +514,24 @@ public class DeskSession {
     }
 
     void Pulse(PeerLink link, long now) {
+        int display = 0;
+        int number = 0;
+        int frozen = 0;
         int kind = PeerLink.Hello;
         int token = 0;
         lock (this) {
             if (state == 0) { return; }
+            if (state == 3 && negotiated) {
+                display = host ? remoteMode : requestedMode;
+                number = host ? 0 : receivedFrame;
+                frozen = host ? (paused ? 1 : 0) : (requireView ? 2 : 0);
+                if (sampleAt == 0) { sampleAt = now; }
+                if (now - sampleAt >= 1000) {
+                    fps = (int)((long)frameCount * 1000 / (now - sampleAt));
+                    frameCount = 0;
+                    sampleAt = now;
+                }
+            }
             if (host) {
                 kind = PeerLink.Waiting;
                 if (state == 2 && approved) {
@@ -442,6 +553,9 @@ public class DeskSession {
 #if WINDOWS || LINUX || MACOS
         if (negotiated && this.State() == 3) { link.Send(PeerLink.FileReady, 1, 0, 0); }
 #endif
+        // Old clients ignore the new optional control type. Until the viewer requests
+        // a mode, both the byte limit and original capture dimensions stay unchanged.
+        if (display > 0) { link.Send(PeerLink.Display, display, number, frozen); }
         // The ID travels only inside the authenticated channel, after approval.
         // Repeating on heartbeats tolerates loss or reordering of the first view packet.
         if ((kind == PeerLink.View || kind == PeerLink.Grant) && wantsDevice && idHigh >= 0 && idLow >= 0) {
@@ -487,12 +601,21 @@ public class DeskSession {
         long click = 0;
         long frameAt = 0;
         int frameId = 0;
-        byte[] previous = null;
+        byte[]? previous = null;
         long refreshFrame = 0;
         int quiet = 0;
+        int lastPause = 0;
+#if WINDOWS && !ZANDESK_LAN_TEST
+        byte[] message = new byte[64];
+#endif
         while (true) {
             lock (this) { if (state == 0 || rotate) { return; } }
             long now = Stopwatch.GetMilliseconds();
+#if WINDOWS && !ZANDESK_LAN_TEST
+            if (hotkey && DeskSession.ReadStop((nint)message, 0, 0x312, 0x312, 1) != 0) {
+                this.End("已通过紧急快捷键结束协助。"); return;
+            }
+#endif
             if (host && this.Quick() && now >= inviteExpiry) { this.End("本次快捷授权已到期，请重新开启。"); return; }
             if (host && !link.authenticated && now >= inviteExpiry) { this.End("邀请已过期，请重新开启协助。"); return; }
             if (identityDeadline > 0 && now >= identityDeadline) { this.End("未能核对设备记录，已停止重连。请先更新对方客户端。"); return; }
@@ -512,7 +635,8 @@ public class DeskSession {
                 if (link.located && now >= deadline) { return; }
             }
             if (now >= deadline || (sessionEnd > 0 && now >= sessionEnd)) {
-                if (link.authenticated) { this.End("连接中断或会话到期。"); }
+                if (sessionEnd > 0 && now >= sessionEnd) { this.End("本次协助已满 30 分钟。继续协助需要重新邀请。"); }
+                else if (link.authenticated) { this.End("网络连接中断。请检查网络，由共享方重新开启协助。"); }
                 else if (link.proofFailed) { this.End("收到的验证回复无效。请核对控制密码和两端版本。"); }
                 else if (link.TryingRelay()) {
                     this.End("未完成双向验证。请确认两端和服务端均已更新、控制密码正确。同一网络可改用局域网直连。");
@@ -532,6 +656,16 @@ public class DeskSession {
                 else { this.End(server + ":" + Convert.ToString(port) + " 无 UDP 回复，请检查服务器和端口。"); }
                 return;
             }
+            if (sessionEnd > 0 && deadline - now <= DeskSession.IdleMs - 2500) {
+                lock (this) {
+                    if (state == 3 && !interrupted) {
+                        interrupted = true;
+                        if (!host && remoteMode > 0) { requireView = true; }
+                        pauseGeneration++;
+                        this.SuspendTools();
+                    }
+                }
+            }
             if (now >= pulse) {
                 if (!link.located) { link.Register(); }
                 else if (!link.authenticated) {
@@ -546,7 +680,7 @@ public class DeskSession {
             for (int i = 0; i < 256; i++) {
                 bool locating = !link.located;
                 bool hadKeys = link.HasKeys();
-                byte[] body = link.Poll();
+                byte[]? body = link.Poll();
                 if (!link.received) { break; }
                 if (!hadKeys && link.HasKeys()) {
                     // Public-key calculation in Poll can take a significant part of the proof window.
@@ -561,6 +695,7 @@ public class DeskSession {
                         if (link.located) {
                             inviteReady = false;
                             paired = true;
+                            routeSummary = "已匹配，验证未完成";
                             deadline = now + (lanOnly ? DeskSession.ProofMs : DeskSession.ConnectMs);
                             pulse = 0;
                             status = lanOnly ? "已找到局域网邀请，正在验证连接…" : "已配对，正在尝试 UDP 直连…";
@@ -576,18 +711,20 @@ public class DeskSession {
                 if (body == null) { continue; }
                 int kind = body[0];
                 if (kind == PeerLink.Frame) {
-                    if (!host && this.State() == 3) {
-                        byte[] data = reader.Add(body);
-                        if (data != null) { this.ShowFrame(data); }
+                    if (!host && this.State() == 3 && !this.Paused() && !this.Interrupted()) {
+                        byte[]? data = reader.Add(body);
+                        if (data != null) { this.ShowFrame(data, BitConverter.ToInt32(body, 5)); }
                     }
                     continue;
                 }
                 if (sessionEnd == 0 || link.relayed) { lock (this) { relayed = link.relayed; } }
                 if (sessionEnd == 0) {
                     sessionEnd = now + DeskSession.SessionMs;
+                    lock (this) { endsAt = sessionEnd; routeSummary = lanOnly ? "局域网验证通过" : (link.relayed ? "中继验证通过" : "直连验证通过"); }
                     pulse = 0;
                 }
                 deadline = now + DeskSession.IdleMs;
+                lock (this) { interrupted = false; }
                 if (kind == PeerLink.Bye) { this.End("对方已拒绝或结束协助。"); return; }
                 int token = BitConverter.ToInt32(body, 5);
                 int a = BitConverter.ToInt32(body, 9);
@@ -609,6 +746,21 @@ public class DeskSession {
                         continue;
                     }
                 }
+                if (kind == PeerLink.Display) {
+                    lock (this) {
+                        if (state == 3 && negotiated && token >= 1 && token <= 3) {
+                            remoteMode = token;
+                            if (host) {
+                                if (b == 2) { this.SuspendTools(); }
+                                if (a > acknowledgedFrame && a <= frameId) { acknowledgedFrame = a; }
+                            } else {
+                                paused = b == 1;
+                                if (paused) { this.SuspendTools(); }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (kind == PeerLink.Device) { this.ReceiveDevice(token, a, link.LocalPeer()); continue; }
                 if (kind >= PeerLink.Input) {
                     this.ReceiveTool(link, body, kind, token, a, b);
@@ -628,14 +780,22 @@ public class DeskSession {
             }
             if (this.State() == 3) {
                 lock (this) {
-                    if (state == 3 && negotiated) {
+                    if (state == 3 && !paused && !interrupted && negotiated) {
                         tools.Flush(link, now, permission);
                         if (permission == 0 && files.supported) { files.Flush(link, now); }
                     }
                 }
                 if (!host && !negotiated) { this.SendClick(link); }
-                if (host && now >= frameAt) {
-                    byte[] frame = Frames.Capture();
+                int epoch = 0;
+                int mode = 0;
+                lock (this) { epoch = pauseGeneration; mode = remoteMode; }
+                if (epoch != lastPause) {
+                    previous = null; frameAt = 0; quiet = 0; lastPause = epoch;
+                }
+                if (host && now >= frameAt && this.MayStream(epoch)) {
+                    int lag = frameId - acknowledgedFrame;
+                    bool behind = mode > 0 && lag > 12;
+                    byte[]? frame = Frames.Capture(behind ? 1 : mode);
                     if (frame == null) { this.End("无法采集主屏，已停止共享。"); return; }
                     // A periodic full frame also repairs a lost UDP slice on a static desktop.
                     bool unchanged = previous != null && previous.Length == frame.Length;
@@ -645,12 +805,13 @@ public class DeskSession {
                         }
                     }
                     quiet = unchanged ? Math.Min(quiet + 1, 4) : 0;
-                    frameAt = now + DeskSession.FrameMs + (this.Control() ? 0 : quiet * 125);
+                    frameAt = now + DeskSession.FrameInterval(mode, frame.Length, link.relayed, quiet, this.Control());
+                    if (behind && frameAt < now + 160) { frameAt = now + 160; }
                     if (unchanged && now < refreshFrame) { continue; }
                     previous = frame;
                     refreshFrame = now + 2500;
                     frameId++;
-                    for (int offset = 0; offset < frame.Length && this.State() == 3; offset += PeerLink.Chunk) {
+                    for (int offset = 0; offset < frame.Length && this.MayStream(epoch); offset += PeerLink.Chunk) {
                         if (!link.Slice(frame, frameId, offset)) { break; }
                         if ((offset / PeerLink.Chunk) % 16 == 15) { Thread.Sleep(1); }
                     }

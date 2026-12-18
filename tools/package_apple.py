@@ -33,12 +33,15 @@ def add(archive, name, data, mode=0o644):
     archive.writestr(entry, data, compress_type=ZIP_DEFLATED)
 
 
+VERSION = Path('VERSION').read_text().strip()
+
+
 def macos(target, source, archive):
     binary = source.read_bytes()
     info = dict(CFBundleIdentifier='dev.zan.zandesk', CFBundleExecutable='ZanDesk',
                 CFBundleName='ZanDesk', CFBundleDisplayName='ZanDesk',
                 CFBundlePackageType='APPL', CFBundleIconFile='ZanDesk.icns',
-                CFBundleShortVersionString='1.0.0', CFBundleVersion='1',
+                CFBundleShortVersionString=VERSION, CFBundleVersion=VERSION,
                 LSMinimumSystemVersion=minimum_os(binary, target), NSHighResolutionCapable=True,
                 NSLocalNetworkUsageDescription='按邀请码发现局域网中的协助设备，或通过你指定的内网地址直连。')
     root = 'ZanDesk.app/Contents/'
@@ -54,6 +57,7 @@ def ios(source, archive):
         if any('_CodeSignature/' in name or name.endswith('embedded.mobileprovision') for name in raw.namelist()):
             raise ValueError('Package before signing')
         info = plistlib.loads(raw.read(root + 'Info.plist'))
+        info['CFBundleShortVersionString'] = info['CFBundleVersion'] = VERSION
         info['MinimumOSVersion'] = minimum_os(raw.read(root + 'ZanDesk'), 'ios')
         info['NSLocalNetworkUsageDescription'] = '按邀请码发现局域网中的协助设备，或通过你指定的内网地址直连。'
         for key in ('LocationWhenInUse', 'FaceID', 'PhotoLibrary', 'Camera', 'Microphone'):

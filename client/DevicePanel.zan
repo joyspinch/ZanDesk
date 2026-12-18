@@ -9,13 +9,13 @@ using Zan.Gui.Platform.Android;
 #endif
 
 public class DevicePanel {
-    private App window;
-    private Control root;
+    private App? window;
+    private Control? root;
     private Control history;
     private DeskSession session;
     private DeviceStore store;
     private DeviceList cloud = new DeviceList();
-    private DeviceRequest job;
+    private DeviceRequest? job;
     private List<string> pending = new List<string>();
     private string endpoint = "";
     private string activePin = "";
@@ -28,6 +28,21 @@ public class DevicePanel {
     private bool removing;
     private bool confirmLogout;
     private bool paused;
+    private long retryAt;
+    private int retryDelay = 3000;
+    private bool savedQueue;
+
+    private void RemovePending(string id) {
+        for (int i = pending.Count - 1; i >= 0; i--) {
+            if (pending[i] == id) { pending.RemoveAt(i); }
+        }
+    }
+    private void RememberPending(string id) {
+        this.RemovePending(id);
+        pending.Add(id);
+        if (pending.Count > DeviceList.Limit) { pending.RemoveAt(0); }
+        savedQueue = store.SavePending(pending);
+    }
     private int page;
     private long refreshAt;
     private long heartbeatAt;
@@ -123,11 +138,11 @@ public class DevicePanel {
             AssistedDevice localDevice = new AssistedDevice(store.id, "");
             this.LabelText("home-number", localDevice.Display());
         }
-        history = root.Find("history");
-        alias = (Input)root.Find("device-alias");
-        server = (Input)root.Find("account-server");
-        username = (Input)root.Find("account-name");
-        password = (Input)root.Find("account-password");
+        history = root!.Find("history");
+        alias = (Input)root!.Find("device-alias");
+        server = (Input)root!.Find("account-server");
+        username = (Input)root!.Find("account-name");
+        password = (Input)root!.Find("account-password");
         server.SetText(desk.AccountServer());
         alias.Submit.Add(this.Save);
         password.Submit.Add(this.Login);
@@ -162,19 +177,19 @@ public class DevicePanel {
     private DeviceList Current() { return token == "" ? store.local : cloud; }
 
     private void Show(string key, bool shown) {
-        Control control = root.Find(key);
+        Control control = root!.Find(key);
         if (control != null && control.Visible != shown) { control.Visible = shown; }
     }
 
     private void LabelText(string key, string text) {
-        Label label = (Label)root.Find(key);
+        Label label = (Label)root!.Find(key);
         if (label.GetText() == text) { return; }
         label.Text.Set(text);
         label.Invalidate();
     }
 
     private void ButtonText(string key, string text) {
-        Button button = (Button)root.Find(key);
+        Button button = (Button)root!.Find(key);
         if (button.Label() != text) { button.SetText(text); }
     }
 
@@ -238,13 +253,16 @@ public class DevicePanel {
         this.LabelText("edit-hint", removing ? (signed ? "将移除云端记录，并解除相应的账号绑定。" : "将从本机移除这条记录。") : "请勿填写密码或设备 ID。留空保存可清除备注。");
         string info = message;
         if (!signed && list && store.warning != "") { info = store.warning; }
-        if (signed && pending.Count > 0 && paused && list) { info = "有记录尚未上传，请点击同步重试。"; }
+        if (signed && pending.Count > 0 && paused && list) {
+            info = "待同步 " + Convert.ToString(pending.Count) + (retryAt > 0 ? " 条，将自动重试。" : " 条，请点击同步重试。");
+        }
+        if (signed && list && store.queueWarning != "") { info = store.queueWarning; }
         if (job != null && job.op != "seen" && job.op != "list" && job.op != "heartbeat") { info = "正在连接账号服务…"; }
         this.ButtonText("history-refresh", job != null ? "同步中" : "同步");
         if (info != "" && screen == "account") { history.SmoothScrollTo(0, 0); }
         this.Show("history-message", info != "");
         this.LabelText("history-message", info);
-        window.RequestRedraw();
+        window?.RequestRedraw();
     }
 
     private void ClearPassword() {
@@ -368,7 +386,7 @@ public class DevicePanel {
             request.Presence(store.id, proof);
             heartbeatAt = Environment.TickCount64 + 30000;
         } else if (action == "unbind") { request.Device(screen == "account" ? store.id : editing, ""); }
-        else if (action == "seen") { request.Device(pending[0], ""); }
+        else if (action == "seen") { retryAt = 0; request.Device(pending[0], ""); }
         else if (action == "import") { request.body = store.local.Json(); }
         else if (action == "edit" || action == "delete") { request.Device(editing, action == "edit" ? alias.GetText().Trim() : ""); }
         if (action != "heartbeat") { message = ""; }
@@ -381,7 +399,7 @@ public class DevicePanel {
         if (job != null || token == "") { return; }
         if (pending.Count > 0 && !confirmLogout) {
             confirmLogout = true;
-            message = "还有记录未上传。退出将丢弃这些记录，可返回设备列表点同步重试。";
+            message = savedQueue ? "待同步记录已保存在本机，下次登录同一账号后继续同步。" : "本机保存失败，退出可能丢失记录。建议先返回设备列表同步。";
             this.Render();
             return;
         }
@@ -396,12 +414,16 @@ public class DevicePanel {
         user = "";
         cloud = new DeviceList();
         pending.Clear();
+        retryAt = 0;
+        retryDelay = 3000;
+        savedQueue = false;
         page = 0;
         username.SetText("");
         this.ClearPassword();
     }
 
     private void Complete() {
+        if (job == null) { return; }
         DeviceRequest result = job;
         job = null;
         refreshAt = Environment.TickCount64 + 30000;
@@ -413,6 +435,10 @@ public class DevicePanel {
             message = action != "logout" ? "登录已过期，请重新登录。" : (result.status == 204 ? "已退出登录。" : "已在本机退出，服务端未确认注销。");
         } else if (result.status != 200) {
             if (action != "heartbeat") { paused = true; }
+            if (action == "seen" && (result.status == 0 || result.status == 429 || result.status >= 500)) {
+                retryAt = Environment.TickCount64 + retryDelay;
+                retryDelay = Math.Min(retryDelay * 2, 60000);
+            }
             stale = true;
             if (result.status == 409 && (action == "bind" || action == "heartbeat")) {
                 proof = "";
@@ -433,6 +459,8 @@ public class DevicePanel {
                 token = result.token; user = result.name; page = 0;
                 server.SetText(endpoint);
                 store.SelectAccount(endpoint, user);
+                pending = store.LoadPending();
+                savedQueue = store.queueWarning == "";
                 proof = store.Binding(false);
                 heartbeatAt = 0;
             }
@@ -458,7 +486,12 @@ public class DevicePanel {
                 if (screen == "edit") { this.Navigate("list"); }
                 message = action == "bind" ? "本机已绑定。在线状态仅对本账号可见。" : "已解除绑定，协助记录和备注已保留。";
             }
-            if (action == "seen") { pending.RemoveAt(0); }
+            if (action == "seen" || action == "delete") {
+                this.RemovePending(result.id);
+                savedQueue = store.SavePending(pending);
+                retryAt = 0;
+                retryDelay = 3000;
+            }
             if (auth || action == "edit" || action == "delete" || action == "import") { this.Navigate("list"); }
             if (auth && activePin != "" && session.AccountPin() == "" && store.ReadPin(endpoint) != activePin && !store.SavePin(endpoint, activePin)) {
                 message = "已登录，但未能保存指纹。下次登录请重新粘贴连接码。";
@@ -477,10 +510,11 @@ public class DevicePanel {
             page = 0;
             store.Remember(id, address);
             if (token == "") { store.local.Seen(id); store.Save(); }
-            else { pending.Add(id); paused = false; }
+            else { this.RememberPending(id); paused = false; }
             this.Render();
         }
         if (job == null && token != "" && proof != "" && Environment.TickCount64 >= heartbeatAt) { this.Send("heartbeat"); }
+        if (paused && retryAt > 0 && Environment.TickCount64 >= retryAt) { retryAt = 0; paused = false; }
         if (job == null && token != "" && !paused) {
             if (pending.Count > 0) { this.Send("seen"); }
             else if (screen == "list" && Environment.TickCount64 >= refreshAt) { this.Send("list"); }

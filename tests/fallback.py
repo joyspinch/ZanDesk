@@ -25,6 +25,9 @@ def check(server, client, blocked, proof_only=False):
         for sub in ['server', 'client']:
             (base / sub / 'config').mkdir(parents=True)
         (base / 'client/fallback').touch()
+        outage = None
+        if blocked == (0, 1):
+            (base / 'client/test-outage').touch()
         directory = udp()
         upstream = [udp(), udp()]
         direct = [udp(), udp()]
@@ -39,7 +42,7 @@ def check(server, client, blocked, proof_only=False):
         stack.callback(svc.terminate)
         proc = stack.enter_context(subprocess.Popen([client], cwd=base / 'client'))
         stack.callback(proc.terminate)
-        deadline = time.monotonic() + 17
+        deadline = time.monotonic() + 26
         dropped = [0, 0]
         while proc.poll() is None:
             assert time.monotonic() < deadline and svc.poll() is None, 'session timed out'
@@ -47,6 +50,10 @@ def check(server, client, blocked, proof_only=False):
                 try:
                     data, source = sock.recvfrom(1500)
                 except ConnectionResetError:
+                    continue
+                if outage is None and (base / 'client/outage').exists():
+                    outage = time.monotonic() + 3.6
+                if outage is not None and time.monotonic() < outage:
                     continue
                 if sock is directory:
                     if source not in peers:

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -129,6 +130,33 @@ class ClientReleaseTests(unittest.TestCase):
         self.assertNotIn('external', env.values())
         self.assertEqual(Path(env['ZAN_ANDROID_SIGNING_KEY']).parent, self.root)
         self.assertNotIn('ZAN_ANDROID_KEYSTORE', env)
+
+    def test_android_final_payload_without_intermediate_library(self):
+        dex = b'Ldev/zan/zandesk/DeskAndroidEditor;'
+        for name, (abi, machine) in android_client.ARCHES.items():
+            shell = self.root / ('apk-shell-arm64' if machine == 183 else 'apk-shell-x64')
+            shell.mkdir()
+            (shell / 'classes.dex').write_bytes(dex)
+            with ZipFile(self.root / (name + '.apk'), 'w') as apk:
+                apk.writestr('classes.dex', dex)
+                apk.writestr('AndroidManifest.xml', b'fixture')
+                apk.writestr('resources.arsc', b'fixture')
+                for dpi in ('mdpi', 'hdpi', 'xhdpi', 'xxhdpi', 'xxxhdpi'):
+                    apk.writestr(f'res/mipmap-{dpi}-v4/ic_launcher.png', b'fixture')
+                apk.writestr(f'lib/{abi}/libmain.so', b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00'
+                             + machine.to_bytes(2, 'little') + b'ANativeActivity_onCreate desk-window.html '
+                             b'desk-version.txt client-defaults.json assistance.svg desk-logo.png')
+        with patch.object(android_client, 'check_tools', return_value=(self.root, 'java')), \
+                patch.object(android_client, 'check_manifest'), \
+                patch.object(android_client.subprocess, 'check_output') as command, patch('builtins.print'):
+            command.return_value = 'Verified using v2 scheme (APK Signature Scheme v2): true'
+            android_client.check_apks(self.root, {}, {}, '1.0.1')
+            command.return_value = 'Verified using v2 scheme (APK Signature Scheme v2): false'
+            with self.assertRaisesRegex(ValueError, 'signature'):
+                android_client.check_apks(self.root, {}, {}, '1.0.1')
+            (self.root / 'apk-shell-arm64/classes.dex').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'editor'):
+                android_client.check_apks(self.root, {}, {}, '1.0.1')
 
 
 if __name__ == '__main__':

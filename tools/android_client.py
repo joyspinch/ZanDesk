@@ -69,9 +69,15 @@ def check_apks(build, env, lock, version):
             if sorted(z.namelist()) != sorted(expected) or z.testzip():
                 raise ValueError('unexpected APK contents')
             data = z.read(library)
-            if (data[:6] != b'\x7fELF\x02\x01' or int.from_bytes(data[18:20], 'little') != machine
-                    or data != (build / (name + '.so')).read_bytes() or b'desk-window.html' not in data
-                    or b'DeskAndroidEditor' not in z.read('classes.dex')):
+            # zanc2 removes the intermediate .so after packaging. Check the signed payload.
+            dex = z.read('classes.dex')
+            shell = build / ('apk-shell-arm64' if abi == 'arm64-v8a' else 'apk-shell-x64')
+            if (data[:6] != b'\x7fELF\x02\x01' or data[16:18] != b'\x03\x00'
+                    or int.from_bytes(data[18:20], 'little') != machine
+                    or any(item not in data for item in (b'ANativeActivity_onCreate', b'desk-window.html',
+                           b'desk-version.txt', b'client-defaults.json', b'assistance.svg', b'desk-logo.png'))
+                    or dex != (shell / 'classes.dex').read_bytes()
+                    or b'Ldev/zan/zandesk/DeskAndroidEditor;' not in dex):
                 raise ValueError('incorrect APK binary or editor')
 
         def dump(kind, *args):

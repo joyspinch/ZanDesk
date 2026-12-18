@@ -1,32 +1,29 @@
-"""Assemble desktop/server archives and a checked, complete offline release."""
+"""Assemble a same-commit offline preview, or restore one by its trusted SHA-256."""
+import argparse
 from base64 import b64decode, b64encode
 from hashlib import sha256
-from pathlib import Path
-from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
-import argparse
+from io import BytesIO
 import json
-import shutil
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED, ZIP_STORED
 
-root = Path(__file__).resolve().parents[1]
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('source', type=Path, help='directory containing compiled executables and mobile/Apple packages')
-parser.add_argument('--out', type=Path, default=root / 'build/release')
-args = parser.parse_args()
-src, out = args.source.resolve(), args.out.resolve()
-out.mkdir(parents=True, exist_ok=True)
-client = (root / 'config/app.json').read_bytes()
-server = (root / 'config/server.json').read_bytes()
-readme = (root / 'README.md').read_bytes()
-defaults = json.loads(client)
-assert set(defaults) in ({'host', 'port'}, {'host', 'port', 'accountServer', 'accountPin'})
-assert json.loads(server)['tlsIP'] == defaults['host']
-if 'accountPin' in defaults:
-    pin = b64decode(defaults['accountPin'], validate=True)
-    assert len(pin) == 32 and b64encode(pin).decode() == defaults['accountPin']
-    assert defaults['accountServer'] == f"{defaults['host']}:{defaults['port']}"
-assert json.loads(server)['port'] == json.loads(client)['port']
-assert json.loads(server)['host'] == '0.0.0.0'
-launcher = b'''#!/bin/sh
+
+ROOT = Path(__file__).resolve().parents[1]
+FULL = 'ZanDesk-full.zip'
+DEPS = 'DEPENDENCIES.json'
+NOTICES = 'THIRD-PARTY-NOTICES.txt'
+SIDE = {DEPS, NOTICES, 'platforms.lock.json', 'zan-runtime.sha256'}
+ANDROID = {'ZanDesk.apk': ('arm64-v8a', 183), 'ZanDesk-x64.apk': ('x86_64', 62)}
+APPLE = {'ZanDesk-macos-arm64.zip': 12, 'ZanDesk-macos-x64.zip': 7, 'ZanDesk.ipa': 12}
+MOBILE_MAC = set(ANDROID) | set(APPLE)
+DESKTOP = {'win-x64': 'ZanDesk.exe', 'linux-x64': 'ZanDesk'}
+PACKAGES = {f'{app}-{target}.zip' for app in ('ZanDesk', 'ZanDeskServer') for target in DESKTOP}
+PAYLOAD = PACKAGES | MOBILE_MAC | SIDE | {'README.md', 'VERSION', 'RELEASE.json'}
+LAUNCHER = b'''#!/bin/sh
 set -eu
 cd "$(dirname "$0")"
 export ZAN_GUI_BACKEND="${ZAN_GUI_BACKEND:-cpu}"
@@ -34,61 +31,242 @@ exec ./ZanDesk "$@"
 '''
 
 
-def archive(name, contents):
-    with ZipFile(out / name, 'w') as z:
-        for path, data in contents.items():
-            info = ZipInfo(path)
-            info.create_system = 3
-            info.external_attr = (0o100755 if path.startswith('ZanDesk') else 0o100644) << 16
-            z.writestr(info, data, compress_type=ZIP_DEFLATED)
-    with ZipFile(out / name) as z:
-        assert z.testzip() is None and set(z.namelist()) == set(contents)
-        assert all(z.read(path) == data for path, data in contents.items())
-    return name
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def encode(value):
+    return (json.dumps(value, indent=2, sort_keys=True) + '\n').encode()
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def sums(files):
+    return ''.join(f'{digest(files[name])}  {name}\n' for name in sorted(files)).encode()
+
+
+def checked_inputs(folder, expected):
+    require({p.name for p in folder.iterdir()} == expected | {'SHA256SUMS'}, 'unexpected build files')
+    files = {name: (folder / name).read_bytes() for name in expected}
+    # Go sorts checksum lines by digest, the client sorts by filename.
+    require(sorted((folder / 'SHA256SUMS').read_bytes().splitlines()) == sorted(sums(files).splitlines()),
+            'build checksum mismatch')
+    return files
+
+
+def archive(files, executable=(), compression=ZIP_DEFLATED):
+    stream = BytesIO()
+    with ZipFile(stream, 'w') as z:
+        for name, data in sorted(files.items()):
+            entry = ZipInfo(name)
+            entry.create_system = 3
+            entry.external_attr = (0o100755 if name in executable else 0o100644) << 16
+            z.writestr(entry, data, compress_type=compression)
+    return stream.getvalue()
+
+
+def checked_zip(data, names):
+    with ZipFile(BytesIO(data)) as z:
+        require(sorted(z.namelist()) == sorted(names), 'unexpected or duplicate archive entries')
+        require(sum(item.file_size for item in z.infolist()) <= 256 * 1024 * 1024, 'archive too large')
+        return {name: z.read(name) for name in names}
+
+
+def source_files(revision):
+    require(re.fullmatch('[0-9a-f]{40}', revision), 'expected full Git revision')
+    names = {'config/app.json', 'config/server.json', 'README.md', 'VERSION', '.go-version',
+             'zan-sdk.lock.json', 'platforms.lock.json', 'accounts/go.sum'}
+    data = subprocess.check_output(['git', '-c', 'core.autocrlf=false', 'archive', '--format=zip',
+                                    revision, '--', *sorted(names)], cwd=ROOT)
+    with ZipFile(BytesIO(data)) as z:
+        return {name: z.read(name) for name in names}
+
+
+def check_config(client, server):
+    app, svc = json.loads(client), json.loads(server)
+    require(set(app) in ({'host', 'port'}, {'host', 'port', 'accountServer', 'accountPin'}),
+            'unexpected client configuration')
+    require(isinstance(app['host'], str) and app['host'] and type(app['port']) is int
+            and 0 < app['port'] <= 65535 and svc['host'] == '0.0.0.0'
+            and (svc['tlsIP'], svc['port']) == (app['host'], app['port']), 'inconsistent endpoints')
+    if 'accountPin' in app:
+        pin = b64decode(app['accountPin'], validate=True)
+        require(len(pin) == 32 and b64encode(pin).decode() == app['accountPin']
+                and app['accountServer'] == f"{app['host']}:{app['port']}", 'invalid pinned endpoint')
 
 
 def check_client(data):
-    for asset in (b'client-defaults.json', b'desk-window.html', b'assistance.svg'):
-        assert asset in data, asset
+    for asset in (b'client-defaults.json', b'desk-window.html', b'assistance.svg',
+                  b'desk-logo.png', b'desk-version.txt'):
+        require(asset in data, 'missing embedded client asset')
 
 
-files = []
-for platform, binary, srv in [('win-x64', 'ZanDesk.exe', 'ZanDeskServer.exe'),
-                              ('linux-x64', 'ZanDesk', 'ZanDeskServer-linux-x64')]:
-    data = (src / binary).read_bytes()
-    check_client(data)
-    contents = {binary: data, 'config/app.json': client, 'README.md': readme}
-    if platform == 'linux-x64':
-        contents['ZanDesk.sh'] = launcher
-    files.append(archive(f'ZanDesk-{platform}.zip', contents))
-    program = 'ZanDeskServer' if platform == 'linux-x64' else srv
-    files.append(archive(f'ZanDeskServer-{platform}.zip', {
-        program: (src / srv).read_bytes(), 'config/app.json': server, 'README.md': readme}))
+def check_amd64(data, windows):
+    if windows:
+        pe = int.from_bytes(data[60:64], 'little')
+        require(data.startswith(b'MZ') and data[pe:pe+6] == b'PE\0\0\x64\x86'
+                and data[pe+24:pe+26] == b'\x0b\x02', 'expected Windows amd64 executable')
+    else:
+        require(data.startswith(b'\x7fELF\x02\x01') and data[18:20] == b'\x3e\x00',
+                'expected Linux amd64 executable')
 
-for name, binary in [('ZanDesk.apk', 'lib/arm64-v8a/libmain.so'),
-                     ('ZanDesk-x64.apk', 'lib/x86_64/libmain.so'),
-                     ('ZanDesk.ipa', 'Payload/ZanDesk.app/ZanDesk'),
-                     ('ZanDesk-macos-arm64.zip', 'ZanDesk.app/Contents/MacOS/ZanDesk'),
-                     ('ZanDesk-macos-x64.zip', 'ZanDesk.app/Contents/MacOS/ZanDesk')]:
-    with ZipFile(src / name) as z:
-        assert z.testzip() is None
-        check_client(z.read(binary))
-        assert not any(n.lower().endswith(('.db', '.pem', '.key', 'connection.txt')) for n in z.namelist())
-    if src != out:
-        shutil.copy2(src / name, out / name)
-    files.append(name)
 
-(out / 'README.md').write_bytes(readme)
-files.append('README.md')
-checks = ''.join(sha256((out / name).read_bytes()).hexdigest() + '  ' + name + '\n' for name in sorted(files))
-(out / 'SHA256SUMS').write_bytes(checks.encode())
-files.append('SHA256SUMS')
-with ZipFile(out / 'ZanDesk-full.zip', 'w', compression=ZIP_DEFLATED) as z:
-    for name in files:
-        z.write(out / name, name)
-with ZipFile(out / 'ZanDesk-full.zip') as z:
-    assert z.testzip() is None and set(z.namelist()) == set(files)
-    for line in checks.splitlines():
-        digest, name = line.split()
-        assert sha256(z.read(name)).hexdigest() == digest
-print('PASS release', out, sorted(files))
+def check_platform(name, data, version):
+    if name in ANDROID:
+        abi, machine = ANDROID[name]
+        binary = f'lib/{abi}/libmain.so'
+        icons = {f'res/mipmap-{dpi}-v4/ic_launcher.png' for dpi in
+                 ('mdpi', 'hdpi', 'xhdpi', 'xxhdpi', 'xxxhdpi')}
+        files = checked_zip(data, icons | {binary, 'classes.dex', 'AndroidManifest.xml', 'resources.arsc'})
+        program = files[binary]
+        require(program.startswith(b'\x7fELF\x02\x01') and int.from_bytes(program[18:20], 'little') == machine,
+                'Android ABI mismatch')
+    else:
+        root = 'Payload/ZanDesk.app/' if name.endswith('.ipa') else 'ZanDesk.app/Contents/'
+        if name.endswith('.ipa'):
+            binary = root + 'ZanDesk'
+            assets = {'PkgInfo', 'AppIcon.png', 'AppIcon83.5x83.5@2x~ipad.png'}
+            for size in (20, 29, 40, 60, 76):
+                if size != 76:
+                    assets.update(f'AppIcon{size}x{size}@{scale}x.png' for scale in (2, 3))
+                if size != 60:
+                    assets.update(f'AppIcon{size}x{size}{s}~ipad.png' for s in ('', '@2x'))
+        else:
+            binary = root + 'MacOS/ZanDesk'
+            assets = {'Resources/ZanDesk.icns'}
+        files = checked_zip(data, {binary, root + 'Info.plist'} | {root + n for n in assets})
+        info = plistlib.loads(files[root + 'Info.plist'])
+        program = files[binary]
+        require(info['CFBundleIdentifier'] == 'dev.zan.zandesk'
+                and info['CFBundleShortVersionString'] == info['CFBundleVersion'] == version
+                and program[:8] == b'\xcf\xfa\xed\xfe' + bytes([APPLE[name], 0, 0, 1]),
+                'Apple platform or version mismatch')
+    check_client(program)
+
+
+def check_server(data, program, target, common, meta, source):
+    files = checked_zip(data, {program, DEPS, NOTICES, 'config/app.json', *common})
+    info = json.loads(files[DEPS])
+    require(files['config/app.json'] == source['config/server.json']
+            and all(files[k] == v for k, v in common.items())
+            and info['revision'] == meta['revision'] and info['version'] == meta['version']
+            and info['target'] == target + '/amd64' and info['go'] == meta['go']
+            and info['noticesSHA256'] == digest(files[NOTICES]),
+            'inconsistent server package')
+    check_amd64(files[program], target == 'windows')
+    locked = set(source['accounts/go.sum'].decode().splitlines())
+    require(info['modules'] and all(f"{m['path']} {m['version']} {m['sum']}" in locked
+                                    for m in info['modules']), 'server dependency mismatch')
+
+
+def assemble(matrix):
+    client = json.loads((matrix / 'client/status.json').read_bytes())
+    server = json.loads((matrix / 'server/status.json').read_bytes())
+    revision = client['revision']
+    require(client['result'] == server['result'] == 'passed' and server['revision'] == revision
+            and client['target'] == 'all' and sorted(server['targets']) == ['linux', 'windows'],
+            'need successful full client and server builds from one commit')
+    source = source_files(revision)
+    check_config(source['config/app.json'], source['config/server.json'])
+    common = {name: source[name] for name in ('README.md', 'VERSION')}
+    version = common['VERSION'].decode().strip()
+    require(re.fullmatch(r'\d+\.\d+\.\d+', version), 'invalid release version')
+    sdk = json.loads(source['zan-sdk.lock.json'])
+    meta = dict(schema=1, channel='preview', revision=revision, version=version,
+                sdkSHA256=digest(encode(sdk)), go='go' + source['.go-version'].decode().strip())
+    files = checked_inputs(matrix / 'client/artifacts', set(DESKTOP.values()) | MOBILE_MAC | SIDE)
+    server_names = {os: f'ZanDeskServer-{version}-{revision[:12]}-{os}-amd64.zip'
+                    for os in ('windows', 'linux')}
+    servers = checked_inputs(matrix / 'server/packages', set(server_names.values()))
+    deps = json.loads(files[DEPS])
+    require(deps['revision'] == revision and deps['sdk'] == sdk and deps['availablePackages']
+            and client['sdkSHA256'] == meta['sdkSHA256'] and server['go'] == meta['go']
+            and deps['noticesSHA256'] == digest(files[NOTICES])
+            and json.loads(files['platforms.lock.json']) == json.loads(source['platforms.lock.json']),
+            'build metadata or toolchain mismatch')
+    meta['inputSHA256'] = {k: digest(v) for k, v in {**files, **servers}.items()}
+    result = {**common, 'RELEASE.json': encode(meta), **{k: files[k] for k in SIDE | MOBILE_MAC}}
+    for name in MOBILE_MAC:
+        check_platform(name, files[name], version)
+    for target, binary in DESKTOP.items():
+        windows = target == 'win-x64'
+        system = 'windows' if windows else 'linux'
+        check_client(files[binary])
+        check_amd64(files[binary], windows)
+        contents = {**common, DEPS: files[DEPS], NOTICES: files[NOTICES], binary: files[binary],
+                    'config/app.json': source['config/app.json']}
+        if not windows:
+            contents['ZanDesk.sh'] = LAUNCHER
+        result[f'ZanDesk-{target}.zip'] = archive(contents, {binary, 'ZanDesk.sh'})
+        service = servers[server_names[system]]
+        check_server(service, 'ZanDeskServer.exe' if windows else 'ZanDeskServer', system, common, meta, source)
+        result[f'ZanDeskServer-{target}.zip'] = service
+    result['SHA256SUMS'] = sums(result)
+    return archive(result, compression=ZIP_STORED)
+
+
+def verify(data, expected):
+    require(digest(data) == expected, 'offline archive SHA-256 mismatch')
+    files = checked_zip(data, PAYLOAD | {'SHA256SUMS'})
+    require(files['SHA256SUMS'] == sums({k: files[k] for k in PAYLOAD}), 'offline content hash mismatch')
+    meta = json.loads(files['RELEASE.json'])
+    deps = json.loads(files[DEPS])
+    require(meta['schema'] == 1 and meta['channel'] == 'preview'
+            and meta['version'] == files['VERSION'].decode().strip()
+            and meta['revision'] == deps['revision'] and meta['sdkSHA256'] == digest(encode(deps['sdk']))
+            and deps['noticesSHA256'] == digest(files[NOTICES]), 'inconsistent offline metadata')
+    inputs = {name: digest(files[name]) for name in SIDE | MOBILE_MAC}
+    for target, binary in DESKTOP.items():
+        windows = target == 'win-x64'
+        system = 'windows' if windows else 'linux'
+        names = {binary, DEPS, NOTICES, 'VERSION', 'README.md', 'config/app.json'}
+        if not windows:
+            names.add('ZanDesk.sh')
+        client = checked_zip(files[f'ZanDesk-{target}.zip'], names)
+        require(all(client[k] == files[k] for k in (DEPS, NOTICES, 'VERSION', 'README.md')),
+                'inconsistent desktop metadata')
+        inputs[binary] = digest(client[binary])
+        name = f"ZanDeskServer-{meta['version']}-{meta['revision'][:12]}-{system}-amd64.zip"
+        inputs[name] = digest(files[f'ZanDeskServer-{target}.zip'])
+    require(inputs == meta['inputSHA256'], 'release inputs do not match the bundled files')
+    return files
+
+
+def release(source, out, expected=None):
+    out.mkdir(parents=True, exist_ok=False)
+    report = dict(result='failed', step='assemble' if expected is None else 'restore')
+    try:
+        data = assemble(source) if expected is None else source.read_bytes()
+        report['step'] = 'verify'
+        checksum = digest(data) if expected is None else expected
+        files = verify(data, checksum)
+        meta = json.loads(files['RELEASE.json'])
+        report.update(step='stage', revision=meta['revision'], version=meta['version'], sha256=checksum)
+        with TemporaryDirectory(dir=out) as work:
+            stage = Path(work) / 'packages'
+            stage.mkdir()
+            for name, payload in {**files, FULL: data, FULL + '.sha256': sums({FULL: data})}.items():
+                path = stage / name
+                path.write_bytes(payload)
+                require(path.read_bytes() == payload, 'offline package write failed')
+            stage.rename(out / 'packages')
+        report.update(step='complete', result='passed')
+    except Exception as error:
+        report['error'] = type(error).__name__
+        raise
+    finally:
+        (out / 'status.json').write_bytes(encode(report))
+    return checksum
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path, help='matrix directory containing client/ and server/, or a full ZIP')
+    parser.add_argument('--out', required=True, type=Path, help='new run directory')
+    parser.add_argument('--restore-sha256', help='restore a previously verified preview using its recorded SHA-256')
+    args = parser.parse_args()
+    sha = release(args.source.resolve(), args.out.resolve(), args.restore_sha256)
+    print('Verified', args.out / 'packages' / FULL, sha)

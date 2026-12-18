@@ -186,6 +186,26 @@ python -I tools/release_client.py --target android --out build/android-run-01
 
 `--target android` 使用 Android Platform 35、Build Tools 36.1.0、Pillow 12.1.0 和 `JAVA_HOME` 下的 JDK 25.0.1。按 `platforms.lock.json` 校验关键文件。通过 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指定 SDK，另需相邻 `../zan-lang` 仓库中的锁定提交，可用 `ZANDESK_ZAN_REPO` 指定其他路径。脚本从该提交读取两个架构的链接库和应用壳，检查最终 APK 内的原生入口、资源、合并的 DEX、版本、权限、禁用备份和明文流量设置、v2 签名。每次构建只在临时目录生成一把调试密钥，两个架构共用，结束时随目录清理。不同构建之间无法依靠该临时签名覆盖升级。
 
+## 跨平台离线预览和恢复
+
+在同一 Git 提交上依次构建，以下目录名每轮更换。合包脚本检查客户端七个目标和服务端两个目标的成功记录、提交号、文件清单、校验和、平台及依赖信息。配置、版本和说明来自构建时的提交。请保留完整构建目录，散放的二进制文件无法提供所需的来源记录。
+
+```powershell
+python -I tools/release_server.py --out build/matrix/run-01/server
+python -I tools/release_client.py --target all --out build/matrix/run-01/client
+python -I tools/package_release.py build/matrix/run-01 --out build/offline/run-01
+```
+
+成功后从 `build/offline/run-01/packages` 取得 `ZanDesk-full.zip` 和分平台包。`RELEASE.json` 包含构建提交和原始输入的 SHA-256，`SHA256SUMS` 覆盖包内文件。完整 ZIP 的 SHA-256 另存于 `ZanDesk-full.zip.sha256`。请将验收通过的摘要独立保存在可信记录中。这些校验可发现文件损坏与误混版本，无法替代发布者签名。Windows 便携版使用矩阵构建的原始程序，带版本资源的 Windows ZIP 和 MSIX 由下节单独生成。
+
+需要取回先前验收的预览包时，请用对应的独立记录替换示例摘要。恢复只读入新版格式的完整 ZIP，在新目录中重建分平台包，无需 Git 和 SDK。该步骤不会安装软件、替换当前版本或变更数据库。合包及恢复均拒绝覆盖已有输出目录。若失败，可检查本次目录的 `status.json`。
+
+```powershell
+python -I tools/package_release.py build/offline/run-01/packages/ZanDesk-full.zip --restore-sha256 '已记录的64位摘要' --out build/offline/restore-01
+```
+
+运行 `python -I -O tests/package_release.py` 验证合包与恢复。将 `ZANDESK_TEST_ROLLBACK` 设为 `1` 后运行 `python -I tests/release_server.py`，可用本地 Git 基线 `828aab8`、已缓存的 Go 依赖、临时数据库和回环端口，验证旧版启动、升级读取、旧版从备份副本启动以及恢复时清除会话。没有 Go 的测试主机可用 `python -I tests/server_rollback.py 新程序路径 --baseline 基线程序路径`，两份程序均应在本地核验，Git 仓库须包含上述基线提交。生产切换仍需独立验证配置、备份和升级期间新增数据的处理方案。
+
 ## Windows 发布
 
 在已提交的干净工作区，按前文准备 Go、模块缓存及客户端快照，安装 Git for Windows、Python 3.11、Pillow、cryptography 和 Windows SDK。运行 `pwsh -NoProfile -File tools/release_windows.ps1` 可生成带版本号和提交号的预览包，输出在 `build/windows`。脚本使用上述离线构建生成服务端和依赖清单，运行数据库、账号和会话回归，检查可执行文件版本、压缩包内容、MSIX 及校验清单。相同版本和提交重复构建时输出到独立目录。开发时直接运行 `build.sh` 仍使用 `ZANC`，不执行快照校验。
@@ -210,7 +230,7 @@ bash build.sh macos-arm64
 bash build.sh macos-x64
 ```
 
-将本轮各平台产物放在同一目录后运行 `python tools/package_release.py build/reconnect`，按实际构建目录替换 `build/reconnect`。脚本生成 Windows、Linux 客户端与统一服务端压缩包，核对移动端与 Mac 包，并汇总为 `build/release/ZanDesk-full.zip`。通用包的 `config/app.json` 仅含客户端 `host`、`port`。如需定制固定公钥的客户端，请从可信服务器取得连接码，将 `accountServer`、`accountPin` 同时写入源码配置，再重建各平台并核对内嵌配置。服务端发布配置取自 `config/server.json`。
+以上命令用于本地开发。跨平台合包请使用前文的完整构建流程。通用包的 `config/app.json` 仅含客户端 `host`、`port`。如需定制固定公钥的客户端，请从可信服务器取得连接码，将 `accountServer`、`accountPin` 同时写入源码配置，再重建各平台并核对内嵌配置。服务端发布配置取自 `config/server.json`。
 
 客户端发布目标使用 `--publish -Oz --strip`，成品写入 `build/release/`。直接调用编译器时也需显式传入这些参数。Windows 客户端嵌入 `icons/ZanDesk.ico`。请保留 `icons/` 目录名，Zan 会自动将根目录的 `assets/` 嵌入程序。
 

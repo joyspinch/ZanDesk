@@ -31,6 +31,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Include the database compatibility baseline.
       - uses: actions/setup-go@v5
         with:
           go-version-file: .go-version
@@ -39,6 +41,9 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -I tests/release_client.py
+      - run: python -I -O tests/package_release.py
       - run: go mod download
         working-directory: accounts
       - run: python -I tests/release_server.py
+        env:
+          ZANDESK_TEST_ROLLBACK: '1'

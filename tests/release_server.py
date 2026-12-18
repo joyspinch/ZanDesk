@@ -85,6 +85,9 @@ class ReleaseTests(unittest.TestCase):
                     exe = Path(archive.extract(program, self.root))
                     exe.chmod(0o755)
                     subprocess.run([sys.executable, '-I', 'tests/monitor.py', str(exe)], cwd=ROOT, check=True)
+                    if os.getenv('ZANDESK_TEST_ROLLBACK') == '1':
+                        subprocess.run([sys.executable, '-I', 'tests/server_rollback.py', str(exe)],
+                                       cwd=ROOT, check=True)
         self.assertEqual(platforms, set(tool.TARGETS))
 
 

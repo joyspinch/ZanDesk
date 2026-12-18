@@ -53,17 +53,25 @@ type api struct {
 func newAPI(db *store) *api { return &api{db: db, workers: make(chan struct{}, 2)} }
 func (a *api) allowed(addr string, auth bool) bool {
 	ip, _, _ := net.SplitHostPort(addr)
+	if auth {
+		return a.take("auth/"+ip, 12)
+	}
+	return a.take("sync/"+ip, 120)
+}
+
+// Presence bursts from many managed devices must not starve interactive edits.
+// Limit aggregate work before lookup, then independently budget each valid session.
+func (a *api) allowPresence(addr string) bool {
+	ip, _, _ := net.SplitHostPort(addr)
+	return a.take("presence/"+ip, 1200)
+}
+func (a *api) take(ip string, limit int) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	minute := time.Now().Unix() / 60
 	if a.minute != minute {
 		a.minute = minute
 		a.counts = make(map[string]int)
-	}
-	limit := 120
-	if auth {
-		ip = "auth/" + ip
-		limit = 12
 	}
 	if len(a.counts) >= 20000 || a.counts[ip] >= limit {
 		return false
@@ -122,7 +130,8 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	op := strings.TrimPrefix(r.URL.Path, "/v1/")
 	auth := op == "register" || op == "login"
-	if !a.allowed(r.RemoteAddr, auth) {
+	if (op == "heartbeat" && !a.allowPresence(r.RemoteAddr)) || (op != "heartbeat" && !a.allowed(r.RemoteAddr, auth)) {
+		w.Header().Set("Retry-After", "60")
 		w.WriteHeader(429)
 		return
 	}
@@ -172,6 +181,11 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			w.WriteHeader(500)
+			return
+		}
+		if op == "heartbeat" && !a.take("beat/"+string(in.sessionDigest), 6) {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 		switch op {

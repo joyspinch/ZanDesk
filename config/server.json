@@ -3,7 +3,7 @@
   "port": 7000,
   "tlsIP": "43.162.119.159",
   "maxRooms": 1024,
-  "requestsPerSecond": 500,
+  "requestsPerSecond": 4000,
   "inviteSeconds": 300,
   "pairSeconds": 20
 }

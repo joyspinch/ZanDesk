@@ -14,6 +14,7 @@ import (
 )
 
 type settings struct {
+	MonitorPort       int    `json:"monitorPort"`
 	DisableRelay      bool   `json:"disableRelay"`
 	Host              string `json:"host"`
 	Port              int    `json:"port"`
@@ -35,6 +36,9 @@ func readSettings(data []byte) (settings, error) {
 			return cfg, fmt.Errorf("Invalid config: %s", bad.Field)
 		}
 		return cfg, errors.New("Invalid bind address")
+	}
+	if cfg.MonitorPort < 0 || cfg.MonitorPort > 65535 || (cfg.MonitorPort != 0 && cfg.MonitorPort == cfg.Port) {
+		return cfg, errors.New("Invalid config: monitorPort")
 	}
 	ip, err := netip.ParseAddr(cfg.Host)
 	if err != nil || !ip.Is4() {
@@ -82,7 +86,7 @@ func loadSettings(exeDir string) (settings, string, error) {
 			return cfg, dir, nil
 		}
 	}
-	return settings{Host: "127.0.0.1", Port: 8765, MaxRooms: 1024, RequestsPerSecond: 500, InviteSeconds: 300, PairSeconds: 20}, exeDir, nil
+	return settings{Host: "127.0.0.1", Port: 8765, MaxRooms: 1024, RequestsPerSecond: 4000, InviteSeconds: 300, PairSeconds: 20}, exeDir, nil
 }
 
 func run(exeDir string) error {
@@ -100,10 +104,18 @@ func run(exeDir string) error {
 	if err != nil {
 		return fmt.Errorf("HTTPS certificate: %w", err)
 	}
+	stats := &serviceStats{started: time.Now(), capacity: cfg.MaxRooms, rate: cfg.RequestsPerSecond, relay: !cfg.DisableRelay}
 	if secure == nil {
+		if cfg.MonitorPort > 0 {
+			monitor, err := stats.listen(cfg.MonitorPort)
+			if err != nil {
+				return err
+			}
+			defer monitor.Close()
+		}
 		log.Print("HTTPS sync disabled: configure tlsIP or install fullchain.pem and privkey.pem")
 		log.Print("ZanDesk UDP ", address)
-		return serveDirectory(udp, cfg)
+		return serveDirectory(udp, cfg, stats)
 	}
 	tcp, err := net.Listen("tcp4", address)
 	if err != nil {
@@ -125,12 +137,20 @@ func run(exeDir string) error {
 		return err
 	}
 	defer db.db.Close()
-	srv := http.Server{Handler: newAPI(db), ReadTimeout: 8 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192, TLSConfig: secure}
+	stats.db = db
+	if cfg.MonitorPort > 0 {
+		monitor, err := stats.listen(cfg.MonitorPort)
+		if err != nil {
+			return err
+		}
+		defer monitor.Close()
+	}
+	srv := http.Server{Handler: stats.observe(newAPI(db)), ReadTimeout: 8 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192, TLSConfig: secure}
 	defer srv.Close()
 	log.Print("ZanDesk UDP ", address, " + HTTPS ", address)
 	done := make(chan error, 1)
 	go func() { done <- srv.ServeTLS(tcp, "", "") }()
-	go func() { done <- serveDirectory(udp, cfg) }()
+	go func() { done <- serveDirectory(udp, cfg, stats) }()
 	return <-done
 }
 

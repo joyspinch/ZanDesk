@@ -17,6 +17,7 @@ jobs:
         with:
           go-version-file: accounts/go.mod
           cache-dependency-path: accounts/go.sum
+      - run: python -I ../tests/database.py
       - run: go mod verify
       - run: go vet ./...
       - run: go test -count=1 ./...

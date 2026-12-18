@@ -17,7 +17,7 @@ type room struct {
 
 // Keep the v1 wire format compatible with the original Zan clients. One loop
 // owns the bounded, transient invitation table. Relay envelopes use a separate version and budget.
-func serveDirectory(c net.PacketConn, cfg settings) error {
+func serveDirectory(c net.PacketConn, cfg settings, stats *serviceStats) error {
 	rooms := make(map[[16]byte]room)
 	var packet [1201]byte
 	var budget relayBudget
@@ -41,6 +41,7 @@ func serveDirectory(c net.PacketConn, cfg settings) error {
 			for key, r := range rooms {
 				if !now.Before(r.expires) {
 					delete(rooms, key)
+					stats.rooms.Store(uint64(len(rooms)))
 				}
 			}
 		}
@@ -51,12 +52,17 @@ func serveDirectory(c net.PacketConn, cfg settings) error {
 				dst := r.route(packet[:n], addr.(*net.UDPAddr).AddrPort(), now, &budget)
 				rooms[tag] = r
 				if dst.IsValid() {
-					c.WriteTo(packet[:n], net.UDPAddrFromAddrPort(dst))
+					if sent, err := c.WriteTo(packet[:n], net.UDPAddrFromAddrPort(dst)); err == nil && packet[3] == 4 {
+						stats.relayBytes.Add(uint64(sent))
+						stats.relayPackets.Add(1)
+					}
 				}
 			}
 			continue
 		}
+		stats.registrations.Add(1)
 		if count >= cfg.RequestsPerSecond {
+			stats.rateDrops.Add(1)
 			continue
 		}
 		count++
@@ -72,6 +78,7 @@ func serveDirectory(c net.PacketConn, cfg settings) error {
 		r, ok := rooms[key]
 		if ok && !now.Before(r.expires) {
 			delete(rooms, key)
+			stats.rooms.Store(uint64(len(rooms)))
 			ok = false
 		}
 		if !ok {
@@ -84,6 +91,7 @@ func serveDirectory(c net.PacketConn, cfg settings) error {
 				continue
 			}
 			if len(rooms) >= cfg.MaxRooms {
+				stats.fullDrops.Add(1)
 				continue
 			}
 			r.host = peer
@@ -92,6 +100,7 @@ func serveDirectory(c net.PacketConn, cfg settings) error {
 		if role == 6 {
 			if owner {
 				delete(rooms, key)
+				stats.rooms.Store(uint64(len(rooms)))
 			}
 			continue
 		}
@@ -104,6 +113,7 @@ func serveDirectory(c net.PacketConn, cfg settings) error {
 		}
 		if role == 2 {
 			if !r.guest.IsValid() {
+				stats.pairs.Add(1)
 				r.guest = peer
 				r.expires = now.Add(time.Duration(cfg.PairSeconds) * time.Second)
 				rooms[key] = r
@@ -114,6 +124,7 @@ func serveDirectory(c net.PacketConn, cfg settings) error {
 		if !r.guest.IsValid() {
 			r.expires = now.Add(time.Duration(cfg.InviteSeconds) * time.Second)
 			rooms[key] = r
+			stats.rooms.Store(uint64(len(rooms)))
 			packet[3] = 3
 			c.WriteTo(packet[:20], addr)
 			continue

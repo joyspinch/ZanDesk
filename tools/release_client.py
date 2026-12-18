@@ -1,4 +1,4 @@
-"""Build Windows and Apple clients from a Git snapshot and a verified Zan SDK."""
+"""Build the client matrix from a Git snapshot and a verified Zan SDK on Windows."""
 import argparse
 from hashlib import sha256
 from io import BytesIO
@@ -14,18 +14,24 @@ from zipfile import ZipFile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import android_client
 from zan_sdk import ROOT, LOCK, encoded, verify
 
 
 APPLE = ('macos-arm64', 'macos-x64', 'ios')
+ANDROID = ('android', 'android-x64')
+TARGETS = {'windows': ('test-accounts', 'test', 'desktop'), 'apple': APPLE,
+           'linux': ('linux-objects',), 'android': ANDROID}
 OUTPUTS = {'desktop': 'ZanDesk.exe', 'ios': 'ZanDesk.ipa',
+           'linux-objects': 'ZanDesk', 'android': 'ZanDesk.apk', 'android-x64': 'ZanDesk-x64.apk',
            **{target: f'ZanDesk-{target}.zip' for target in APPLE[:2]}}
 
 
 def snapshot(dest, revision):
     data = subprocess.check_output(['git', '-c', 'core.autocrlf=false', 'archive', '--format=zip',
                                     revision, '--', 'client', 'helper', 'accounts', 'icons', 'config',
-                                    'tests', 'tools', 'build.sh', 'VERSION', 'zan.proj', LOCK.name], cwd=ROOT)
+                                    'tests', 'tools', 'build.sh', 'VERSION', 'zan.proj', LOCK.name,
+                                    'platforms.lock.json'], cwd=ROOT)
     with ZipFile(BytesIO(data)) as archive:
         archive.extractall(dest)
     return json.loads((dest / LOCK.name).read_bytes())
@@ -88,12 +94,30 @@ def run(out, sdk, target):
             stage.mkdir()
             report['step'] = 'notices'
             notices(sdk, lock, stage, revision)
-            steps = [] if target == 'apple' else ['test-accounts', 'test', 'desktop']
-            if target != 'windows':
-                steps.extend(APPLE)
+            steps = TARGETS[target] if target != 'all' else sum(TARGETS.values(), ())
+            platforms = json.loads((source / 'platforms.lock.json').read_bytes())
+            mobile_env = env.copy()
+            if 'android' in steps:
+                report['step'] = 'android-toolchain'
+                repo = Path(os.getenv('ZANDESK_ZAN_REPO', ROOT.parent / 'zan-lang'))
+                android_client.prepare(temp, mobile_env, platforms['android'], lock['sourceRevision'], repo)
             for step in steps:
                 report['step'] = step
-                subprocess.run([bash, 'build.sh', step], cwd=source, env=env, check=True)
+                subprocess.run([bash, 'build.sh', step], cwd=source,
+                               env=mobile_env if step in ANDROID else env, check=True)
+            build = source / 'build'
+            if 'linux-objects' in steps:
+                report['step'] = 'link-linux'
+                subprocess.run(['wsl.exe', '-d', 'Ubuntu', '--exec', 'python3', '-I',
+                                'tools/linux_client.py', 'link'], cwd=source, check=True, timeout=300)
+                shutil.copyfile(build / 'rtlinux/zan-runtime.sha256', stage / 'zan-runtime.sha256')
+            if 'android' in steps:
+                report['step'] = 'check-android'
+                android_client.check_apks(build, mobile_env, platforms['android'],
+                                          (source / 'VERSION').read_text().strip())
+            if 'android' in steps or 'linux-objects' in steps:
+                (stage / 'platforms.lock.json').write_bytes(encoded(
+                    {k: v for k, v in platforms.items() if target in (k, 'all')}))
             if 'ios' in steps:
                 report['step'] = 'check-apple'
                 subprocess.run([sys.executable, '-I', 'tests/apple.py', 'build'], cwd=source, env=env, check=True)
@@ -101,13 +125,14 @@ def run(out, sdk, target):
             for step, name in OUTPUTS.items():
                 if step not in steps:
                     continue
-                path = source / 'build' / name
-                if step == 'desktop':
+                path = build / name
+                if step in ('desktop', 'linux-objects'):
                     data = path.read_bytes()
-                    if not data.startswith(b'MZ') or any(asset not in data for asset in (
+                    magic = b'MZ' if step == 'desktop' else b'\x7fELF\x02\x01'
+                    if not data.startswith(magic) or any(asset not in data for asset in (
                             b'desk-window.html', b'desk-version.txt', b'client-defaults.json',
                             b'assistance.svg', b'desk-logo.png')):
-                        raise ValueError('incomplete Windows client')
+                        raise ValueError('incomplete desktop client')
                 path.rename(stage / name)
             report['step'] = 'recheck-sdk'
             verify(sdk, lock)
@@ -127,7 +152,7 @@ def run(out, sdk, target):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--target', choices=['windows', 'apple', 'all'], default='all')
+    parser.add_argument('--target', choices=[*TARGETS, 'all'], default='all')
     parser.add_argument('--sdk', type=Path, default=os.environ.get('ZANDESK_SDK', ROOT / 'build/zan-0.2.22/sdk'))
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()

@@ -11,6 +11,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import release_client
 import zan_sdk
+import android_client
+import linux_client
 
 
 class ClientReleaseTests(unittest.TestCase):
@@ -79,6 +81,54 @@ class ClientReleaseTests(unittest.TestCase):
             env = release_client.environment(self.sdk, self.root)
         self.assertNotIn('unlocked', env.values())
         self.assertEqual(env['GOPROXY'], 'off')
+
+    def test_linux_link_inputs(self):
+        lines = ['# zan-runtime-v1 x86_64-unknown-linux-gnu cpu=x86-64 features=']
+        for name in linux_client.OBJECTS:
+            data = name.encode()
+            (self.root / name).write_bytes(data)
+            lines.append(f'{sha256(data).hexdigest()}  {name}')
+        manifest = self.root / 'zan-runtime.sha256'
+        manifest.write_text('\n'.join(lines))
+        linux_client.verify_runtime(self.root)
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            manifest.write_text('\n'.join(lines + [lines[1]]))
+            linux_client.verify_runtime(self.root)
+        with self.assertRaisesRegex(ValueError, 'x86_64'):
+            manifest.write_text('\n'.join(lines).replace('x86_64', 'aarch64'))
+            linux_client.verify_runtime(self.root)
+        manifest.write_text('\n'.join(lines))
+        (self.root / linux_client.OBJECTS[0]).write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            linux_client.verify_runtime(self.root)
+
+    def test_android_manifest(self):
+        badging = ("package: name='dev.zan.zandesk' versionCode='1000001' versionName='1.0.1' compileSdkVersion='35'\n"
+                   "sdkVersion:'28'\ntargetSdkVersion:'35'\napplication-label:'ZanDesk'\nnative-code: 'arm64-v8a'")
+        permissions = "package: dev.zan.zandesk\nuses-permission: name='android.permission.INTERNET'\n"
+        xml = ('A: android:allowBackup(0x01010280)=(type 0x12)0x0\n'
+               'A: android:usesCleartextTraffic(0x010104ec)=(type 0x12)0x0\n')
+        android_client.check_manifest(badging, permissions, xml, 'arm64-v8a', '1.0.1')
+        for args in ((badging, permissions, xml, 'x86_64', '1.0.1'),
+                     (badging, permissions, xml, 'arm64-v8a', '1.0.2'),
+                     (badging, permissions + "uses-permission: name='android.permission.CAMERA'",
+                      xml, 'arm64-v8a', '1.0.1'),
+                     (badging, permissions, xml.replace('0x0\n', '0xffffffff\n'), 'arm64-v8a', '1.0.1')):
+            with self.assertRaises(ValueError):
+                android_client.check_manifest(*args)
+
+    def test_android_ephemeral_identity(self):
+        with patch.dict('os.environ', {'ZAN_ANDROID_SIGNING_KEY': 'external',
+                                       'ZAN_ANDROID_KEYSTORE': 'external', 'JAVA_HOME': str(self.root),
+                                       'ANDROID_HOME': str(self.root), 'JAVA_TOOL_OPTIONS': 'external'}):
+            env = release_client.environment(self.sdk, self.root)
+        with patch.object(android_client, 'check_tools'), patch.object(android_client, 'ZipFile'), \
+                patch.object(android_client.subprocess, 'check_output', return_value=b''):
+            android_client.prepare(self.root, env, {'buildTools': '36.1.0', 'platform': 'android-35'},
+                                   '1' * 40, self.root)
+        self.assertNotIn('external', env.values())
+        self.assertEqual(Path(env['ZAN_ANDROID_SIGNING_KEY']).parent, self.root)
+        self.assertNotIn('ZAN_ANDROID_KEYSTORE', env)
 
 
 if __name__ == '__main__':

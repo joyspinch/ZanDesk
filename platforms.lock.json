@@ -1,0 +1,27 @@
+{
+  "android": {
+    "android.jar": "4566663c3876e022b4fa4ced8c8697c4ab1688267f090114fd92d027b32e619b",
+    "buildTools": "36.1.0",
+    "jdk": {
+      "bin/java.exe": "4e53d44e2deac30eb505da1d11a1eb3316291d7d20a20313271966de8a961334",
+      "bin/javac.exe": "eed8dc8ba3a37a9a469e6fa286ce7901a2daec19cb97fdba27f059c7286a061f",
+      "bin/server/jvm.dll": "94fa72cd9d66ddce394e2eb1e5ebf87fa61adeabdaefd0f49cf420e7c0ab1ad1",
+      "lib/modules": "2731480db08ad754e40933468915397177beee8c31c0f57ad6fdc9247ad7855e",
+      "release": "064a4e987e6184cd2a503e1ae7cc6ba6247537e353ef8edd6074c32a97faf31f"
+    },
+    "pillow": "12.1.0",
+    "platform": "android-35",
+    "sdk": {
+      "aapt.exe": "1dd5ddd47b124514a2f3921edfdd6c9888bcbdb0a15fc0a6e425983b1d41addf",
+      "lib/apksigner.jar": "71e18adf733f5e112d1f062dbe6b0c2eb439a4d7c773d083c42a703c66f56df1",
+      "lib/d8.jar": "e0c2803fbf9a1258051c3202daad46a2e00f33a0eb91258ac9fd373df0a832ce"
+    }
+  },
+  "linux": {
+    "binutils": "2.42-4ubuntu2.11",
+    "g++-13": "13.3.0-6ubuntu2~24.04.1",
+    "libc6-dev": "2.39-0ubuntu8.12",
+    "libgcc-13-dev": "13.3.0-6ubuntu2~24.04.1",
+    "libstdc++-13-dev": "13.3.0-6ubuntu2~24.04.1"
+  }
+}

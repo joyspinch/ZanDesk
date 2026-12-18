@@ -34,6 +34,9 @@ case "${1:-desktop}" in
         elif [[ $(uname -s) == Linux ]]; then client --no-pkg-gen --link-mode shared -o "$out/ZanDesk"
         else client -o "$out/ZanDesk"
         fi ;;
+    linux-objects)
+        "$compiler" --target linux-x64 --precompile-runtime "$out/rtlinux"
+        client --no-pkg-gen --target linux-x64 -c -o "$out/gui.o" ;;
     android|android-x64)
         arch=arm64
         name=ZanDesk
@@ -67,5 +70,5 @@ case "${1:-desktop}" in
         "$python" -I tests/run.py
         "$python" -I tests/fallback.py "$out/ZanDeskServer$suffix" "$out/SessionTest$suffix"
         "$python" -I tests/server_start.py "$out/ZanDeskServer$suffix" ;;
-    *) printf 'Usage: bash build.sh [desktop|server|test-accounts|android|android-x64|ios|macos-arm64|macos-x64|benchmark|test]\n' >&2; exit 2 ;;
+    *) printf 'Usage: bash build.sh [desktop|linux-objects|server|test-accounts|android|android-x64|ios|macos-arm64|macos-x64|benchmark|test]\n' >&2; exit 2 ;;
 esac

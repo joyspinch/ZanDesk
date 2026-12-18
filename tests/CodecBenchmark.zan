@@ -1,0 +1,53 @@
+using System;
+using Zan.Drawing;
+
+// Synthetic office-like content only. Excludes capture, transport, presentation and input.
+public class CodecBenchmark {
+    private static void Measure(int mode) {
+        using (ImageBuffer input = new ImageBuffer(1920, 1080)) {
+            input.Clear(0xFFF6F8FB);
+            input.FillRect(0, 0, 1920, 58, 0xFF283749);
+            input.FillRect(0, 58, 238, 1022, 0xFFD3DCE9);
+            for (int i = 0; i < 31; i++) {
+                input.FillRect(260, 89 + i * 31, 1480, 1, 0xFFCAD5DE);
+                for (int j = 0; j < 7; j++) {
+                    input.FillRect(284 + j * 198, 99 + i * 31, 42 + ((i + j * 7) % 12) * 9, 7, 0xFF546477);
+                }
+            }
+            long encoding = 0;
+            long decoding = 0;
+            long bytes = 0;
+            int width = 0;
+            int height = 0;
+            int samples = 12;
+            for (int i = 0; i <= samples; i++) {
+                input.FillRect(268 + i * 21, 69, 18, 14, 0xFF3A65CA);
+                long start = Stopwatch.GetMilliseconds();
+                byte[]? data = Frames.Encode(input, mode);
+                if (data == null) { Console.WriteLine("FAIL encode"); Environment.Exit(1); return; }
+                long mid = Stopwatch.GetMilliseconds();
+                ImageBuffer? result = Frames.Decode(data);
+                if (result == null) { Console.WriteLine("FAIL decode"); Environment.Exit(1); return; }
+                long end = Stopwatch.GetMilliseconds();
+                width = result.Width; height = result.Height;
+                result.Dispose();
+                if (i > 0) { encoding += mid - start; decoding += end - mid; bytes += data.Length; }
+            }
+            Console.WriteLine("mode=" + Convert.ToString(mode) + " output=" + Convert.ToString(width) + "x" + Convert.ToString(height) +
+                " frames=" + Convert.ToString(samples) + " totalEncodeMs=" + Convert.ToString(encoding) + " totalDecodeMs=" + Convert.ToString(decoding) +
+                " meanBytes=" + Convert.ToString(bytes / samples));
+        }
+    }
+    public static void Main() {
+        using (ImageBuffer still = new ImageBuffer(1920, 1080)) {
+            still.Clear(0xFF103050);
+            Frames encoder = new Frames();
+            encoder.Compress(still, 3);
+            long start = Stopwatch.GetMilliseconds();
+            for (int i = 0; i < 120; i++) { encoder.Compress(still, 3); }
+            if (encoder.Encodes != 1) { Environment.Exit(1); }
+            Console.WriteLine("static1080p cache hits=120 totalMs=" + Convert.ToString(Stopwatch.GetMilliseconds() - start));
+        }
+        for (int mode = 0; mode <= 3; mode++) { CodecBenchmark.Measure(mode); }
+    }
+}

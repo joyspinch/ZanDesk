@@ -8,7 +8,8 @@ using Zan.Drawing;
 public class Frames {
     public static int captures;
     public static bool Supported() { return true; }
-    public static byte[] Capture(int mode = 0) {
+    public void Discard() {}
+    public byte[] Capture(int mode = 0) {
         captures++;
         File.WriteAllText("captured", "synthetic");
         return new byte[2300];

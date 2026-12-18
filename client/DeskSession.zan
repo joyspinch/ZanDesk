@@ -584,6 +584,7 @@ public class DeskSession {
             return;
         }
         FrameReader reader = new FrameReader();
+        Frames encoder = new Frames();
         long deadline = Stopwatch.GetMilliseconds() + DeskSession.RegisterMs;
         if (lanOnly && host) {
             deadline = inviteExpiry;
@@ -790,20 +791,17 @@ public class DeskSession {
                 int mode = 0;
                 lock (this) { epoch = pauseGeneration; mode = remoteMode; }
                 if (epoch != lastPause) {
+                    encoder.Discard();
                     previous = null; frameAt = 0; quiet = 0; lastPause = epoch;
                 }
                 if (host && now >= frameAt && this.MayStream(epoch)) {
                     int lag = frameId - acknowledgedFrame;
                     bool behind = mode > 0 && lag > 12;
-                    byte[]? frame = Frames.Capture(behind ? 1 : mode);
+                    byte[]? frame = encoder.Capture(behind ? 1 : mode);
                     if (frame == null) { this.End("无法采集主屏，已停止共享。"); return; }
                     // A periodic full frame also repairs a lost UDP slice on a static desktop.
-                    bool unchanged = previous != null && previous.Length == frame.Length;
-                    if (unchanged) {
-                        for (int j = 0; j < frame.Length; j++) {
-                            if (previous[j] != frame[j]) { unchanged = false; break; }
-                        }
-                    }
+                    bool unchanged = previous != null && previous.Length == frame.Length &&
+                        NativeMemory.Compare((nint)previous, (nint)frame, frame.Length) == 0;
                     quiet = unchanged ? Math.Min(quiet + 1, 4) : 0;
                     frameAt = now + DeskSession.FrameInterval(mode, frame.Length, link.relayed, quiet, this.Control());
                     if (behind && frameAt < now + 160) { frameAt = now + 160; }

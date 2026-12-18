@@ -50,6 +50,9 @@ case "${1:-desktop}" in
     macos-arm64|macos-x64)
         client --target "$1" -o "build/ZanDesk-$1-bin"
         "$python" -I tools/package_apple.py "$1" "build/ZanDesk-$1-bin" "$out/ZanDesk-$1.zip" ;;
+    benchmark)
+        "$compiler" --auto-stdlib -Oz --strip client/Frames*.zan tests/CodecBenchmark.zan -o "$out/CodecBenchmark$suffix"
+        "$out/CodecBenchmark$suffix" ;;
     test)
         server
         (cd accounts && go test ./...)
@@ -64,5 +67,5 @@ case "${1:-desktop}" in
         "$python" -I tests/run.py
         "$python" -I tests/fallback.py "$out/ZanDeskServer$suffix" "$out/SessionTest$suffix"
         "$python" -I tests/server_start.py "$out/ZanDeskServer$suffix" ;;
-    *) printf 'Usage: bash build.sh [desktop|server|test-accounts|android|android-x64|ios|macos-arm64|macos-x64|test]\n' >&2; exit 2 ;;
+    *) printf 'Usage: bash build.sh [desktop|server|test-accounts|android|android-x64|ios|macos-arm64|macos-x64|benchmark|test]\n' >&2; exit 2 ;;
 esac

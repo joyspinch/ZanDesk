@@ -4,6 +4,16 @@ using Zan.Drawing;
 public class FramesTest {
     public static void Main() {
         FramesTest.RoundTrip();
+        Frames encoder = new Frames();
+        using (ImageBuffer input = new ImageBuffer(320, 240)) {
+            input.Clear(0xFF113355);
+            FramesTest.Check(encoder.Compress(input, 1) != null && encoder.Compress(input, 1) != null && encoder.Encodes == 1, "Static frame reuse");
+            input.FillRect(319, 239, 1, 1, 0xFFFFFFFF);
+            FramesTest.Check(encoder.Compress(input, 1) != null && encoder.Encodes == 2, "Last pixel invalidation");
+            FramesTest.Check(encoder.Compress(input, 2) != null && encoder.Encodes == 3, "Mode invalidation");
+            encoder.Discard();
+            FramesTest.Check(encoder.Compress(input, 2) != null && encoder.Encodes == 4, "Pause discards cached frame");
+        }
         FramesTest.CheckFit(1600, 900, 1024, 576);
         FramesTest.CheckFit(600, 1200, 360, 720);
         FramesTest.CheckFit(1, 1440, 1, 720);

@@ -36,7 +36,39 @@ public partial class Frames {
     private static int WidthLimit(int mode) { return mode == 3 ? 1920 : (mode == 2 ? 1280 : (mode == 1 ? 800 : Frames.MaxWidth)); }
     private static int HeightLimit(int mode) { return mode == 3 ? 1080 : (mode == 1 ? 450 : Frames.MaxHeight); }
 
-    public static byte[]? Capture(int mode = 0) {
+    // Worker-owned, never shared between sessions. A byte-for-byte source match
+    // can reuse the last JPEG, including the periodic full-frame refresh.
+    private byte[]? pixels;
+    private byte[]? lastJpeg;
+    private int cachedWidth;
+    private int cachedHeight;
+    private int cachedMode;
+    public int Encodes;
+
+    public void Discard() {
+        pixels = null;
+        lastJpeg = null;
+    }
+
+    public byte[]? Compress(ImageBuffer source, int mode) {
+        if (source.IsEmpty || source.Width > Frames.WidthLimit(mode) || source.Height > Frames.HeightLimit(mode)
+            || source.Stride != source.Width * 4) { return null; }
+        int size = source.Height * source.Stride;
+        if (pixels != null && lastJpeg != null && cachedWidth == source.Width && cachedHeight == source.Height
+            && cachedMode == mode && NativeMemory.Compare((nint)pixels, source.Pixels, size) == 0) { return lastJpeg; }
+        byte[]? jpeg = Frames.Encode(source, mode);
+        if (jpeg == null) { this.Discard(); return null; }
+        Encodes++;
+        if (pixels == null || pixels.Length != size) { pixels = new byte[size]; }
+        NativeMemory.Copy((nint)pixels, source.Pixels, size);
+        cachedWidth = source.Width;
+        cachedHeight = source.Height;
+        cachedMode = mode;
+        lastJpeg = jpeg;
+        return jpeg;
+    }
+
+    public byte[]? Capture(int mode = 0) {
         int maxWidth = Frames.WidthLimit(mode);
         int maxHeight = Frames.HeightLimit(mode);
         try {
@@ -50,7 +82,7 @@ public partial class Frames {
             #endif
             if (image == null) return null;
             try {
-                return Frames.Encode(image, mode);
+                return this.Compress(image, mode);
             } finally {
                 image.Dispose();
             }

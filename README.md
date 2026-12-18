@@ -160,9 +160,15 @@ python -I tools/database.py restore private/snapshot.db private/recovered.db
 
 恢复副本会清除旧登录会话。请在隔离环境验证设备和备注后停服切换，保留旧库及其日志以便回退。密钥、证书和配置仍需另行安全备份。不要将数据库放入发行目录。
 
+## 服务端离线构建
+
+在仓库根目录运行 `python -I tools/release_server.py --out build/server-run-01`，可从当前 Git 提交单独构建 Windows 和 Linux 的 amd64 服务端。`--target windows` 或 `--target linux` 可限定平台。每次使用新输出目录，未提交改动不会进入源码快照。需要 Git、Python 3.11 和 `.go-version` 指定的 Go 工具链，预先备好 `accounts/go.sum` 对应的模块缓存。该版本记录本地复现基线，正式发布前需复核受支持的 Go 补丁版本并更新基线。
+
+脚本禁用自动工具链下载、模块代理、工作区和 CGO，核对模块缓存、实际链接的模块及其校验和。全部目标通过后生成 `packages/SHA256SUMS` 和未签名的 ZIP。每个包附带 `DEPENDENCIES.json` 及 `THIRD-PARTY-NOTICES.txt`，覆盖 Go 工具链和所链接模块根目录的许可与声明文件。仍需人工复核嵌套组件及许可义务。失败时在本次目录的 `status.json` 查看阶段、目标和错误类型。运行 `python -I tests/release_server.py` 检查同机两次独立构建的哈希、失败隔离、旧产物保护及本机回环监控。
+
 ## Windows 发布
 
-在已提交的干净工作区，安装 Git for Windows、Go、Python 3.11、Pillow、cryptography 和 Windows SDK。将 `ZANC` 指向配套的 Zan 编译器。运行 `pwsh -NoProfile -File tools/release_windows.ps1` 可生成带版本号和提交号的预览包，输出在 `build/windows`。脚本会运行数据库、账号和会话回归，检查可执行文件版本、压缩包内容、MSIX 及校验清单。
+在已提交的干净工作区，按上节准备 Go 和模块缓存，安装 Git for Windows、Python 3.11、Pillow、cryptography 和 Windows SDK。将 `ZANC` 指向配套的 Zan 编译器。运行 `pwsh -NoProfile -File tools/release_windows.ps1` 可生成带版本号和提交号的预览包，输出在 `build/windows`。脚本使用上述离线构建生成服务端和依赖清单，运行数据库、账号和会话回归，检查可执行文件版本、压缩包内容、MSIX 及校验清单。相同版本和提交重复构建时输出到独立目录。
 
 正式构建需令 `signtool` 在 PATH 中可用，传入 `-SigningThumbprint` 和 `-TimestampServer`。额外提供 `-UpdateUrl` 指定可信 HTTPS 目录时生成 `ZanDesk.appinstaller`。用户需从该描述文件安装才能启用 Windows App Installer 启动时检查更新。发布前递增 `VERSION`，验证发布者一致性和升级路径。脚本不上传产物。预览包与正式包的应用标识隔离。
 

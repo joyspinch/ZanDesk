@@ -20,10 +20,15 @@ if ($SigningThumbprint) {
     if (!$cert.HasPrivateKey -or $cert.NotAfter -le (Get-Date) -or $cert.Subject -eq $cert.Issuer) { throw 'Choose a valid production signing certificate' }
     $channel = 'signed'
 }
-$env:OUT_DIR = "build/windows/$version-$rev-$channel"
-$out = $env:OUT_DIR
+$out = "build/windows/$version-$rev-$channel"
+if (Test-Path -LiteralPath $out) { $out += '-' + [Guid]::NewGuid().ToString('N') }
+$env:OUT_DIR = $out
+Invoke-Checked python @('-I','tools/release_server.py','--target','windows','--out',"$out/server-build")
+$serverZip = "$out/server-build/packages/ZanDeskServer-$version-$rev-windows-amd64.zip"
+Expand-Archive -LiteralPath $serverZip -DestinationPath "$out/server-input"
+Copy-Item "$out/server-input/ZanDeskServer.exe" $out
 Invoke-Checked python @('-I', 'tests/database.py')
-foreach ($step in 'test-accounts','test','desktop','server') {
+foreach ($step in 'test-accounts','test','desktop') {
     Invoke-Checked $bash @('build.sh', $step)
 }
 if ((git status --porcelain) -or (git rev-parse --short=12 HEAD) -ne $rev) { throw 'Source changed during build' }
@@ -42,6 +47,9 @@ foreach ($name in 'ZanDesk','ZanDeskServer') {
     $config = if ($name -eq 'ZanDesk') { 'app' } else { 'server' }
     Copy-Item "config/$config.json" "$dir/config/app.json"
     Copy-Item $exe,README.md,VERSION $dir
+    if ($name -eq 'ZanDeskServer') {
+        Copy-Item "$out/server-input/DEPENDENCIES.json","$out/server-input/THIRD-PARTY-NOTICES.txt" $dir
+    }
     $file = "$name-$version-$rev-$channel-win-x64.zip"
     Compress-Archive -Path "$dir/*" -DestinationPath "$out/$file" -Force
     $packages += $file

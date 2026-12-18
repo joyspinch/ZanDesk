@@ -1,0 +1,7 @@
+*.sh text eol=lf
+*.go text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf
+*.png binary
+*.ico binary
+*.icns binary

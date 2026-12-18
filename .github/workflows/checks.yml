@@ -38,6 +38,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - run: python -I tests/release_client.py
       - run: go mod download
         working-directory: accounts
       - run: python -I tests/release_server.py

@@ -24,8 +24,14 @@ def build(args):
         sdk = sorted(Path('C:/Program Files (x86)/Windows Kits/10/bin').glob('*/x64/makeappx.exe'))[-1]
     source = args.exe.resolve()
     target = args.output.resolve()
+    documents = {}
+    if args.notices:
+        for name in ('DEPENDENCIES.json', 'THIRD-PARTY-NOTICES.txt'):
+            documents[name] = (args.notices / name).read_bytes()
     with tempfile.TemporaryDirectory() as d:
         stage = Path(d)
+        for name, data in documents.items():
+            (stage / name).write_bytes(data)
         shutil.copyfile(source, stage / 'ZanDesk.exe')
         (stage / 'config').mkdir()
         shutil.copyfile('config/app.json', stage / 'config/app.json')
@@ -52,6 +58,8 @@ def build(args):
         meta = ET.fromstring(package.read('AppxManifest.xml')).find('{*}Identity')
         if meta.get('Version') != version or package.testzip() or package.read('ZanDesk.exe') != source.read_bytes():
             raise ValueError('MSIX integrity mismatch')
+        if any(package.read(name) != data for name, data in documents.items()):
+            raise ValueError('MSIX dependency notices mismatch')
     if args.update_url:
         base = args.update_url.rstrip('/') + '/'
         feed = target.with_name('ZanDesk.appinstaller')
@@ -67,5 +75,6 @@ if __name__ == '__main__':
     parser.add_argument('exe', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--publisher')
+    parser.add_argument('--notices', type=Path)
     parser.add_argument('--update-url')
     build(parser.parse_args())

@@ -6,9 +6,9 @@ base = Path(sys.argv[1])
 for package, exe, config in zip(sys.argv[2:], ['ZanDesk.exe', 'ZanDeskServer.exe'], ['app', 'server']):
     files = {exe: base / exe, 'config/app.json': Path(f'config/{config}.json'),
              'README.md': Path('README.md'), 'VERSION': Path('VERSION')}
-    if config == 'server':
-        for name in ('DEPENDENCIES.json', 'THIRD-PARTY-NOTICES.txt'):
-            files[name] = base / 'server-input' / name
+    source = base / ('server-input' if config == 'server' else 'client-build/artifacts')
+    for name in ('DEPENDENCIES.json', 'THIRD-PARTY-NOTICES.txt'):
+        files[name] = source / name
     with ZipFile(base / package) as z:
         assert not z.testzip()
         assert sorted(i.filename for i in z.infolist() if not i.is_dir()) == sorted(files)

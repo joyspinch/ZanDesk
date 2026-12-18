@@ -1,0 +1,59 @@
+{
+  "inputs": {
+    "LICENSE": {
+      "files": 1,
+      "sha256": "e71283f416d09824d2605cc6e7bd96fdc8a3f6b806319ea41060118a6f5501b8"
+    },
+    "VERSION": {
+      "files": 1,
+      "sha256": "1c26b6827d8350fcc391724bf4e71440a594c6580edb5e88687febdab34f8a70"
+    },
+    "build/LLVM-C.dll": {
+      "files": 1,
+      "sha256": "2109f02d50933809359dc84e5729961948772bfc8d68e2dc3e6d32dcbdf21a1b"
+    },
+    "build/ld.lld.exe": {
+      "files": 1,
+      "sha256": "00edcfaaa2d09224716a8e26b2d8e071b3e8a4afe374fe2e54deb400680cbcaf"
+    },
+    "build/llvm-ar.exe": {
+      "files": 1,
+      "sha256": "a77ed125948746a51a0574804d3552de0258f5b68506bb758c592ab82a905057"
+    },
+    "build/mingw": {
+      "files": 894,
+      "sha256": "604301cce4b0ac10b79ec05030204230f12fa9b68e4788c95db6370ecf0fe617"
+    },
+    "build/zanc2.exe": {
+      "files": 1,
+      "sha256": "620346077b902fc3c790e373f80d81d5a1f2a3bb1358114792d479cd54e2c2f9"
+    },
+    "packages": {
+      "files": 5139,
+      "sha256": "0780398c1529077ec523b227e18a6899813e3f092e26dc8692522a95044c1e4a"
+    },
+    "src/accel": {
+      "files": 9,
+      "sha256": "da5458467dc9fef807b9d92ac6dac0c90659858881c527aaf9a59a205dd980bc"
+    },
+    "src/runtime": {
+      "files": 55,
+      "sha256": "0c2c8a9e3da2924ce8db94666739a4d62dfea7211c56fbd3be10c488069c1f67"
+    },
+    "stdlib": {
+      "files": 248,
+      "sha256": "0f6db5b0c73592b4fbc87965c46ebbf5a2bba2b61581053422221efd52c8de20"
+    },
+    "toolchain/ios": {
+      "files": 8,
+      "sha256": "e430201629a06f52204de02f33a034e0cd171e0dc91c3b77849f5867ca9ab8ac"
+    },
+    "toolchain/macos": {
+      "files": 2,
+      "sha256": "d014e74e67fd7ac9baf49397f9d1c3b24a48ec2e078c687fe217adbb1883c7cb"
+    }
+  },
+  "schema": 1,
+  "sourceRevision": "faf33565d30ae1e115dbccb6b4b02e83fce48e7f",
+  "version": "0.2.22"
+}

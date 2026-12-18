@@ -24,6 +24,10 @@
       "files": 894,
       "sha256": "604301cce4b0ac10b79ec05030204230f12fa9b68e4788c95db6370ecf0fe617"
     },
+    "build/zan-gui-aot.exe": {
+      "files": 1,
+      "sha256": "2f42c15b76a9508d2bd937e39c84fa551dc9c23eaa283b894e73b6feae2ee2dd"
+    },
     "build/zanc2.exe": {
       "files": 1,
       "sha256": "620346077b902fc3c790e373f80d81d5a1f2a3bb1358114792d479cd54e2c2f9"

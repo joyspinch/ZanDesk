@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / 'zan-sdk.lock.json'
-TOOLS = ('zanc2.exe', 'ld.lld.exe', 'llvm-ar.exe', 'LLVM-C.dll')
+TOOLS = ('zanc2.exe', 'zan-gui-aot.exe', 'ld.lld.exe', 'llvm-ar.exe', 'LLVM-C.dll')
 SDK_SOURCE = ('VERSION', 'LICENSE', 'src/runtime', 'src/accel', 'stdlib',
               'toolchain/macos', 'toolchain/ios')
 

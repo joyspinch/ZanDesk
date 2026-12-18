@@ -7,8 +7,9 @@ function Invoke-Checked($Program, [string[]]$Parameters) {
     if ($LASTEXITCODE -ne 0) { throw "$Program failed with $LASTEXITCODE" }
 }
 $version = (Get-Content VERSION -Raw).Trim()
-$rev = git rev-parse --short=12 HEAD
-if (!$rev -or (git status --porcelain)) { throw 'Build from a clean commit' }
+$revision = git rev-parse --verify HEAD
+if (!$revision -or (git status --porcelain)) { throw 'Build from a clean commit' }
+$rev = $revision.Substring(0,12)
 if ($UpdateUrl -and !$SigningThumbprint) { throw 'Automatic updates require a signing certificate' }
 $channel = 'preview'
 if ($SigningThumbprint) {
@@ -26,7 +27,7 @@ Copy-Item "$out/server-input/ZanDeskServer.exe" $out
 Invoke-Checked python @('-I', 'tests/database.py')
 Invoke-Checked python @('-I','tools/release_client.py','--target','windows','--out',"$out/client-build")
 Copy-Item "$out/client-build/artifacts/ZanDesk.exe" $out
-if ((git status --porcelain) -or (git rev-parse --short=12 HEAD) -ne $rev) { throw 'Source changed during build' }
+if ((git status --porcelain) -or (git rev-parse HEAD) -ne $revision) { throw 'Source changed during build' }
 $packages = @()
 foreach ($name in 'ZanDesk','ZanDeskServer') {
     $exe = "$out/$name.exe"
@@ -36,16 +37,8 @@ foreach ($name in 'ZanDesk','ZanDeskServer') {
         Invoke-Checked signtool @('sign','/sha1',$SigningThumbprint,'/fd','SHA256','/tr',$TimestampServer,'/td','SHA256',$exe)
         Invoke-Checked signtool @('verify','/pa',$exe)
     }
-    $dir = "$out/stage-$name"
-    if (Test-Path $dir) { $dir += '-' + [Guid]::NewGuid().ToString('N') }
-    New-Item -ItemType Directory -Path "$dir/config" -Force | Out-Null
-    $config = if ($name -eq 'ZanDesk') { 'app' } else { 'server' }
-    Copy-Item "config/$config.json" "$dir/config/app.json"
-    Copy-Item $exe,README.md,VERSION $dir
-    $inputDir = if ($name -eq 'ZanDeskServer') { "$out/server-input" } else { "$out/client-build/artifacts" }
-    Copy-Item "$inputDir/DEPENDENCIES.json","$inputDir/THIRD-PARTY-NOTICES.txt" $dir
     $file = "$name-$version-$rev-$channel-win-x64.zip"
-    Compress-Archive -Path "$dir/*" -DestinationPath "$out/$file" -Force
+    Invoke-Checked python @('-I','tools/package_windows.py',$exe,$revision,"$out/$file")
     $packages += $file
 }
 Invoke-Checked python @('-I','tests/windows_release.py',$out,$packages[0],$packages[1])

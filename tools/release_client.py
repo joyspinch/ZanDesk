@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -47,6 +48,36 @@ def environment(sdk, temp):
                GOPROXY='off', GONOPROXY='none', GOVCS='*:off', CGO_ENABLED='0',
                BASH_ENV='', ENV='', TMP=str(temp), TEMP=str(temp))
     return env
+
+
+def windows_client(data):
+    """Drop only LLD's wall clock from a fresh, unsigned x64 client."""
+    if len(data) < 64 or not data.startswith(b'MZ'):
+        raise ValueError('expected DOS header')
+    pe, = struct.unpack_from('<I', data, 60)
+    opt = pe + 24
+    table = opt + 240
+    if pe < 64 or table > len(data) or data[pe:pe+6] != b'PE\0\0\x64\x86':
+        raise ValueError('expected amd64 PE header')
+    sections, = struct.unpack_from('<H', data, pe + 6)
+    size, flags, magic = struct.unpack_from('<HHH', data, pe + 20)
+    headers, checksum = struct.unpack_from('<II', data, opt + 60)
+    directories, = struct.unpack_from('<I', data, opt + 108)
+    if (size != 240 or magic != 0x20b or flags & 0x2002 != 2 or directories != 16
+            or not 1 <= sections <= 96 or not table + 40 * sections <= headers <= len(data)):
+        raise ValueError('unexpected PE32+ executable layout')
+    if checksum or any(data[opt+144:opt+152]):
+        raise ValueError('expected unsigned client without PE checksum or certificate')
+    end = headers
+    for index in range(sections):
+        length, offset = struct.unpack_from('<II', data, table + 40 * index + 16)
+        if length:
+            if offset < end or offset + length > len(data):
+                raise ValueError('invalid PE section bounds')
+            end = offset + length
+    if end != len(data) or end == headers:
+        raise ValueError('unexpected PE payload size')
+    return data[:pe+8] + bytes(4) + data[pe+12:]
 
 
 def notices(sdk, lock, stage, revision):
@@ -133,7 +164,10 @@ def run(out, sdk, target):
                             b'desk-window.html', b'desk-version.txt', b'client-defaults.json',
                             b'assistance.svg', b'desk-logo.png')):
                         raise ValueError('incomplete desktop client')
-                path.rename(stage / name)
+                if step == 'desktop':
+                    (stage / name).write_bytes(windows_client(data))
+                else:
+                    path.rename(stage / name)
             report['step'] = 'recheck-sdk'
             verify(sdk, lock)
             checks = ''.join(f'{sha256(path.read_bytes()).hexdigest()}  {path.name}\n'

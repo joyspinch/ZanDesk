@@ -210,6 +210,8 @@ python -I tools/package_release.py build/offline/run-01/packages/ZanDesk-full.zi
 
 在已提交的干净工作区，按前文准备 Go、模块缓存及客户端快照，安装 Git for Windows、Python 3.11、Pillow、cryptography 和 Windows SDK。运行 `pwsh -NoProfile -File tools/release_windows.ps1` 可生成带版本号和提交号的预览包，输出在 `build/windows`。脚本使用上述离线构建生成服务端和依赖清单，运行数据库、账号和会话回归，检查可执行文件版本、压缩包内容、MSIX 及校验清单。相同版本和提交重复构建时输出到独立目录。开发时直接运行 `build.sh` 仍使用 `ZANC`，不执行快照校验。
 
+为复核 Windows 预览包，可在同一工具链下连续执行两次发布命令，对比各目录的 `client-build/artifacts/ZanDesk.exe` 和两个便携 ZIP 的 SHA-256。客户端快照构建在添加版本资源、签名及计算摘要前，将新编译的未签名 x64 客户端 COFF 时间戳置零。发现证书目录、非零校验和或异常布局时停止。便携 ZIP 使用同一提交的说明、配置和版本文件，固定条目顺序、时间及权限。MSIX 和带签名产物需单独验收。
+
 正式构建需令 `signtool` 在 PATH 中可用，传入 `-SigningThumbprint` 和 `-TimestampServer`。额外提供 `-UpdateUrl` 指定可信 HTTPS 目录时生成 `ZanDesk.appinstaller`。用户需从该描述文件安装才能启用 Windows App Installer 启动时检查更新。发布前递增 `VERSION`，验证发布者一致性和升级路径。脚本不上传产物。预览包与正式包的应用标识隔离。
 
 ## 构建与回归

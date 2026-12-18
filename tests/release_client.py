@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,19 @@ import release_client
 import zan_sdk
 import android_client
 import linux_client
+import package_windows
+
+
+def sample_pe(timestamp, pe=160):
+    data = bytearray(1024)
+    data[:2] = b'MZ'
+    struct.pack_into('<I', data, 60, pe)
+    struct.pack_into('<4sHHIIIHHH', data, pe, b'PE\0\0', 0x8664, 1, timestamp, 0, 0, 240, 34, 0x20b)
+    struct.pack_into('<I', data, pe + 24 + 60, 512)
+    struct.pack_into('<I', data, pe + 24 + 108, 16)
+    struct.pack_into('<II', data, pe + 24 + 240 + 16, 512, 512)
+    data[512:] = bytes(range(256)) * 2
+    return bytes(data)
 
 
 class ClientReleaseTests(unittest.TestCase):
@@ -34,6 +48,54 @@ class ClientReleaseTests(unittest.TestCase):
             'name = "Example"\nversion = "1.0.0"\nlicense = "MIT"\n')
         (self.sdk / 'packages/Example/LICENSE').write_bytes(b'example notice')
         self.lock = zan_sdk.identity(self.sdk, '0' * 40)
+
+    def test_windows_only_coff_timestamp_changes(self):
+        for pe in (120, 160):
+            for stamp in (0, 1, 0x12345678, 0xffffffff):
+                self.assertEqual(release_client.windows_client(sample_pe(stamp, pe)), sample_pe(0, pe))
+
+    def test_windows_rejects_invalid_or_finalized_programs(self):
+        data = sample_pe(77)
+        for invalid in (b'', data[:60], data[:175], data[:-1], data + b'extra'):
+            with self.assertRaises(ValueError):
+                release_client.windows_client(invalid)
+        pe, opt = 160, 184
+        for offset in (0, 60, pe, pe+4, pe+6, pe+20, pe+22, opt, opt+60,
+                       opt+64, opt+108, opt+144, opt+148, opt+256, opt+260):
+            invalid = bytearray(data)
+            invalid[offset] ^= 0xff
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                release_client.windows_client(bytes(invalid))
+
+    def test_windows_zip_rebuild_and_no_overwrite(self):
+        revision = '1' * 40
+        folder = self.root / 'server-input'
+        folder.mkdir()
+        release_client.notices(self.sdk, self.lock, folder, revision)
+        exe = self.root / 'ZanDeskServer.exe'
+        original = sample_pe(77)
+        exe.write_bytes(original)
+        source = {'README.md': b'readme', 'VERSION': b'1.0.1\n',
+                  'config/app.json': b'{"host":"127.0.0.1","port":7000}',
+                  'config/server.json': b'{"host":"0.0.0.0","tlsIP":"127.0.0.1","port":7000}'}
+        one, two = self.root / 'one.zip', self.root / 'two.zip'
+        with patch.object(package_windows, 'source_files', return_value=source):
+            package_windows.package(exe, revision, one)
+            exe.touch()
+            package_windows.package(exe, revision, two)
+            with self.assertRaises(FileExistsError):
+                package_windows.package(exe, revision, one)
+            with self.assertRaisesRegex(ValueError, 'revision'):
+                package_windows.package(exe, '2' * 40, self.root / 'bad.zip')
+            (folder / 'THIRD-PARTY-NOTICES.txt').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'notices'):
+                package_windows.package(exe, revision, self.root / 'bad.zip')
+        self.assertFalse((self.root / 'bad.zip').exists())
+        self.assertEqual(one.read_bytes(), two.read_bytes())
+        with ZipFile(one) as z:
+            self.assertEqual(z.read(exe.name), original)
+            self.assertEqual(z.read('config/app.json'), source['config/server.json'])
+            self.assertEqual(z.getinfo(exe.name).date_time, (1980, 1, 1, 0, 0, 0))
 
     def test_input_drift(self):
         zan_sdk.verify(self.sdk, self.lock)

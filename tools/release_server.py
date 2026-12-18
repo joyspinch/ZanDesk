@@ -12,9 +12,14 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 import zlib
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from go_toolchain import select_go
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {'windows': 'ZanDeskServer.exe', 'linux': 'ZanDeskServer'}
+LICENSES = {'LICENSE', 'LICENSE.TXT', 'LICENSE.MD', 'COPYING'}
 
 
 def json_bytes(value):
@@ -30,32 +35,93 @@ def snapshot(revision, dest):
         source.extractall(dest)
 
 
-def notices(root, label):
-    docs = sorted(p for p in root.iterdir() if p.is_file() and
-                  p.name.upper().startswith(('LICENSE', 'COPYRIGHT', 'COPYING', 'NOTICE', 'PATENTS')))
-    if not any(p.name.upper() in ('LICENSE', 'LICENSE.TXT', 'LICENSE.MD', 'COPYING') for p in docs):
+def notices(root, label, packages=()):
+    # Walk from each compiled package back to its module (or Go distribution)
+    # root. Do not ship unrelated testdata or notices from unused siblings.
+    root = root.resolve(strict=True)
+    folders = {root}
+    for directory in packages:
+        path = directory.resolve(strict=True)
+        if not path.is_relative_to(root):
+            raise ValueError(f'package outside root for {label}')
+        while path not in folders:
+            folders.add(path)
+            path = path.parent
+    docs = {}
+    for folder in folders:
+        for path in folder.iterdir():
+            if not re.match(r'^(?:LICEN[CS]E|COPYRIGHT|COPYING|NOTICE|PATENTS|AUTHORS)(?:$|[-._])',
+                            path.name, re.I):
+                continue
+            if path.is_symlink() or path.resolve(strict=True) != path:
+                raise ValueError(f'linked notice for {label}')
+            if path.is_file():
+                docs[path.relative_to(root).as_posix()] = path
+    if not any(name.upper() in LICENSES for name in docs):
         raise ValueError(f'missing license for {label}')
-    result = []
-    for path in docs:
+    text, index = [], []
+    for name, path in sorted(docs.items()):
         data = path.read_bytes().replace(b'\r\n', b'\n')
         if not data.strip():
             raise ValueError(f'empty notice for {label}')
-        result.append(f'=== {label} / {path.name} ===\n'.encode() + data + b'\n')
-    return b''.join(result)
+        index.append(dict(owner=label, path=name, sha256=sha256(data).hexdigest()))
+        text.append(f'=== {label} / {name} ===\n'.encode() + data + b'\n')
+    return b''.join(text), index
+
+
+def vendored_modules(goroot, standard, index):
+    # These versions belong to Go itself. The application may also import a
+    # different version of the same module, separately locked in go.sum.
+    pending = {name.removeprefix('vendor/') for name in standard if name.startswith('vendor/')}
+    if not pending:
+        return []
+    files = {entry['path'] for entry in index}
+    groups = {}
+    owner = None
+    for line in (goroot / 'src/vendor/modules.txt').read_text(encoding='utf8').splitlines():
+        if line.startswith('# '):
+            owner = line.split()[1:]
+        elif line in pending:
+            if not owner or len(owner) != 2 or not (line == owner[0] or line.startswith(owner[0] + '/')):
+                raise ValueError('invalid Go vendor entry')
+            name, version = owner
+            if not any(f'src/vendor/{name}/{filename}' in files for filename in LICENSES):
+                raise ValueError(f'missing vendor license for {name}')
+            groups.setdefault((name, version), []).append(line)
+            pending.remove(line)
+    if pending:
+        raise ValueError('missing Go vendor entry')
+    return [dict(path=name, version=version, packages=sorted(packages))
+            for (name, version), packages in sorted(groups.items())]
 
 
 def inventory(go, exe, target, toolchain, sums):
     # Use both the resolved package graph and the actual linked Go build info.
-    fmt = '{{with .Module}}{{if not .Main}}{{.Path}}\t{{.Version}}\t{{.Sum}}\t{{.Dir}}{{end}}{{end}}'
+    fmt = ('{{if .Standard}}std\t{{.ImportPath}}\t{{.Dir}}'
+           '{{else if not .Module.Main}}dep\t{{.ImportPath}}\t{{.Dir}}\t'
+           '{{with .Module}}{{.Path}}\t{{.Version}}\t{{.Sum}}\t{{.Dir}}{{end}}{{end}}')
     rows = go('list', '-deps', '-mod=readonly', '-f', fmt, '.').splitlines()
-    modules = []
-    texts = [notices(Path(go('env', 'GOROOT')), toolchain)]
+    standard, groups = {}, {}
     for row in sorted(set(rows) - {''}):
-        name, version, digest, directory = row.split('\t')
+        kind, package, path, *module = row.split('\t')
+        if kind == 'std':
+            standard[package] = Path(path)
+            continue
+        name, version, digest, directory = module
         if not directory or not digest.startswith('h1:') or f'{name} {version} {digest}' not in sums:
             raise ValueError(f'unlocked module {name}')
-        modules.append(dict(path=name, version=version, sum=digest))
-        texts.append(notices(Path(directory), f'{name} {version}'))
+        groups.setdefault((name, version, digest, directory), {})[package] = Path(path)
+    if not standard:
+        raise ValueError('missing Go standard library package graph')
+    goroot = Path(go('env', 'GOROOT'))
+    text, index = notices(goroot, toolchain, standard.values())
+    vendor = vendored_modules(goroot, standard, index)
+    modules, texts = [], [text]
+    for (name, version, digest, directory), packages in sorted(groups.items()):
+        modules.append(dict(path=name, version=version, sum=digest, packages=sorted(packages)))
+        text, files = notices(Path(directory), f'{name} {version}', packages.values())
+        texts.append(text)
+        index.extend(files)
 
     info = go('version', '-m', str(exe)).splitlines()
     fields = [line.strip().split('\t') for line in info[1:]]
@@ -68,7 +134,8 @@ def inventory(go, exe, target, toolchain, sums):
     for setting in ('GOOS=' + target, 'GOARCH=amd64', 'CGO_ENABLED=0', '-trimpath=true'):
         if ['build', setting] not in fields:
             raise ValueError(f'expected {setting}')
-    return modules, b'\n'.join(texts)
+    return dict(modules=modules, goPackages=sorted(standard), goVendor=vendor,
+                noticeFiles=index), b'\n'.join(texts)
 
 
 def package(path, contents, program):
@@ -86,34 +153,32 @@ def package(path, contents, program):
 
 
 def build(source, output, target, report):
-    env = dict(os.environ, GOENV='off', GOFLAGS='', GOTOOLCHAIN='local', GOWORK='off',
-               GOPROXY='off', GONOPROXY='none', GOVCS='*:off', GOTELEMETRY='off',
-               GOOS=target, GOARCH='amd64', GOAMD64='v1', CGO_ENABLED='0', GOEXPERIMENT='')
+    report.update(target=target, step='toolchain')
+    env = os.environ.copy()
+    toolchain = select_go(source, env)
+    report['go'] = toolchain
+    env.update(GOOS=target, GOARCH='amd64')
     accounts = source / 'accounts'
 
     def go(*args):
         return subprocess.check_output(['go', *args], cwd=accounts, env=env,
                                        encoding='utf-8').strip()
 
-    report.update(target=target, step='toolchain')
-    toolchain = go('env', 'GOVERSION')
-    report['go'] = toolchain
-    required = 'go' + (source / '.go-version').read_text().strip()
-    if toolchain != required:
-        raise ValueError(f'expected {required}, got {toolchain}')
     report['step'] = 'modules'
+    sums = (accounts / 'go.sum').read_bytes()
     go('mod', 'verify')
-    sums = (accounts / 'go.sum').read_text().splitlines()
     report['step'] = 'compile'
     exe = source / TARGETS[target]
     go('build', '-mod=readonly', '-buildvcs=false', '-trimpath', '-ldflags=-s -w', '-o', str(exe), '.')
     report['step'] = 'inventory'
-    modules, text = inventory(go, exe, target, toolchain, sums)
+    dependencies, text = inventory(go, exe, target, toolchain, sums.decode().splitlines())
+    if (accounts / 'go.sum').read_bytes() != sums:
+        raise ValueError('go.sum changed during offline build')
     version = (source / 'VERSION').read_text().strip()
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise ValueError('expected major.minor.patch')
     manifest = dict(revision=report['revision'], version=version, go=toolchain,
-                    target=f'{target}/amd64', modules=modules, noticesSHA256=sha256(text).hexdigest())
+                    target=f'{target}/amd64', noticesSHA256=sha256(text).hexdigest(), **dependencies)
     report['step'] = 'package'
     name = f'ZanDeskServer-{version}-{report["revision"][:12]}-{target}-amd64.zip'
     digest = package(output / name, {

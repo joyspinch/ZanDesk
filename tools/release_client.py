@@ -16,6 +16,7 @@ from zipfile import ZipFile
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_client
+from go_toolchain import select_go
 from zan_sdk import ROOT, LOCK, encoded, verify
 
 
@@ -32,7 +33,7 @@ def snapshot(dest, revision):
     data = subprocess.check_output(['git', '-c', 'core.autocrlf=false', 'archive', '--format=zip',
                                     revision, '--', 'client', 'helper', 'accounts', 'icons', 'config',
                                     'tests', 'tools', 'build.sh', 'VERSION', 'zan.proj', LOCK.name,
-                                    'platforms.lock.json'], cwd=ROOT)
+                                    'platforms.lock.json', '.go-version'], cwd=ROOT)
     with ZipFile(BytesIO(data)) as archive:
         archive.extractall(dest)
     return json.loads((dest / LOCK.name).read_bytes())
@@ -126,6 +127,9 @@ def run(out, sdk, target):
             report['step'] = 'notices'
             notices(sdk, lock, stage, revision)
             steps = TARGETS[target] if target != 'all' else sum(TARGETS.values(), ())
+            if 'desktop' in steps:
+                report['step'] = 'go-toolchain'
+                report['go'] = select_go(source, env)
             platforms = json.loads((source / 'platforms.lock.json').read_bytes())
             mobile_env = env.copy()
             if 'android' in steps:

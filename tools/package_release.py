@@ -184,6 +184,7 @@ def assemble(matrix):
     deps = json.loads(files[DEPS])
     require(deps['revision'] == revision and deps['sdk'] == sdk and deps['availablePackages']
             and client['sdkSHA256'] == meta['sdkSHA256'] and server['go'] == meta['go']
+            and client.get('go', meta['go']) == meta['go']  # Older clients did not record test Go.
             and deps['noticesSHA256'] == digest(files[NOTICES])
             and json.loads(files['platforms.lock.json']) == json.loads(source['platforms.lock.json']),
             'build metadata or toolchain mismatch')

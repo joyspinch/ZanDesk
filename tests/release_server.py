@@ -1,19 +1,24 @@
 """Offline release regression. Exercise only the native server on loopback."""
 from hashlib import sha256
+import errno
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT / 'tools'))
 import release_server as tool
+from go_toolchain import select_go
+from loopback import service_address
 
 
 class ReleaseTests(unittest.TestCase):
@@ -30,17 +35,94 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'empty notice'):
             tool.notices(self.root, 'fixture')
 
+    def test_occupied_udp_port(self):
+        tcp, udp = MagicMock(), MagicMock()
+        tcp.__enter__.return_value = tcp
+        udp.__enter__.return_value = udp
+        tcp.getsockname.side_effect = [('127.0.0.1', 30001), ('127.0.0.1', 30002)]
+        udp.bind.side_effect = [OSError(errno.EADDRINUSE, 'busy'), None]
+        with patch('loopback.socket.socket', side_effect=[tcp, udp, tcp, udp]):
+            self.assertEqual(service_address(), ('127.0.0.1', 30002))
+        self.assertEqual(udp.bind.call_count, 2)
+        self.assertEqual(udp.__exit__.call_count, 2)
+
+    def test_nested_notices_follow_package_ancestors(self):
+        module = self.root / 'module'
+        one, two = module / 'lib/a', module / 'lib/b'
+        for path in (one, two, module / 'testdata'):
+            path.mkdir(parents=True)
+        (module / 'LICENSE').write_bytes(b'root')
+        (module / 'lib/LICENSE').write_bytes(b'nested\r\nlicense')
+        (one / 'NOTICE.txt').write_bytes(b'credit')
+        (two / 'LicenseCheck.go').write_bytes(b'code')
+        (module / 'testdata/COPYING').write_bytes(b'unused')
+        text, index = tool.notices(module, 'fixture', [two, one, one])
+        self.assertEqual((text, index), tool.notices(module, 'fixture', [one, two]))
+        self.assertEqual([entry['path'] for entry in index], ['LICENSE', 'lib/LICENSE', 'lib/a/NOTICE.txt'])
+        self.assertEqual(index[1]['sha256'], sha256(b'nested\nlicense').hexdigest())
+        self.assertEqual(text.count(b'nested\nlicense'), 1)
+        self.assertNotIn(b'unused', text)
+        self.assertNotIn(b'code', text)
+        with self.assertRaisesRegex(ValueError, 'outside root'):
+            tool.notices(module, 'fixture', [self.root])
+        (one / 'NOTICE.txt').write_bytes(b' ')
+        with self.assertRaisesRegex(ValueError, 'empty notice'):
+            tool.notices(module, 'fixture', [one])
+        (module / 'LICENSE').unlink()
+        with self.assertRaisesRegex(ValueError, 'missing license'):
+            tool.notices(module, 'fixture', [two])
+
+    def test_offline_toolchain_selection(self):
+        version = self.root / '.go-version'
+        env = dict(GOFLAGS='unlocked', GOTOOLCHAIN='auto', GOSUMDB='unlocked', GOEXPERIMENT='unlocked',
+                   GOROOT='unlocked', GOCACHEPROG='unlocked', GOOS='unlocked', GOARCH='unlocked')
+        with patch('go_toolchain.subprocess.check_output', return_value='go1.26.8\n') as cmd:
+            for invalid in ('1.26', '1.26.8+auto', 'go1.26.8', '1.26.8rc1'):
+                version.write_text(invalid)
+                with self.assertRaisesRegex(ValueError, 'major.minor.patch'):
+                    select_go(self.root, env)
+            cmd.assert_not_called()
+            version.write_text('1.26.8\n')
+            self.assertEqual(select_go(self.root, env), 'go1.26.8')
+            self.assertEqual(env['GOTOOLCHAIN'], 'go1.26.8')
+            self.assertEqual(env['GOPROXY'], 'off')
+            self.assertTrue(env['GOSUMDB'].startswith('sum.golang.org file:///'))
+            self.assertNotIn('unlocked', env.values())
+            cmd.return_value = 'go1.26.0'
+            with self.assertRaisesRegex(ValueError, 'expected go1.26.8, got go1.26.0'):
+                select_go(self.root, env)
+            cmd.side_effect = subprocess.CalledProcessError(1, ['go'])
+            with self.assertRaisesRegex(ValueError, 'locally'):
+                select_go(self.root, env)
+
+    def test_vendor_version_and_license_required(self):
+        manifest = self.root / 'src/vendor/modules.txt'
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('# example.net/base v1.2.3\n## explicit\nexample.net/base/a\n'
+                            '# example.net/other v3.0.0\nexample.net/other\n')
+        entries = ['vendor/example.net/base/a', 'net/http']
+        files = [{'path': 'src/vendor/example.net/base/LICENSE'}]
+        self.assertEqual(tool.vendored_modules(self.root, entries, files),
+                         [dict(path='example.net/base', version='v1.2.3', packages=['example.net/base/a'])])
+        with self.assertRaisesRegex(ValueError, 'missing vendor license'):
+            tool.vendored_modules(self.root, entries, [])
+        with self.assertRaisesRegex(ValueError, 'missing Go vendor entry'):
+            tool.vendored_modules(self.root, entries + ['vendor/missing'], files)
+        manifest.write_text('# example.net/other v3.0.0\nexample.net/base/a\n')
+        with self.assertRaisesRegex(ValueError, 'invalid Go vendor entry'):
+            tool.vendored_modules(self.root, entries, files)
+
     def test_second_target_failure(self):
         def fail_second(source, stage, target, report):
             if target == 'windows':
                 (stage / 'first.zip').write_bytes(b'partial')
                 return 'first'
-            (source / '.go-version').write_text('0.0.0')
+            (source / '.go-version').write_text('1.99')
             return original(source, stage, target, report)
 
         original = tool.build
         out = self.root / 'failure'
-        with patch.object(tool, 'build', fail_second), self.assertRaisesRegex(ValueError, 'expected go0.0.0'):
+        with patch.object(tool, 'build', fail_second), self.assertRaisesRegex(ValueError, 'major.minor.patch'):
             tool.release(out, tool.TARGETS)
         self.assertEqual([p.name for p in out.iterdir()], ['status.json'])
         status = json.loads((out / 'status.json').read_bytes())
@@ -78,8 +160,24 @@ class ReleaseTests(unittest.TestCase):
                 text = archive.read('THIRD-PARTY-NOTICES.txt')
                 self.assertEqual(sha256(text).hexdigest(), info['noticesSHA256'])
                 self.assertIn(f"{info['go']} / LICENSE".encode(), text)
+                self.assertEqual(info['goPackages'], sorted(set(info['goPackages'])))
+                self.assertIn('net/http', info['goPackages'])
+                self.assertCountEqual([p for p in info['goPackages'] if p.startswith('vendor/')],
+                                      ['vendor/' + p for m in info['goVendor'] for p in m['packages']])
+                self.assertIn('src/vendor/golang.org/x/net/LICENSE', {f['path'] for f in info['noticeFiles']})
+                headers = list(re.finditer(rb'^=== (.+) / (.+) ===\n', text, re.M))
+                self.assertEqual(len(headers), len(info['noticeFiles']))
+                for i, (header, item) in enumerate(zip(headers, info['noticeFiles'])):
+                    self.assertEqual(header.groups(), (item['owner'].encode(), item['path'].encode()))
+                    end = headers[i+1].start() if i+1 < len(headers) else len(text)
+                    separator = 2 if i+1 < len(headers) and headers[i+1][1] != header[1] else 1
+                    self.assertEqual(sha256(text[header.end():end-separator]).hexdigest(), item['sha256'])
                 for module in info['modules']:
                     self.assertIn(f"{module['path']} {module['version']} / ".encode(), text)
+                    self.assertTrue(module['packages'])
+                    self.assertEqual(module['packages'], sorted(set(module['packages'])))
+                    for name in module['packages']:
+                        self.assertTrue(name == module['path'] or name.startswith(module['path'] + '/'))
                 self.assertIn('modernc.org/sqlite', {m['path'] for m in info['modules']})
                 if target == ('windows' if os.name == 'nt' else 'linux'):
                     exe = Path(archive.extract(program, self.root))

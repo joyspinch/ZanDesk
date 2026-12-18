@@ -16,8 +16,11 @@ from zipfile import ZipFile
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT / 'tools'))
 from database import check, snapshot
+from go_toolchain import select_go
+from loopback import service_address
 
 
 BASELINE = '828aab8670b5860368d18edb15e72c824c2c08fb'
@@ -30,8 +33,8 @@ def baseline(work):
     with ZipFile(BytesIO(source)) as archive:
         archive.extractall(work / 'source')
     program = work / ('baseline.exe' if os.name == 'nt' else 'baseline')
-    env = dict(os.environ, GOWORK='off', GOTOOLCHAIN='local', GOENV='off', GOFLAGS='',
-               GOPROXY='off', GONOPROXY='none', GOVCS='*:off', CGO_ENABLED='0')
+    env = os.environ.copy()
+    select_go(ROOT, env)
     subprocess.run(['go', 'build', '-mod=readonly', '-trimpath', '-buildvcs=false', '-o', program, '.'],
                    cwd=work / 'source/accounts', env=env, check=True)
     return program
@@ -40,9 +43,7 @@ def baseline(work):
 def boot(program, profile, config):
     cfg = json.loads(config)
     cfg.update(host=LOOP, tlsIP=LOOP, disableRelay=True, monitorPort=0)
-    with socket.socket() as tcp:
-        tcp.bind((LOOP, 0))
-        cfg['port'] = tcp.getsockname()[1]
+    cfg['port'] = service_address()[1]
     path = profile / 'config/app.json'
     path.parent.mkdir(exist_ok=True)
     settings = json.dumps(cfg).encode()

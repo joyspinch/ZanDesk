@@ -136,6 +136,12 @@ class OfflineTests(unittest.TestCase):
             bundle.assemble(self.matrix)
 
     def test_metadata_and_config(self):
+        path = self.matrix / 'client/status.json'
+        status = json.loads(path.read_bytes())
+        path.write_bytes(bundle.encode(dict(status, go='go1.26.8')))
+        with self.assertRaisesRegex(ValueError, 'toolchain'):
+            bundle.assemble(self.matrix)
+        path.write_bytes(bundle.encode(status))
         self.clients['platforms.lock.json'] = b'{"test":true}'
         write_inputs(self.inputs, self.clients)
         with self.assertRaisesRegex(ValueError, 'toolchain'):

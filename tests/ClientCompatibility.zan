@@ -1,0 +1,103 @@
+using System;
+using System.IO;
+using System.Threading;
+using Zan.Drawing;
+
+// Each process links only one generation of the session code and mock adapters.
+class ClientCompatibility {
+    static void Check(bool ok, string label) {
+        if (!ok) { throw new Exception(label); }
+    }
+    static void Wait(string marker) {
+        for (int i = 0; i < 800 && !File.Exists(marker); i++) { Thread.Sleep(10); }
+        ClientCompatibility.Check(File.Exists(marker), "Missing " + marker);
+    }
+    static void State(DeskSession session, int expected) {
+        for (int i = 0; i < 800 && session.State() != expected; i++) { Thread.Sleep(10); }
+        ClientCompatibility.Check(session.State() == expected, "Missing state " + Convert.ToString(expected));
+    }
+    static void Frame(DeskSession session) {
+        ImageBuffer? image = null;
+        for (int i = 0; i < 600 && image == null; i++) {
+            Thread.Sleep(10);
+            image = session.TakeImage();
+        }
+        ClientCompatibility.Check(image != null && image.Width == 16 && image.Height == 9, "Synthetic frame");
+        if (image != null) { image.Dispose(); }
+        ClientCompatibility.Check(!session.Control() && !session.Key(13), "Expected view only");
+    }
+    static void Host(DeskSession session, bool deny) {
+        session.Start(true, "", "", "", 0, true);
+        for (int i = 0; i < 400 && !session.InviteReady(); i++) { Thread.Sleep(10); }
+        ClientCompatibility.Check(session.InviteReady(), "Local invitation");
+        File.WriteAllText("invite", session.Code() + session.Password());
+        File.WriteAllText("ready", "ok");
+        ClientCompatibility.State(session, 2);
+        ClientCompatibility.Check(Frames.captures == 0 && !session.Control() && !session.ToolsReady(), "Before consent");
+        if (deny) { session.Stop(); return; }
+        session.Approve();
+        ClientCompatibility.Wait("viewed");
+        ClientCompatibility.Check(session.State() == 3 && !session.Control(), "Default grant");
+        session.ToggleControl();
+        ClientCompatibility.Wait("clicked");
+#if ZANDESK_BASELINE
+        session.ToggleControl();
+#else
+        ClientCompatibility.Check(!session.QualityReady(), "Legacy viewer mode");
+        session.TogglePause();
+#endif
+        ClientCompatibility.Wait("revoked");
+        ClientCompatibility.Check(!session.Control(), "Host revoke");
+#if !ZANDESK_BASELINE
+        int count = Frames.captures;
+        Thread.Sleep(1000);
+        ClientCompatibility.Check(session.Paused() && Frames.captures == count, "Capture during pause");
+        session.TogglePause();
+#endif
+        ClientCompatibility.Wait("resumed");
+#if !ZANDESK_BASELINE
+        ClientCompatibility.Check(Frames.captures > count && !session.Paused(), "Missing fresh capture");
+#endif
+        ClientCompatibility.Check(!session.Control() && session.State() == 3, "Expected view-only resume");
+        session.Stop();
+    }
+    static void Viewer(DeskSession session, bool deny) {
+        ClientCompatibility.Wait("ready");
+        string invite = File.ReadAllText("invite");
+        session.Start(false, invite.Substring(0, 8), invite.Substring(8), "127.0.0.1", 0, true);
+        ClientCompatibility.Check(session.Running(), "Local viewer");
+        if (!deny) {
+            ClientCompatibility.State(session, 3);
+            ClientCompatibility.Frame(session);
+            File.WriteAllText("viewed", "ok");
+            for (int i = 0; i < 400 && !session.Control(); i++) { Thread.Sleep(10); }
+            ClientCompatibility.Check(session.Control(), "Missing grant");
+            session.Click(510, 9900, true);
+            for (int i = 0; i < 400 && session.Control(); i++) { Thread.Sleep(10); }
+            ClientCompatibility.Check(!session.Control() && !session.Key(13), "Viewer revoke");
+            session.Click(1, 2, false);
+            ImageBuffer? pending = session.TakeImage();
+            if (pending != null) { pending.Dispose(); }
+            File.WriteAllText("revoked", "ok");
+            ClientCompatibility.Frame(session);
+#if !ZANDESK_BASELINE
+            ClientCompatibility.Check(!session.QualityReady() && session.Quality() == "兼容模式", "Legacy host mode");
+#endif
+            File.WriteAllText("resumed", "ok");
+        }
+        ClientCompatibility.State(session, 0);
+    }
+    static void Main() {
+        DeskSession session = new DeskSession();
+        string role = Environment.GetEnvironmentVariable("ZANDESK_TEST_ROLE");
+        bool deny = File.Exists("deny");
+        try {
+            if (role == "host") { ClientCompatibility.Host(session, deny); }
+            else if (role == "viewer") { ClientCompatibility.Viewer(session, deny); }
+            else { throw new Exception("Missing test role"); }
+            for (int i = 0; i < 300 && session.Running(); i++) { Thread.Sleep(10); }
+            ClientCompatibility.Check(!session.Running() && !session.ToolsReady() && !session.Control(), "Stop cleanup");
+            File.WriteAllText(role + "-pass", "ok");
+        } finally { session.Stop(); }
+    }
+}

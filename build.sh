@@ -64,7 +64,7 @@ case "${1:-desktop}" in
             "$out/InputTest$suffix"
         fi
         compile client/Pairing.zan client/PeerLink.zan client/AssistTools.zan tests/LinkTest.zan -o "$out/LinkTest$suffix"
-        compile -D ZANDESK_LAN_TEST client/Pairing.zan client/PeerLink.zan client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan tests/SessionTest.zan -o "$out/SessionTest$suffix"
+        compile -D ZANDESK_LAN_TEST client/Pairing.zan client/PeerLink.zan client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan tests/SessionAdapters.zan tests/SessionTest.zan -o "$out/SessionTest$suffix"
         compile client/Frames*.zan tests/FramesTest.zan -o "$out/FramesTest$suffix"
         "$out/FramesTest$suffix"
         "$python" -I tests/run.py

@@ -173,12 +173,15 @@ Windows x64 主机使用 `zan-sdk.lock.json` 锁定本地构建输入。首次�
 ```powershell
 python -I tools/zan_sdk.py --llvm "C:\LLVM\bin\LLVM-C.dll" --out build/zan-0.2.22
 python -I tests/release_client.py
+python -I -O tests/client_compatibility.py
 python -I tools/release_client.py --target apple --out build/apple-run-01
 python -I tools/release_client.py --target linux --out build/linux-run-01
 python -I tools/release_client.py --target android --out build/android-run-01
 ```
 
 快照保存在 `build/zan-0.2.22/sdk`，其他位置可通过 `ZANDESK_SDK` 指定。运行库、加速库、标准库和 Apple 链接文件取自锁定的 Git 提交。编译器、GUI 生成器、LLVM、MinGW 与 Zan 包按实际文件哈希校验。准备和构建均要求新输出目录。升级时可使用 `--candidate` 在独立目录生成候选锁，经比对及回归后更新仓库锁。保留旧快照供回退，禁止将私有工具链装入应用包。
+
+`tests/client_compatibility.py` 需要本地 Git 包含 `828aab8` 和当前 HEAD。它用锁定的 SDK 分别编译两个提交的会话代码，配合测试用的合成画面和模拟输入，在 `127.0.0.1` 上交换共享端和查看端角色。请与 `build.sh test` 错开运行，两个测试均占用回环 UDP 47001。此项验证覆盖双方拒绝、同意观看、单独授权键鼠、撤权、恢复观看和结束。新版共享端还会验证暂停期间停止采集。移动端、实际桌面及安装包升级另行验收。
 
 `tools/release_client.py` 从 ZanDesk 的 HEAD 提取源码，使用临时运行库缓存，编译前后校验 SDK。`--target apple` 交叉构建两个 macOS 架构和通用 iPhone/iPad 包，`--target windows` 运行本地回归并生成未加版本资源的 Windows 客户端。`--target all` 为默认选项，依次编译 Windows、Apple、Linux 和 Android 共七个目标。查看 `status.json` 定位失败阶段。全部所选目标通过后在 `artifacts` 生成文件和 `SHA256SUMS`。`DEPENDENCIES.json` 记录快照提供的全部包，可能包含未链接的组件。许可说明随附在同一目录。正式签名和真机验收需单独进行。
 

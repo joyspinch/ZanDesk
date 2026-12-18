@@ -1,0 +1,44 @@
+using System;
+using System.IO;
+using Zan.Drawing;
+
+// Compile without the platform adapters. This test never captures a desktop
+// or sends an input event to the OS.
+public class Frames {
+    public static int captures;
+    public static bool Supported() { return true; }
+#if ZANDESK_BASELINE
+    public static byte[] Capture() {
+#else
+    public void Discard() {}
+    public byte[] Capture(int mode = 0) {
+#endif
+        captures++;
+        File.WriteAllText("captured", "synthetic");
+        return new byte[2300];
+    }
+    public static ImageBuffer Decode(byte[] bytes) {
+        if (bytes.Length != 2300) { return null; }
+        return new ImageBuffer(16, 9);
+    }
+}
+
+public class MouseOutput {
+    public static bool Supported() { return true; }
+    static bool Record(string eventName, bool valid) {
+        string previous = File.Exists("events") ? File.ReadAllText("events") : "";
+        File.WriteAllText("events", previous + (valid ? eventName : "!"));
+        return valid;
+    }
+    public static bool Move(int x, int y) { return MouseOutput.Record("M", x == 9999 && y == 0); }
+    public static bool DoubleClick(int x, int y) { return MouseOutput.Record("D", x == 123 && y == 456); }
+    public static bool Scroll(int x, int y, int steps) { return MouseOutput.Record(steps > 0 ? "U" : "S", x == 10 && y == 20 && (steps == 5 || steps == -1)); }
+    public static bool Drag(int x, int y, int a, int b) { return MouseOutput.Record("G", x == 12 && y == 34 && a == 56 && b == 78); }
+    public static bool Key(int key) { return MouseOutput.Record(key == 13 ? "E" : "C", key == 13 || key == 323); }
+    public static bool TypeText(string text) { return MouseOutput.Record("T", text == "售后 A🙂"); }
+    public static bool Click(int x, int y, bool right) {
+        if (x == 510 && y == 9900 && right) { File.WriteAllText("clicked", "right"); }
+        else { File.WriteAllText("unexpected", "denied"); }
+        return true;
+    }
+}

@@ -117,3 +117,67 @@ def validate(deps, files, lock):
                 if (type(record['files']) is not int or record['files'] <= 0
                         or not re.fullmatch('[0-9a-f]{64}', record['pathsSHA256'])):
                     raise ValueError('invalid compiler input record')
+        evidence = entry.get('linkEvidence')
+        if not evidence or not evidence.get('inputs') or not isinstance(evidence.get('flags'), list):
+            raise ValueError('missing client link evidence')
+        seen = set()
+        for item in evidence['inputs']:
+            location = item.get('location', '')
+            if (not re.fullmatch(r'(?:sdk|source|generated|runtime)/[\w./-]+', location)
+                    or location in seen or not re.fullmatch('[0-9a-f]{64}', item.get('sha256', ''))):
+                raise ValueError('invalid client link evidence')
+            seen.add(location)
+
+
+def _digest_file(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def link_evidence(log, source, sdk):
+    """Extract static inputs and explicit linker libraries from verbose output."""
+    source, sdk = source.resolve(), sdk.resolve()
+    records, flags = [], set()
+    for line in log.read_text(encoding='utf-8', errors='replace').splitlines():
+        if '[link]' not in line:
+            continue
+        for token in re.findall(r'"([^"]+)"|(\S+)', line):
+            token = next(part for part in token if part)
+            token = token.rstrip(',;')
+            if token.startswith(('-l', '-framework', '-Wl,')):
+                flags.add(token)
+                continue
+            path = Path(token)
+            if path.suffix.lower() not in ('.a', '.lib', '.o', '.obj', '.dylib', '.so', '.dll'):
+                continue
+            try:
+                path = path.resolve(strict=True)
+            except FileNotFoundError:
+                continue
+            if path.is_relative_to(sdk):
+                location = 'sdk/' + path.relative_to(sdk).as_posix()
+            elif path.is_relative_to(source):
+                location = 'source/' + path.relative_to(source).as_posix()
+            else:
+                location = 'generated/' + path.name
+            record = dict(location=location, sha256=_digest_file(path))
+            if record not in records:
+                records.append(record)
+    if not records and not flags:
+        raise ValueError('missing verbose linker evidence')
+    return dict(inputs=sorted(records, key=lambda item: (item['location'], item['sha256'])),
+                flags=sorted(flags))
+
+
+def linux_evidence(build):
+    runtime = build / 'rtlinux'
+    names = ('zanc2_zanrt_core.o', 'zanrt_mem.o', 'zanrt_file.o', 'zanrt_decimal.o',
+             'zanrt_io_mt.o', 'zanrt_sync.o', 'zan_inflate.o', 'libzancrash.a',
+             'libzantimer.a', 'libzancrypto.a')
+    records = []
+    for name in ('gui.o', *names):
+        path = build / name if name == 'gui.o' else runtime / name
+        if not path.is_file():
+            raise ValueError('missing Linux static link input: ' + name)
+        records.append(dict(location='runtime/' + name if name != 'gui.o' else 'source/gui.o',
+                            sha256=_digest_file(path)))
+    return dict(inputs=records, flags=['-lpthread', '-lm', '-ldl', 'g++-13'])

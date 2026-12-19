@@ -162,17 +162,24 @@ def run(out, sdk, target):
                 step_env = (mobile_env if step in ANDROID else env).copy()
                 if step in OUTPUTS:
                     step_env['ZANDESK_DEPS_FILE'] = f'build/{step}.deps'
-                subprocess.run([bash, 'build.sh', step], cwd=source, env=step_env, check=True)
+                    step_env['ZANDESK_VERBOSE'] = '1'
+                log = temp / (step + '.log')
+                with log.open('w', encoding='utf-8') as output:
+                    subprocess.run([bash, 'build.sh', step], cwd=source, env=step_env,
+                                   stdout=output, stderr=subprocess.STDOUT, check=True)
                 if step in OUTPUTS:
                     report['step'] = 'compiler-inputs-' + step
                     inputs = client_inventory.compiler_inputs(source / step_env['ZANDESK_DEPS_FILE'], source, sdk)
                     outputs[OUTPUTS[step]] = dict(compilerInputs=inputs)
+                    if step != 'linux-objects':
+                        outputs[OUTPUTS[step]]['linkEvidence'] = client_inventory.link_evidence(log, source, sdk)
             build = source / 'build'
             if 'linux-objects' in steps:
                 report['step'] = 'link-linux'
                 subprocess.run(['wsl.exe', '-d', 'Ubuntu', '--exec', 'python3', '-I',
                                 'tools/linux_client.py', 'link'], cwd=source, check=True, timeout=300)
                 shutil.copyfile(build / 'rtlinux/zan-runtime.sha256', stage / 'zan-runtime.sha256')
+                outputs['ZanDesk']['linkEvidence'] = client_inventory.linux_evidence(build)
             if 'android' in steps:
                 report['step'] = 'check-android'
                 android_client.check_apks(build, mobile_env, platforms['android'],

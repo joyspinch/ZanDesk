@@ -12,7 +12,11 @@ fi
 mkdir -p "$out"
 suffix=
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) suffix=.exe;; esac
-compile() { "$compiler" --auto-stdlib "${flags[@]}" "$@"; }
+compile() {
+    local verbose=()
+    if [[ -n ${ZANDESK_VERBOSE:-} ]]; then verbose=(--verbose); fi
+    "$compiler" --auto-stdlib "${flags[@]}" "${verbose[@]}" "$@"
+}
 client() {
     local deps=()
     if [[ -n ${ZANDESK_DEPS_FILE:-} ]]; then deps=(--emit-deps "$ZANDESK_DEPS_FILE"); fi

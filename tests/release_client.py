@@ -229,6 +229,46 @@ class ClientReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'native payload'):
                 inventory.inspect(path, 'ZanDesk-x64.apk', apk.read_bytes(), lock)
 
+    def test_link_evidence_is_relative_and_pins_hashes(self):
+        log = self.root / 'link.log'
+        sdk = self.root / 'sdk'
+        source = self.root / 'source'
+        for path in (sdk / 'build/lib.a', source / 'build.o', self.root / 'generated.a'):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(path.name.encode())
+        log.write_text('[link] clang -o app '
+                       f'{sdk}/build/lib.a {source}/build.o {self.root}/generated.a '
+                       '-lSystem -Wl,-dead_strip\n', encoding='utf8')
+        record = inventory.link_evidence(log, source, sdk)
+        self.assertEqual([item['location'] for item in record['inputs']],
+                         ['generated/generated.a', 'sdk/build/lib.a', 'source/build.o'])
+        self.assertEqual(record['flags'], ['-Wl,-dead_strip', '-lSystem'])
+        bad = self.root / 'bad.log'
+        bad.write_text('[link] clang -o app missing.a\n', encoding='utf8')
+        with self.assertRaisesRegex(ValueError, 'missing verbose'):
+            inventory.link_evidence(bad, source, sdk)
+
+    def test_link_evidence_validation(self):
+        name = 'ZanDesk.exe'
+        deps = {'reader': {'version': '19.1.5', 'sha256': 'a' * 64},
+                'availablePackages': [{'name': 'Example'}],
+                'buildOutputs': {name: {'native': {
+                    'member': '', 'format': 'COFF-x86-64', 'sha256': 'b' * 64,
+                    'neededLibraries': ['x']},
+                    'compilerInputs': {'groups': {'application': {'files': 1, 'pathsSHA256': 'c' * 64},
+                                                  'stdlib': {'files': 1, 'pathsSHA256': 'd' * 64}},
+                                       'packages': {'Example': {'files': 1, 'pathsSHA256': 'e' * 64}}},
+                    'linkEvidence': {'inputs': [{'location': 'sdk/build/lib.a', 'sha256': 'f' * 64}],
+                                     'flags': []}}}}
+        lock = {'reader': deps['reader'],
+                'neededLibraries': {'windows': ['x']}}
+        with patch.object(inventory, 'native', return_value=b'native'):
+            deps['buildOutputs'][name]['native']['sha256'] = sha256(b'native').hexdigest()
+            inventory.validate(deps, {name: b'native'}, lock)
+            deps['buildOutputs'][name]['linkEvidence']['inputs'][0]['location'] = 'D:/absolute.a'
+            with self.assertRaisesRegex(ValueError, 'invalid client link evidence'):
+                inventory.validate(deps, {name: b'native'}, lock)
+
     def test_linux_link_inputs(self):
         lines = ['# zan-runtime-v1 x86_64-unknown-linux-gnu cpu=x86-64 features=']
         for name in linux_client.OBJECTS:

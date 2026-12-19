@@ -165,6 +165,8 @@ class OfflineTests(unittest.TestCase):
             deps['buildOutputs'][name] = dict(
                 native=dict(member=member, format=fmt, sha256=bundle.digest(binary), neededLibraries=['test']),
                 compilerInputs=dict(groups=dict(application=group, stdlib=group), packages=dict(Example=group)))
+            deps['buildOutputs'][name]['linkEvidence'] = dict(
+                inputs=[dict(location='sdk/build/lib.a', sha256='f' * 64)], flags=[])
 
         def assemble():
             self.clients[bundle.DEPS] = bundle.encode(deps)

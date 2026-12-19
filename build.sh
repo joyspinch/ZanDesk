@@ -5,13 +5,14 @@ compiler=${ZANC:-zanc2}
 python=${PYTHON:-python3}
 out=${OUT_DIR:-build/release}
 flags=(--publish -Oz --strip)
-if [[ ${1:-desktop} == test || ${1:-desktop} == test-tabs ]]; then
-    out=build/test
-    flags=(-O0)
-fi
-mkdir -p "$out"
 suffix=
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) suffix=.exe;; esac
+if [[ ${1:-desktop} == test || ${1:-desktop} == test-tabs || ${1:-desktop} == test-accounts ]]; then
+    out=build/test
+    flags=(-O0)
+    if [[ -n "$suffix" ]]; then flags+=(--icon icons/ZanDesk.ico); fi
+fi
+mkdir -p "$out"
 compile() {
     "$compiler" --auto-stdlib "${flags[@]}" "$@"
 }
@@ -33,11 +34,9 @@ server() {
 case "${1:-desktop}" in
     server|accounts) server ;;
     test-accounts)
-        out=build/test
-        mkdir -p "$out"
         server
         (cd accounts && go test ./...)
-        "$compiler" --auto-stdlib -O0 client/Pairing.zan client/DeviceStore.zan client/DeviceRequest.zan tests/DeviceTest.zan -o "$out/DeviceTest$suffix"
+        compile client/Pairing.zan client/DeviceStore.zan client/DeviceRequest.zan tests/DeviceTest.zan -o "$out/DeviceTest$suffix"
         "$python" -E tests/devices.py "$out/DeviceTest$suffix" "$out/ZanDeskServer$suffix" ;;
     desktop)
         if [[ -n "$suffix" ]]; then client --subsystem windows --icon icons/ZanDesk.ico -o "$out/ZanDesk.exe"

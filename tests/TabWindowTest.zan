@@ -139,6 +139,14 @@ public partial class DeskDesktop {
     }
 
     public static void Main() {
+        try { DeskDesktop.RunTabTest(); }
+        catch (Exception error) {
+            Console.WriteLine("FAIL tab window test: " + error.Message);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void RunTabTest() {
         App app = App.CreateOffscreen("ZanDesk tabs", 1000, 668);
         DeskDesktop desktop = new DeskDesktop();
         try {

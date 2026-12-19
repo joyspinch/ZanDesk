@@ -315,6 +315,16 @@ class ClientReleaseTests(unittest.TestCase):
         log.write_bytes(b'PASS DeviceTest')
         self.assertEqual(release_client.compiler_warnings(log), {})
 
+    def test_windows_warning_regressions_stop_only_affected_steps(self):
+        for step in ('test-accounts', 'test', 'desktop'):
+            release_client.check_windows_warnings(step, {})
+            release_client.check_windows_warnings(step, {'W2111': 1})
+            for code in ('K0004', 'S0203', 'W2216'):
+                with self.subTest(step=step, code=code), self.assertRaisesRegex(ValueError, step + '.*' + code):
+                    release_client.check_windows_warnings(step, {code: 1})
+        for step in ('ios', 'macos-arm64', 'android', 'linux-objects'):
+            release_client.check_windows_warnings(step, {'W2216': 1, 'S0203': 2, 'K0004': 1})
+
     def test_sdk_native_tool_versions(self):
         expected = {'ld.lld.exe': '20.1.8', 'llvm-ar.exe': '20.1.8'}
         args = self.sdk, self.lock, expected

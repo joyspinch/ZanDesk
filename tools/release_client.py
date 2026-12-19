@@ -93,6 +93,13 @@ def compiler_warnings(log):
     return dict(Counter(code.decode('ascii') for code in codes))
 
 
+def check_windows_warnings(step, counts):
+    if step in TARGETS['windows']:
+        regressions = {'K0004', 'S0203', 'W2216'}.intersection(counts)
+        if regressions:
+            raise ValueError(f'{step} compiler warnings: ' + ', '.join(sorted(regressions)))
+
+
 def windows_resources(exe, temp, env):
     # Only run a freshly compiled, verified local build. Offline packaging never executes inputs.
     with TemporaryDirectory(dir=temp) as folder:
@@ -214,6 +221,7 @@ def run(out, sdk, target):
                 finally:
                     if log.is_file():
                         report.setdefault('zanWarnings', {})[step] = compiler_warnings(log)
+                check_windows_warnings(step, report['zanWarnings'][step])
                 if step == 'test':
                     report['windowsOffscreenTabs'] = json.loads((source / 'build/test/tab-modules.json').read_bytes())
                 if step in OUTPUTS:

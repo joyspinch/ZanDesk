@@ -34,13 +34,13 @@ public class FramesTest {
         using (ImageBuffer input = new ImageBuffer(31, 27)) {
             input.Clear(0xFF2040DC);
             input.FillRect(0, 0, 31, 8, 0xFFE03020);
-            byte[] jpeg = Frames.Encode(input);
+            byte[]? jpeg = Frames.Encode(input);
             if (jpeg == null) {
                 FramesTest.Check(false, "small JPEG encodes");
                 return;
             }
             FramesTest.Check(jpeg.Length <= 200000, "small JPEG fits budget");
-            ImageBuffer result = Frames.Decode(jpeg);
+            ImageBuffer? result = Frames.Decode(jpeg);
             if (result == null) {
                 FramesTest.Check(false, "small JPEG decodes");
                 return;
@@ -57,9 +57,13 @@ public class FramesTest {
     private static void CheckFit(int width, int height, int expectedWidth, int expectedHeight, int mode = 0) {
         using (ImageBuffer input = new ImageBuffer(width, height)) {
             input.Clear(0xFF4080C0);
-            byte[] jpeg = Frames.Encode(input, mode);
-            FramesTest.Check(jpeg != null && jpeg.Length <= 200000, "scaled JPEG encodes");
-            ImageBuffer result = Frames.Decode(jpeg);
+            byte[]? jpeg = Frames.Encode(input, mode);
+            if (jpeg == null) {
+                FramesTest.Check(false, "scaled JPEG encodes");
+                return;
+            }
+            FramesTest.Check(jpeg.Length <= 200000, "scaled JPEG fits budget");
+            ImageBuffer? result = Frames.Decode(jpeg);
             if (result == null) {
                 FramesTest.Check(false, "scaled JPEG decodes");
                 return;
@@ -84,13 +88,13 @@ public class FramesTest {
             byte[] unbounded = input.ToJpegBytes(75);
             FramesTest.Check(unbounded != null && unbounded.Length > 200000, "noisy source exceeds budget at initial quality");
             FramesTest.Check(Frames.Decode(unbounded) == null, "oversize JPEG rejected");
-            byte[] jpeg = Frames.Encode(input);
+            byte[]? jpeg = Frames.Encode(input);
             if (jpeg == null) {
                 FramesTest.Check(false, "noisy source encodes after retries");
                 return;
             }
             FramesTest.Check(jpeg.Length <= 200000, "noisy source fits budget after retries");
-            ImageBuffer result = Frames.Decode(jpeg);
+            ImageBuffer? result = Frames.Decode(jpeg);
             if (result == null) {
                 FramesTest.Check(false, "budgeted frame decodes");
                 return;
@@ -147,7 +151,7 @@ public class FramesTest {
     private static void CheckChange(byte[] jpeg, int pos, byte value, string label) {
         byte original = jpeg[pos];
         jpeg[pos] = value;
-        ImageBuffer result = Frames.Decode(jpeg);
+        ImageBuffer? result = Frames.Decode(jpeg);
         jpeg[pos] = original;
         if (result != null) {
             result.Dispose();

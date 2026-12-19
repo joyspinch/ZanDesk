@@ -139,6 +139,16 @@ def check_remap(work, during_proof=False, host_first=False):
             stop(client)
 
 
+def check_link_failure(work):
+    (work / 'config').mkdir()
+    (work / 'config/app.json').write_text('{"port":0}')
+    result = subprocess.run([build / ('LinkTest' + ext)], cwd=work, timeout=5, stdout=subprocess.PIPE)
+    if (result.returncode != 1 or b'FAIL link test: Config port' not in result.stdout
+            or (work / 'paired').exists() or (work / 'passed').exists()):
+        raise RuntimeError('LinkTest did not report a failed configuration check')
+    print('PASS invalid port fails before pairing')
+
+
 def run(work, tabs_only=False):
     cfg = json.loads((root / 'config/server.json').read_text())
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -191,6 +201,8 @@ if __name__ == '__main__':
         sys.exit(0)
     if sys.argv[1:]:
         raise ValueError('unexpected test arguments')
+    with tempfile.TemporaryDirectory() as folder:
+        check_link_failure(Path(folder))
     with tempfile.TemporaryDirectory() as folder:
         run(Path(folder))
     # The test build redirects LAN discovery to loopback. No directory or external network.

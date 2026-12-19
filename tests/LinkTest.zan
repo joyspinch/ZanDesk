@@ -100,6 +100,14 @@ class LinkTest {
     }
 
     static void Main() {
+        try { LinkTest.Run(); }
+        catch (Exception error) {
+            Console.WriteLine("FAIL link test: " + error.Message);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void Run() {
         int port = JsonDoc.ParseScoped<int>(File.ReadAllText("config/app.json"), LinkTest.Port);
         LinkTest.Check(port > 0 && port <= 65535, "Config port");
         LinkTest.Check(!Pairing.Digits("1234abcd", 8) && !Pairing.Digits("12345", 6), "Invalid credentials");

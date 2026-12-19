@@ -85,10 +85,7 @@ class SessionTest {
         SessionTest.Check(!File.Exists("captured") && !host.Control() && !guest.Control(), "No capture before approval");
         host.Approve();
         SessionTest.WaitState(guest, 3);
-        ImageBuffer image = null;
-        for (int i = 0; i < 200 && image == null; i++) { image = guest.TakeImage(); Thread.Sleep(10); }
-        SessionTest.Check(image != null && image.Width == 16, "Relayed frame");
-        image.Dispose();
+        SessionTest.WaitFrame(guest, "Relayed frame");
         SessionTest.Check(host.Relayed() && guest.Relayed() && !guest.Control(), "Encrypted fallback, view only");
         if (File.Exists("test-outage")) {
             host.ToggleControl();
@@ -106,11 +103,11 @@ class SessionTest {
         Console.WriteLine("PASS fallback, approval, synthetic image, file negotiation, shutdown");
     }
 
-    static void WaitFrame(DeskSession peer) {
+    static void WaitFrame(DeskSession peer, string reason = "Missing foreground frame") {
         ImageBuffer? image = null;
         for (int i = 0; i < 200 && image == null; i++) { image = peer.TakeImage(); Thread.Sleep(10); }
-        SessionTest.Check(image != null && image.Width == 16, "Missing foreground frame");
-        if (image != null) { image.Dispose(); }
+        if (image == null) { throw new Exception(reason); }
+        using (image) { SessionTest.Check(image.Width == 16 && image.Height == 9, reason); }
     }
 
     static void MultiDevice() {
@@ -182,6 +179,14 @@ class SessionTest {
     }
 
     static void Main() {
+        try { SessionTest.Run(); }
+        catch (Exception error) {
+            Console.WriteLine("FAIL session test: " + error.Message);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void Run() {
         if (File.Exists("tabs")) { SessionTest.MultiDevice(); return; }
         for (int k = 65; k <= 90; k++) {
             int expected = AssistTools.ValidKey(k + 256) ? k + 256 : 0;
@@ -253,10 +258,7 @@ class SessionTest {
             SessionTest.Check(guest.TakeAssistedDevice(out address) == "" && address == "", "History before approval");
             host.Approve();
             SessionTest.WaitState(guest, 3);
-            ImageBuffer image = null;
-            for (int i = 0; i < 200 && image == null; i++) { image = guest.TakeImage(); Thread.Sleep(10); }
-            SessionTest.Check(image != null && image.Width == 16, "Image missing");
-            image.Dispose();
+            SessionTest.WaitFrame(guest, "Image missing");
             string assisted = "";
             for (int i = 0; i < 150 && assisted == ""; i++) { assisted = guest.TakeAssistedDevice(out address); Thread.Sleep(10); }
             SessionTest.Check(assisted == "0000000100234567", "Approved device ID");
@@ -267,8 +269,9 @@ class SessionTest {
             if (local && File.Exists("manual")) {
                 int before = Frames.captures;
                 Thread.Sleep(2000);
-                ImageBuffer duplicate = guest.TakeImage();
-                SessionTest.Check(duplicate == null && Frames.captures - before <= 5 && Frames.captures > before, "Static image throttling");
+                ImageBuffer? duplicate = guest.TakeImage();
+                if (duplicate != null) { duplicate.Dispose(); throw new Exception("Duplicate static image"); }
+                SessionTest.Check(Frames.captures - before <= 5 && Frames.captures > before, "Static image throttling");
                 Console.WriteLine("PASS static desktop, two seconds, captures: " + Convert.ToString(Frames.captures - before) + ", duplicate images: 0");
             }
             SessionTest.Check(DeskSession.FrameInterval(2, 12000, false, 0, true) == 33 &&

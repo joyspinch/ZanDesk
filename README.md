@@ -231,6 +231,10 @@ python -I tools/release_client.py --target android --out build/android-run-01
 
 `--target linux` 要求项目和输出目录可通过 WSL 的 `Ubuntu` 发行版访问。使用 Ubuntu 24.04 x64、Python 3、g++-13、binutils、Xvfb、xauth 和 x11-utils。`platforms.lock.json` 记录链接工具和开发库版本，可用 `wsl -d Ubuntu --exec python3 -I tools/linux_client.py versions` 比对。脚本使用快照中的源码预编译运行库，核对参与链接的文件摘要，在 Ubuntu 上动态链接和精简二进制，再使用临时用户目录、回环地址和独立虚拟屏幕检查窗口启动。`artifacts/ZanDesk` 是未压缩的 Linux 程序，复制到 Linux 后需保留可执行权限。
 
+用 `wsl -d Ubuntu --exec /usr/bin/python3 -I tools/linux_client.py verify-tools` 单独复核 `clientInventory.linkEvidence.linux.tools`。构建在链接前和隔离开窗后各核验一遍。检查范围包括 GCC 驱动及其选择的链接器、`collect2`、LTO 辅助文件、`strip`、`readelf`、Python、`dpkg-query`、Xvfb 及开窗检查工具。`files` 保存相对 `/usr` 的实际路径与 SHA-256，`owners` 和 `packages` 记录 Ubuntu 软件包归属与安装版本，`versions` 记录工具版本输出与 GCC 目标架构。工具选择记录无法证明所有辅助文件都在本次链接中执行过。
+
+工具或软件包升级后，先复核实际文件、版本和路径变化，再更新平台锁并重跑构建。客户端 `DEPENDENCIES.json` 的 `buildOutputs.ZanDesk.linkEvidence.tools` 随包保存。合包与离线恢复复核记录和平台锁的一致性，不调用本机 Linux 工具。早期预览继续使用各自提交中的核验范围。
+
 使用 `wsl -d Ubuntu --exec python3 -I tools/linux_client.py review-notices build/linux-review-01` 在本地生成复核材料。每次指定一个新目录。工具对照当前平台锁，重新核对 Linux 链接输入、启动映射、Ubuntu 软件包归属和版权声明，记录链接器实际提取的系统归档成员。`notices/index.json` 关联文件、软件包版本和声明摘要，`notices/<SHA256>.txt` 保存去重的原文，含声明中直接指向 `/usr/share/common-licenses/` 的许可文本。某份声明引用的全部许可未必都适用于当前程序。材料不随预览分发，仍需人工确认实际分发义务。
 
 `--target android` 使用 Android Platform 35 修订版 2、Build Tools 36.1.0、Pillow 12.1.0 和 `JAVA_HOME` 下的 Eclipse Adoptium JDK 25.0.1+8-LTS（Windows x64）。通过 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指定 SDK，另需相邻 `../zan-lang` 仓库中的锁定提交，可用 `ZANDESK_ZAN_REPO` 指定其他路径。脚本按 `platforms.lock.json` 校验 SDK、JDK 关键文件和版本元数据，核对锁定提交中两个架构的链接库和应用壳。构建结束再次检查工具链，在 `status.json` 的 `androidInputs` 保存项目输入摘要。离线合包按构建提交重新比对这些记录，早期预览继续使用当时的规则。

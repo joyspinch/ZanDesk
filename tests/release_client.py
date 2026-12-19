@@ -1,9 +1,11 @@
 """Test SDK drift and release isolation without requiring a real Zan installation."""
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 import struct
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,6 +17,7 @@ import release_client
 import zan_sdk
 import android_client
 import linux_client
+import lld_trace
 import package_windows
 import client_inventory as inventory
 
@@ -141,6 +144,7 @@ class ClientReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'empty'):
             release_client.notices(self.sdk, self.lock, self.root, '1' * 40)
         with patch.dict('os.environ', {'ZAN_RUNTIME_OBJ': 'unlocked', 'ZANC': 'unlocked',
+                                       'LLD_REPRODUCE': 'unlocked', 'LLD_IN_TEST': 'unlocked',
                                        'ZANDESK_DEPS_FILE': 'unlocked', 'ZANDESK_VERBOSE': 'unlocked',
                                        'LLVM_ROOT': 'unlocked', 'ZAN_RUNTIME_CACHE_DIR': 'unlocked'}):
             env = release_client.environment(self.sdk, self.root)
@@ -312,6 +316,63 @@ class ClientReleaseTests(unittest.TestCase):
             deps['buildOutputs'][name]['linkEvidence']['inputs'][0]['location'] = 'D:/absolute.a'
             with self.assertRaisesRegex(ValueError, 'invalid client link evidence'):
                 inventory.validate(deps, {name: b'native'}, lock)
+
+    def test_lld_private_capture(self):
+        path = self.root / 'link.tar'
+        def write(names):
+            with tarfile.open(path, 'w') as tar:
+                for name in names:
+                    item = tarfile.TarInfo(name)
+                    data = b'-o result\nD/build/lib.a\n-L D/build\n' if name.endswith('.txt') else b'archive'
+                    item.size = len(data)
+                    tar.addfile(item, BytesIO(data))
+        names = ['link/response.txt', 'link/D/build/lib.a']
+        write(names)
+        files, args = lld_trace.inputs(path)
+        self.assertEqual(files, {'lib.a': b'archive'})
+        self.assertEqual(args, ['-o', 'result', 'lib.a', '-L.'])
+        with patch.object(lld_trace.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'command drift'):
+                lld_trace.replay(path, self.sdk, 'apple', '0' * 64, bytes)
+            run.assert_not_called()
+        for extra in ('link/else/LIB.a', 'link/../obj.o', 'link/C:/x\\bad.o', '/absolute.o'):
+            write(names + [extra])
+            with self.assertRaisesRegex(ValueError, 'unexpected LLD'):
+                lld_trace.inputs(path)
+
+    def test_lld_member_formats(self):
+        files = {'lib.a': b'archive', 'unused.a': b'archive', 'obj.o': b'obj'}
+        for system, text in (('windows', 'ld.lld: Reading obj.o\nld.lld: Loaded lib.a(a.o) for f'),
+                             ('apple', '_f forced load of lib.a(a.o)'),
+                             ('android', 'obj.o\nlib.a(a.o)')):
+            self.assertEqual(lld_trace.members(system, files, text), {'lib.a': ['a.o'], 'unused.a': []})
+            for bad in ('', text.replace('lib.a', 'other.a'), text.replace('a.o', '../a.o')):
+                with self.assertRaises(ValueError):
+                    lld_trace.members(system, files, bad)
+
+    def test_lld_program_and_library_binding(self):
+        files = {'lib.a': b'archive', 'libandroid.so': b'stub'}
+        explicit = dict(inputs=[dict(location='generated/lib.a', sha256=sha256(b'archive').hexdigest(),
+                                     members=['used.o', 'unused.o'])], flags=['-landroid'])
+        selected = {'lib.a': ['used.o']}
+        args = (self.root, self.sdk, 'android', dict(commandSHA256='0' * 64), explicit)
+        with patch.object(lld_trace, 'replay', return_value=(b'program', files, selected)):
+            trace = lld_trace.evidence(*args, b'program', bytes)
+            self.assertEqual(trace['resolvedLibraries']['-landroid']['file'], 'libandroid.so')
+            name = 'ZanDesk.apk'
+            expected = dict(inputs=['generated/lib.a'], flags=explicit['flags'],
+                            lldReplay={name: dict(traceSHA256=lld_trace.digest(trace))})
+            inventory.validate_links(name, dict(explicit, trace=trace), expected)
+            with self.assertRaisesRegex(ValueError, 'trace drift'):
+                inventory.validate_links(name, explicit, expected)
+            with self.assertRaisesRegex(ValueError, 'differs from native'):
+                lld_trace.evidence(*args, b'changed', bytes)
+            files['libandroid.a'] = b'ambiguous'
+            with self.assertRaisesRegex(ValueError, 'ambiguous'):
+                lld_trace.evidence(*args, b'program', bytes)
+            files['lib.a'] = b'changed'
+            with self.assertRaisesRegex(ValueError, 'explicit input'):
+                lld_trace.evidence(*args, b'program', bytes)
 
     def test_apple_stub_inventory_per_platform(self):
         log = self.root / 'apple.log'

@@ -193,7 +193,9 @@ python -I tools/release_client.py --target android --out build/android-run-01
 
 - `compilerInputs` 来自同次编译的 `--emit-deps`。记录编译器载入的 Zan 包、标准库等各组文件数和相对路径清单的 SHA-256。绝对路径和原始清单仅存于临时目录。编译器及链接器可能裁剪未用代码。
 - `native` 来自 `llvm-readobj --needed-libs`。它记录原生程序的格式、SHA-256 和直接导入的动态库。Mac、iOS 和 Android 检查归档内的程序或 `libmain.so`，Windows 记录加版本和签名前的原始程序，便携包另复查最终 EXE 导入表。
-- `linkEvidence` 记录可复核的对象、归档、动态库和 Apple `.tbd` 接口文件的相对位置与 SHA-256。`members` 由锁定 SDK 的 `llvm-ar t` 按归档顺序列出，保留同名成员。`flags` 单列库参数。Apple、Android 和 Windows 从 `--verbose` 输出取得显式输入，按库名搜索的具体文件及实际提取的归档成员仍待核实。
+- `linkEvidence` 记录可复核的对象、归档、动态库和 Apple `.tbd` 接口文件的相对位置与 SHA-256。`members` 由锁定 SDK 的 `llvm-ar t` 按归档顺序列出，保留同名成员。`flags` 单列库参数。
+- Windows、Apple 和 Android 使用 `LLD_REPRODUCE` 在临时目录收集原始链接输入。脚本将文件名和参数规范化，对照 `lldReplay` 中的 `commandSHA256` 后，用 SDK 内的 LLD 分别带 `/verbose`、`-why_load` 和 `--trace` 重新链接。重放程序须与出包的原生程序逐字节相同，Windows 两者各自归零 COFF 时间戳后再比较。临时对象、响应文件和重放程序均不随包分发。
+- `trace.resolvedLibraries` 记录按库名匹配到的唯一文件及摘要，`archiveSHA256` 和 `extractedMembers` 分别记录归档摘要及重放时提取的成员。构建和合包按目标复核 `traceSHA256`。更新 SDK、链接参数或代码导致清单变化时，需核对实际差异后再更新锁文件。
 - Linux 在生成程序的同一次链接中向 GNU ld 传递两次 `--trace`。`trace.systemFiles` 记录打开的系统文件及摘要，路径以 `system/` 代替解析符号链接后的 `/usr/lib/`。`trace.extractedMembers` 记录从每份归档提取的成员，空数组表示没有提取成员。发布构建和离线合包都按平台锁复核。链接器仍可能裁剪已提取成员中的未用代码。运行时直接依赖另见 `native`。
 - `THIRD-PARTY-NOTICES.txt` 随清单提供 SDK 和包许可，`additionalNotices` 索引快照内检测到的额外许可及声明文件。仍需单独核实运行时按需加载的库、嵌入资源及源文件内的声明。
 

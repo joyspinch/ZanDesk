@@ -9,6 +9,7 @@ import subprocess
 from zipfile import ZipFile
 
 import linux_client
+import lld_trace
 
 
 # The reader examines only the native payload. Never load or run a library to inspect it.
@@ -147,12 +148,17 @@ def validate_links(name, evidence, expected):
         required = sorted(required + expected['stubs'][platform])
     if locations != sorted(set(locations)) or locations != required:
         raise ValueError('client link input drift for ' + name)
-    if 'trace' in expected:
-        if evidence.get('trace') != expected['trace']:
+    if 'trace' in expected or 'lldReplay' in expected:
+        trace = evidence.get('trace')
+        if 'lldReplay' in expected:
+            if lld_trace.digest(trace) != expected['lldReplay'][name]['traceSHA256']:
+                raise ValueError('LLD link trace drift for ' + name)
+        elif trace != expected['trace']:
             raise ValueError('client link trace drift for ' + name)
-        selected = evidence['trace']['extractedMembers']
+        selected = trace['extractedMembers']
         for item in evidence['inputs']:
-            if 'members' in item and not set(selected[item['location']]).issubset(item['members']):
+            key = Path(item['location']).name if 'lldReplay' in expected else item['location']
+            if 'members' in item and not set(selected[key]).issubset(item['members']):
                 raise ValueError('extracted member missing from archive for ' + name)
 
 

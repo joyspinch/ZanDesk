@@ -17,6 +17,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_client
 import client_inventory
+import lld_trace
 from go_toolchain import select_go
 from zan_sdk import ROOT, LOCK, encoded, files, is_notice, verify
 
@@ -41,8 +42,8 @@ def snapshot(dest, revision):
 
 
 def environment(sdk, temp):
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('ZAN_', 'LLVM_'))
-           and k.upper() not in ('ZANDESK_DEPS_FILE', 'ZANDESK_VERBOSE')}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('ZAN_', 'LLVM_', 'LLD_'))
+           and k.upper() not in ('ZANDESK_DEPS_FILE', 'ZANDESK_VERBOSE', 'LIB', 'LINK', '_LINK_')}
     env.update(ZANC=(sdk / 'build/zanc2.exe').as_posix(), PYTHON=Path(sys.executable).as_posix(),
                ZAN_RUNTIME_SRC=str(sdk / 'src/runtime'), ZAN_ACCEL_SRC=str(sdk / 'src/accel'),
                ZAN_STDLIB_DIR=str(sdk / 'stdlib'), ZAN_TOOLCHAIN_DIR=str(sdk / 'toolchain'),
@@ -164,6 +165,10 @@ def run(out, sdk, target):
                 if step in OUTPUTS:
                     step_env['ZANDESK_DEPS_FILE'] = f'build/{step}.deps'
                     step_env['ZANDESK_VERBOSE'] = '1'
+                    if step != 'linux-objects':
+                        capture = temp / step / 'link.tar'
+                        capture.parent.mkdir()
+                        step_env['LLD_REPRODUCE'] = capture.as_posix()
                 log = temp / (step + '.log')
                 with log.open('w', encoding='utf-8') as output:
                     subprocess.run([bash, 'build.sh', step], cwd=source, env=step_env,
@@ -177,7 +182,13 @@ def run(out, sdk, target):
                         name = OUTPUTS[step]
                         evidence = client_inventory.link_evidence(log, source, sdk)
                         system = client_inventory.BINARIES[name][0]
-                        client_inventory.validate_links(name, evidence, inventory['linkEvidence'][system])
+                        expected = inventory['linkEvidence'][system]
+                        report['step'] = 'replay-' + step
+                        binary = client_inventory.native(name, (source / 'build' / name).read_bytes())
+                        evidence['trace'] = lld_trace.evidence(
+                            capture, sdk, system, expected['lldReplay'][name], evidence, binary,
+                            windows_client if system == 'windows' else bytes)
+                        client_inventory.validate_links(name, evidence, expected)
                         outputs[name]['linkEvidence'] = evidence
             build = source / 'build'
             if 'linux-objects' in steps:

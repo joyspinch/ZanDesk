@@ -20,6 +20,16 @@
   "clientInventory": {
     "linkEvidence": {
       "android": {
+        "lldReplay": {
+          "ZanDesk-x64.apk": {
+            "commandSHA256": "4bc14eb008c6e73def5a81124afb86b26ee3fc6eaa517270de68f463d6a8c208",
+            "traceSHA256": "a619e2c56338eef8c3f796de6845830cca8542dd7ff74d3439ee4c58c9ff6c3c"
+          },
+          "ZanDesk.apk": {
+            "commandSHA256": "067eb9d6a4edeb752859a7e2172f09ec1f6ce44d62388fba42d0c63415bbcd3c",
+            "traceSHA256": "80872de0017727404a6c1c18cf537121cac71b2b5ece75a2ed18a3b753fe5f68"
+          }
+        },
         "inputs": [
           "generated/libzancrypto.a", "toolchain/android_native_app_glue.o", "toolchain/crtbegin_so.o",
           "toolchain/crtend_so.o", "toolchain/libEGL.so", "toolchain/libGLESv2.so", "toolchain/libaaudio.so",
@@ -29,6 +39,20 @@
         "flags": ["-landroid"]
       },
       "apple": {
+        "lldReplay": {
+          "ZanDesk-macos-arm64.zip": {
+            "commandSHA256": "6dcd0b89fc33e636e7fc011e20ede812f0a36fe7b2f3377c3761f8266e5d1cf4",
+            "traceSHA256": "94b0c7c5dabb286ef1e6f18b9f320bf25052f26cf62168cc5740b88653d84f34"
+          },
+          "ZanDesk-macos-x64.zip": {
+            "commandSHA256": "e8933b848dd7acc99148f944589bf69a9d0ffe94d25526cd778bd1c4c3a1d540",
+            "traceSHA256": "43e83586e4c6f291ec6cdaced3f139ccf3cc359a6ee7e21fd08a1f90b762f67b"
+          },
+          "ZanDesk.ipa": {
+            "commandSHA256": "741a27c0b84ea756dc3b043f137c05e9f94a004241312736abc1ca46eeadba05",
+            "traceSHA256": "61303580f87c7a763329142fc45d82f849c124936e99e2cc78cd767c9c482958"
+          }
+        },
         "inputs": ["generated/libzancrypto.a"],
         "stubs": {
           "macos": ["sdk/toolchain/macos/libSystem.tbd", "sdk/toolchain/macos/libc++abi.tbd"],
@@ -95,6 +119,12 @@
         }
       },
       "windows": {
+        "lldReplay": {
+          "ZanDesk.exe": {
+            "commandSHA256": "ccebf6600b253112ded17f68d4453fc8cfd69c41ee2e0dea1807a8ee31b19b9b",
+            "traceSHA256": "0346d4f6fb16a901571960d50a12ef1bfbd054e35d8f056c742fa9d13927e6a1"
+          }
+        },
         "inputs": ["generated/libzancrypto.a", "sdk/build/mingw/lib/crt2.o", "sdk/build/mingw/lib/crtbegin.o", "sdk/build/mingw/lib/crtend.o"],
         "flags": [
           "-ladvapi32", "-lbcrypt", "-ldwmapi", "-lgcc", "-lgcc_eh", "-lgdi32", "-limm32", "-liphlpapi",

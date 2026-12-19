@@ -20,6 +20,11 @@ import linux_client
 import lld_trace
 import package_windows
 import client_inventory as inventory
+import client_payload as payload
+
+
+def tagged(value, tag=b'\xff\xff\xff\xffSNAZ'):
+    return struct.pack('<I', len(value)) + tag + value.encode() + b'\0'
 
 
 def sample_pe(timestamp, pe=160):
@@ -57,6 +62,96 @@ class ClientReleaseTests(unittest.TestCase):
         for pe in (120, 160):
             for stamp in (0, 1, 0x12345678, 0xffffffff):
                 self.assertEqual(release_client.windows_client(sample_pe(stamp, pe)), sample_pe(0, pe))
+
+    def test_library_literals_require_complete_tagged_names(self):
+        names = ['libxcb.so.1', 'dwrite.dll', 'libGL.dylib', '/usr/lib/libobjc.A.dylib',
+                 '/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics']
+        ignored = ['failed to load old.dll', 'C:\\user\\file.dll', '../local.so', '/tmp/local.so',
+                   '/System/Library/Frameworks/A.framework/B', 'lib.so.fake']
+        binary = b'untagged.dll\0' + tagged('resource.dll')
+        binary += b''.join(tagged(n, b'SNA\xda') for n in names * 2 + ignored)
+        binary += tagged('truncated.dll', b'SNA\xda')[:-1]
+        self.assertEqual(payload.library_literals(binary), sorted(names))
+
+    def test_payload_sources_aliases_and_startup(self):
+        source = {path: path.encode() for path in payload.EMBEDS.values()}
+        source['build.sh'] = ' '.join(f'--embed {p}={n}' for n, p in payload.EMBEDS.items()).encode()
+        gui = {'icons/tabler.json': 'a' * 64, 'skins/base.css': 'b' * 64}
+        binary = b''.join(map(tagged, [*payload.EMBEDS, *gui]))
+        startup = dict(libraries={'system/libc.so.6': 'c' * 64})
+        lock = dict(guiSources=gui, libraryLiterals={'ZanDesk': []}, linuxXvfbStartup=startup)
+        result = payload.evidence('ZanDesk', binary, binary, source, lock, startup)
+        self.assertEqual(len(result['embedded']), 7)
+        self.assertTrue(all(r['licenseReview'] == 'pending' for r in result['embedded'].values()))
+        for bad in (binary[:-1], binary + tagged('extra'), binary + tagged('desk-logo.png'),
+                    binary + tagged('../outside'), binary + tagged('extra.dll', b'SNA\xda')):
+            with self.assertRaises(ValueError):
+                payload.evidence('ZanDesk', bad, bad, source, lock, startup)
+        with self.assertRaisesRegex(ValueError, 'startup'):
+            payload.evidence('ZanDesk', binary, binary, source, lock, {'libraries': {}})
+        with self.assertRaisesRegex(ValueError, 'Zan.Gui'):
+            payload.embedded(binary, source, {'skins/../skin.css': 'a' * 64})
+        with self.assertRaisesRegex(ValueError, 'arguments'):
+            payload.embedded(binary, {**source, 'build.sh': source['build.sh'] + b' --embed source=alias'}, gui)
+        inputs = dict(files=1, pathsSHA256='1' * 64)
+        entry = dict(native=dict(member='', format='elf64-x86-64', sha256=payload.digest(binary),
+                                 neededLibraries=[]), payload=result,
+                     compilerInputs=dict(groups=dict(application=inputs, stdlib=inputs), packages=dict(Gui=inputs)))
+        deps = dict(reader={}, buildOutputs={'ZanDesk': entry}, availablePackages=[dict(name='Gui')])
+        policy = dict(reader={}, neededLibraries={'linux': []}, payload=lock)
+        inventory.validate(deps, {'ZanDesk': binary}, policy, source)
+        with self.assertRaisesRegex(ValueError, 'payload'):
+            inventory.validate(deps, {'ZanDesk': binary}, policy, {**source, 'VERSION': b'changed'})
+        result['embedded']['icons/tabler.json']['licenseReview'] = 'approved'
+        with self.assertRaisesRegex(ValueError, 'payload'):
+            inventory.validate(deps, {'ZanDesk': binary}, policy, source)
+
+    def test_icon_images_and_bounds(self):
+        image = b'example-image'
+        ico = struct.pack('<HHH8xII', 0, 1, 1, len(image), 22) + image
+        self.assertEqual(payload.windows_icons(image, ico), {'0': payload.digest(image)})
+        for data, invalid in ((b'', ico), (image * 2, ico), (image, ico[:12]), (image, ico[:-1]),
+                              (image, ico + b'extra'), (image, ico[:18] + bytes(4) + image)):
+            with self.assertRaises(ValueError):
+                payload.windows_icons(data, invalid)
+        for name in ('../outside.png', '/private.png', 'C:/icons/icon.png', 'res/icon.png'):
+            buf = BytesIO()
+            with ZipFile(buf, 'w') as archive:
+                archive.writestr(name, image)
+            with self.subTest(name=name):
+                if name.startswith('res/'):
+                    result = payload.icons('ZanDesk.apk', buf.getvalue(), {'icons/ZanDesk.png': image})
+                    self.assertEqual(result['imagesSHA256'][name], payload.digest(image))
+                else:
+                    with self.assertRaises(ValueError):
+                        payload.icons('ZanDesk.apk', buf.getvalue(), {})
+
+    def test_linux_mapped_files_must_match_child_and_system(self):
+        root = self.root.resolve()
+        folder = root / 'lib'
+        folder.mkdir()
+        app, lib, other = root / 'app', folder / 'example.so.1', root / 'foreign.so'
+        for path in (app, lib, other):
+            path.write_bytes(b'fixture')
+
+        def mapping(path, change=0):
+            return f'1-2 r-xp 0000 08:01 {path.stat().st_ino + change} {path}'
+
+        with patch.object(linux_client.os, 'major', create=True, return_value=8), \
+                patch.object(linux_client.os, 'minor', create=True, return_value=1):
+            valid = [mapping(app), mapping(lib), '1-2 r-xp 0000 00:00 0 [vdso]']
+            self.assertEqual(linux_client.mapped_libraries(valid, app, folder),
+                             {lib: payload.digest(b'fixture')})
+            for lines in (valid[1:], valid[:1], valid + [mapping(other)], valid + [mapping(lib, 1)]):
+                with self.assertRaises(ValueError):
+                    linux_client.mapped_libraries(lines, app, folder)
+
+    def test_payload_tool_versions(self):
+        tools = dict(python=sys.version.split()[0], zlib=payload.zlib.ZLIB_RUNTIME_VERSION)
+        payload.check_tools(dict(tools=tools), False)
+        for name in tools:
+            with self.assertRaisesRegex(ValueError, 'version'):
+                payload.check_tools(dict(tools={**tools, name: 'changed'}), False)
 
     def test_windows_rejects_invalid_or_finalized_programs(self):
         data = sample_pe(77)

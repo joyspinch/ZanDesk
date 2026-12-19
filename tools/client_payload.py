@@ -1,0 +1,147 @@
+"""Evidence from the shipped client and verified inputs, without loading any code."""
+from hashlib import sha256
+from io import BytesIO
+import re
+import struct
+import sys
+from zipfile import ZipFile
+import zlib
+
+import lld_trace
+
+
+EMBEDS = {
+    'desk-version.txt': 'VERSION', 'client-defaults.json': 'config/app.json',
+    'desk-window.html': 'client/DeskWindow.html', 'assistance.svg': 'client/assistance.svg',
+    'desk-logo.png': 'icons/ZanDesk.png',
+}
+SOURCE_FILES = {*EMBEDS.values(), 'icons/ZanDesk.icns', 'icons/ZanDesk.ico', 'build.sh'}
+GUI = 'packages/Zan.Gui/'
+LIBRARY = re.compile(rb'(?:/System/Library/Frameworks/(\w+)\.framework/\1|'
+                     rb'(?:/usr/lib/)?[\w][\w.+-]*\.(?:dll|dylib|so(?:\.\d+)*))', re.I)
+
+
+def check_tools(lock, mobile):
+    versions = dict(python=sys.version.split()[0], zlib=zlib.ZLIB_RUNTIME_VERSION)
+    if mobile:
+        from PIL import __version__ as pillow
+        versions['pillow'] = pillow
+    if any(lock['tools'][key] != value for key, value in versions.items()):
+        raise ValueError('client packaging tool version drift')
+
+
+def digest(data):
+    if not data:
+        raise ValueError('empty client resource')
+    return sha256(data).hexdigest()
+
+
+def gui_sources(sdk):
+    root = sdk / GUI
+    paths = {'icons/tabler.json': 'src/Zan/Gui/icons/tabler.json'}
+    for file in (root / 'skins').rglob('*.css'):
+        relative = file.relative_to(root).as_posix()
+        paths[relative] = relative
+    return {alias: digest((root / path).read_bytes()) for alias, path in paths.items()}
+
+
+def tagged_strings(binary, tag):
+    # Zan 0.2.22 stores a little-endian byte length before the tag. Ignore
+    # unrelated instruction bytes, diagnostic text and ordinary import tables.
+    for match in re.finditer(re.escape(tag), binary):
+        if match.start() < 4:
+            continue
+        length, = struct.unpack_from('<I', binary, match.start() - 4)
+        end = match.end() + length
+        if length and end < len(binary) and binary[end] == 0:
+            yield binary[match.end():end]
+
+
+def library_literals(binary):
+    return sorted({value.decode('ascii') for value in tagged_strings(binary, b'SNA\xda')
+                   if LIBRARY.fullmatch(value)})
+
+
+def embedded(binary, source, gui):
+    specs = re.findall(r'--embed\s+(\S+)', source['build.sh'].decode())
+    if sorted(specs) != sorted(f'{path}={alias}' for alias, path in EMBEDS.items()):
+        raise ValueError('changed client embed arguments')
+    records = {alias: dict(source=path, sourceSHA256=digest(source[path]), licenseReview='pending')
+               for alias, path in EMBEDS.items()}
+    for alias, checksum in gui.items():
+        if alias == 'icons/tabler.json':
+            path = 'src/Zan/Gui/' + alias
+        elif re.fullmatch(r'skins/(?:base|[\w-]+/skin)\.css', alias):
+            path = alias
+        else:
+            raise ValueError('unexpected Zan.Gui resource')
+        records[alias] = dict(source='sdk/' + GUI + path, sourceSHA256=checksum,
+                              licenseReview='pending', packageNotice=GUI + 'LICENSE')
+    # Compare the whole multiset. Resources may be compressed or filtered, so
+    # sourceSHA256 intentionally describes the input file before compilation.
+    aliases = tagged_strings(binary, b'\xff\xff\xff\xffSNAZ')
+    if sorted(aliases) != sorted(alias.encode() for alias in records):
+        raise ValueError('missing, extra or duplicate embedded resource')
+    return records
+
+
+def windows_icons(binary, ico):
+    if len(ico) < 6:
+        raise ValueError('short ICO')
+    reserved, kind, count = struct.unpack_from('<HHH', ico)
+    offset = 6 + 16 * count
+    if (reserved, kind) != (0, 1) or not 1 <= count <= 256 or offset > len(ico):
+        raise ValueError('invalid ICO directory')
+    images = {}
+    for index in range(count):
+        size, start = struct.unpack_from('<II', ico, 6 + index * 16 + 8)
+        if start != offset or not size or start + size > len(ico):
+            raise ValueError('invalid ICO image bounds')
+        offset += size
+        image = ico[start:offset]
+        if binary.count(image) != 1:
+            raise ValueError('missing or duplicate Windows icon image')
+        images[str(index)] = digest(image)
+    if offset != len(ico):
+        raise ValueError('unexpected ICO data')
+    return images
+
+
+def icons(name, data, source):
+    if name == 'ZanDesk.exe':
+        path = 'icons/ZanDesk.ico'
+        images = windows_icons(data, source[path])
+    elif name == 'ZanDesk':
+        return None
+    else:
+        path = 'icons/ZanDesk.icns' if name.endswith('.zip') else 'icons/ZanDesk.png'
+        images = {}
+        with ZipFile(BytesIO(data)) as archive:
+            for item in archive.infolist():
+                if not item.filename.lower().endswith(('.png', '.icns')):
+                    continue
+                key = item.filename
+                if (not re.fullmatch(r'(?:[\w-][\w.+-]*/)*[\w-][\w.@~+-]*', key) or key in images
+                        or item.file_size > 4 * 1024 * 1024 or len(images) >= 32):
+                    raise ValueError('invalid packaged icon')
+                images[key] = digest(archive.read(item))
+        if not images or (path.endswith('.icns') and list(images.values()) != [digest(source[path])]):
+            raise ValueError('missing or changed packaged icons')
+    return dict(source=path, sourceSHA256=digest(source[path]), imagesSHA256=images, licenseReview='pending')
+
+
+def evidence(name, binary, data, source, lock, startup=None):
+    candidates = library_literals(binary)
+    if candidates != lock['libraryLiterals'][name]:
+        raise ValueError('client library literal drift for ' + name)
+    result = dict(libraryLiterals=candidates, embedded=embedded(binary, source, lock['guiSources']),
+                  icons=icons(name, data, source))
+    if result['icons']:
+        kind = name.rsplit('.', 1)[-1]
+        if lld_trace.digest(result['icons']) != lock['iconSHA256'][kind]:
+            raise ValueError('client icon drift for ' + name)
+    if name == 'ZanDesk':
+        if not startup or startup != lock['linuxXvfbStartup']:
+            raise ValueError('Linux startup evidence mismatch')
+        result['linuxXvfbStartup'] = startup
+    return result

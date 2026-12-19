@@ -18,6 +18,244 @@
     }
   },
   "clientInventory": {
+    "payload": {
+      "guiSources": {
+        "icons/tabler.json": "9125342370d28f786736d768a247528e8abc4905068ac25f87b8a0bc38285ff8",
+        "skins/base.css": "fee23c66aa2b728c9b2f6892a6fb668f9dedc157e5cca99c0e976bbe6d0a491d",
+        "skins/frosted/skin.css": "d8a606026efc9464cd22e23bc3205c59cc59df8eba721f94b76dcb3d6041e60f",
+        "skins/jilan/skin.css": "150afbbd133e109e6207125a2067552b4b5d86105f838c93d971d739fac55988",
+        "skins/liquid/skin.css": "a8bd600f30eb1405f49b7a41c1f6ed85691b3cb548434f07fb371cec7f6b673e",
+        "skins/obsidian/skin.css": "5d576e1e80089c98b94f3b8ef4a0f65760299becf36c468fc7e3fbd6820fc0d2",
+        "skins/porcelain/skin.css": "94b8372915156d77d1fac2d883b6c7dff0917fceafa4a3eb558991b511c0925b",
+        "skins/qijin/skin.css": "9c08d0ea60bfef28aedf7ed31fdc382ea322267fd871d0e2c3b231ef55a920de",
+        "skins/shanmo/skin.css": "cb9951918dfb6fcc9baead9ff1724baed4908a7b803492ad55e1bf6376648496",
+        "skins/slate/skin.css": "e3f1ab11ed30e9d6b4dfd14e7b8e85bf7fd81b22221a85057709858143cf402e",
+        "skins/songyan/skin.css": "5cc6ec1d7fc710a26850c28fa502846a03ce663aa80f66e7873321a3831420a6",
+        "skins/xingwu/skin.css": "86cab1275ba48d9daddc573b9549e0fb46e5a6e894ba2b92f4ad14d651959cf3",
+        "skins/yueteng/skin.css": "00cfeafef0eb7e16358f0f309bb938f5f55f415f489cc9de00254b15331f6aed",
+        "skins/zhusha/skin.css": "16505f256cd74f035e032ea84e29f22cce1534a19d71098c5b9eb6a267bb3130"
+      },
+      "iconSHA256": {
+        "apk": "72fb894b9926ab63407031c984c9de4c60c3325f22e3cf44c63648aee9ae0c45",
+        "exe": "22c1dc73760bbbf9e1068935ebb14824c20fdddd554d2a145cc045406b6caa56",
+        "ipa": "5de7d4efbd7dde64e90e1d2b6f504c690026c428fcb2693428ff11f2f4b433d2",
+        "zip": "676eeae2ecc221f60200ef3013a2ff7c780042ec3779926e85dfa32a1e6ac89c"
+      },
+      "libraryLiterals": {
+        "ZanDesk": [
+          "libEGL.so",
+          "libEGL.so.1",
+          "libGL.so",
+          "libGL.so.1",
+          "libGLESv2.so",
+          "libGLESv2.so.2",
+          "libGLESv3.so",
+          "libX11.so",
+          "libX11.so.6",
+          "libXext.so",
+          "libXext.so.6",
+          "libXrandr.so",
+          "libXrandr.so.2",
+          "libXtst.so.6",
+          "libc.so.6",
+          "libdbus-1.so",
+          "libdbus-1.so.3",
+          "libwayland-client.so",
+          "libwayland-client.so.0",
+          "libwayland-cursor.so.0",
+          "libwayland-egl.so",
+          "libwayland-egl.so.1",
+          "libxcb-randr.so.0",
+          "libxcb.so.1",
+          "libxkbcommon.so.0"
+        ],
+        "ZanDesk-macos-arm64.zip": [
+          "/System/Library/Frameworks/AppKit.framework/AppKit",
+          "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+          "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+          "/System/Library/Frameworks/CoreText.framework/CoreText",
+          "/System/Library/Frameworks/IOSurface.framework/IOSurface",
+          "/System/Library/Frameworks/Metal.framework/Metal",
+          "/System/Library/Frameworks/OpenGL.framework/OpenGL",
+          "/usr/lib/libobjc.A.dylib",
+          "libGL.dylib"
+        ],
+        "ZanDesk-macos-x64.zip": [
+          "/System/Library/Frameworks/AppKit.framework/AppKit",
+          "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+          "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+          "/System/Library/Frameworks/CoreText.framework/CoreText",
+          "/System/Library/Frameworks/IOSurface.framework/IOSurface",
+          "/System/Library/Frameworks/OpenGL.framework/OpenGL",
+          "/usr/lib/libobjc.A.dylib",
+          "libGL.dylib"
+        ],
+        "ZanDesk-x64.apk": [
+          "libEGL.so",
+          "libEGL.so.1",
+          "libGLESv2.so",
+          "libGLESv2.so.2",
+          "libGLESv3.so",
+          "libandroid.so",
+          "libxcb-randr.so.0",
+          "libxcb.so.1"
+        ],
+        "ZanDesk.apk": [
+          "libEGL.so",
+          "libEGL.so.1",
+          "libGLESv2.so",
+          "libGLESv2.so.2",
+          "libGLESv3.so",
+          "libandroid.so",
+          "libxcb-randr.so.0",
+          "libxcb.so.1"
+        ],
+        "ZanDesk.exe": [
+          "Shcore.dll",
+          "crypt32.dll",
+          "d3d12.dll",
+          "d3dcompiler_47.dll",
+          "dwmapi.dll",
+          "dwrite.dll",
+          "dxgi.dll",
+          "kernel32.dll",
+          "opengl32.dll",
+          "uiautomationcore.dll",
+          "user32.dll",
+          "winmm.dll"
+        ],
+        "ZanDesk.ipa": [
+          "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+          "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+          "/System/Library/Frameworks/Foundation.framework/Foundation",
+          "/System/Library/Frameworks/IOSurface.framework/IOSurface",
+          "/System/Library/Frameworks/Metal.framework/Metal",
+          "/System/Library/Frameworks/OpenGLES.framework/OpenGLES",
+          "/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
+          "/System/Library/Frameworks/UIKit.framework/UIKit",
+          "/usr/lib/libSystem.B.dylib",
+          "/usr/lib/libobjc.A.dylib"
+        ]
+      },
+      "linuxXvfbStartup": {
+        "libraries": {
+          "system/x86_64-linux-gnu/ld-linux-x86-64.so.2": {
+            "package": "libc6:amd64",
+            "sha256": "5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f"
+          },
+          "system/x86_64-linux-gnu/libX11.so.6.4.0": {
+            "package": "libx11-6:amd64",
+            "sha256": "edd2ddf6e00a81c40b8645f7dbb6d6603c6a0a78d583bdbe7491d8a84de6e3b6"
+          },
+          "system/x86_64-linux-gnu/libXau.so.6.0.0": {
+            "package": "libxau6:amd64",
+            "sha256": "8040da3f8516c1acfe39f04ff022480cdb273705ba5e7a4ca70bbdb1527cd67a"
+          },
+          "system/x86_64-linux-gnu/libXdmcp.so.6.0.0": {
+            "package": "libxdmcp6:amd64",
+            "sha256": "667d97d6da16016400ab10de9f83ef4ab209ceb6adf68ff9650225ec13e723b0"
+          },
+          "system/x86_64-linux-gnu/libXext.so.6.4.0": {
+            "package": "libxext6:amd64",
+            "sha256": "2907e6a996465de5b32a0dd10534d4416b87f1dee5670aaa7b19301a1fc93f44"
+          },
+          "system/x86_64-linux-gnu/libXrandr.so.2.2.0": {
+            "package": "libxrandr2:amd64",
+            "sha256": "bc6120a734d52e7f5e3611334e9f3cff0b3ce1b129bb20b6412ce8f0f62c049d"
+          },
+          "system/x86_64-linux-gnu/libXrender.so.1.3.0": {
+            "package": "libxrender1:amd64",
+            "sha256": "5cabe611491af463891e31f1fe339aa9d596ab67a742ad43fcc9b4badb202af8"
+          },
+          "system/x86_64-linux-gnu/libbsd.so.0.12.1": {
+            "package": "libbsd0:amd64",
+            "sha256": "e86cd4f0019f42c2ba5e60602e0edc8694d2948377d98c3654d0f6bddb5254bb"
+          },
+          "system/x86_64-linux-gnu/libc.so.6": {
+            "package": "libc6:amd64",
+            "sha256": "755a371e86cc9f564ab54f66140747700fb0a103f698f659f2060f707897e09a"
+          },
+          "system/x86_64-linux-gnu/libgcc_s.so.1": {
+            "package": "libgcc-s1:amd64",
+            "sha256": "d93224d2b0dab4247598be683adca02f5cf00586f99c187579cd7e92058fb7cb"
+          },
+          "system/x86_64-linux-gnu/libm.so.6": {
+            "package": "libc6:amd64",
+            "sha256": "5dcc4d25466e29ca390ed6fabb371c69b65dff6fa4e91c34561057a020d6994a"
+          },
+          "system/x86_64-linux-gnu/libmd.so.0.1.0": {
+            "package": "libmd0:amd64",
+            "sha256": "423e18586b6ea740f4465afd64f7a9a4cb7264ed979c8e7256f9085af5345fef"
+          },
+          "system/x86_64-linux-gnu/libxcb.so.1.1.0": {
+            "package": "libxcb1:amd64",
+            "sha256": "7958a0136b121bdc4c708968569ad152a9ed208ab026e2537b1005dde64ca440"
+          }
+        },
+        "packages": {
+          "libbsd0:amd64": {
+            "copyright": "libbsd0/copyright",
+            "copyrightSHA256": "978426553ab7b9cfb4503d98e578a77b8c3142c099100aa9791fd21be5a95f97",
+            "version": "0.12.1-1build1.1"
+          },
+          "libc6:amd64": {
+            "copyright": "libc6/copyright",
+            "copyrightSHA256": "d3c95b56fa33e28b57860580f0baf4e4f4de2a268a2b80f1d031a5191bade265",
+            "version": "2.39-0ubuntu8.12"
+          },
+          "libgcc-s1:amd64": {
+            "copyright": "gcc-14-base/copyright",
+            "copyrightSHA256": "20390f8a6f3b1e4d7cb45dd8652dabb259bbef688cbad839bcdb0b9ba7252f79",
+            "version": "14.2.0-4ubuntu2~24.04.1"
+          },
+          "libmd0:amd64": {
+            "copyright": "libmd0/copyright",
+            "copyrightSHA256": "4365ef6255ad553fce69dd4bc0e093472c5d0e41b8ea493a545cc926ce171aa6",
+            "version": "1.1.0-2build1.1"
+          },
+          "libx11-6:amd64": {
+            "copyright": "libx11-6/copyright",
+            "copyrightSHA256": "0b380a7fd5b2228f26e9585e56f14812efd3350f3df307507d2bc055dfd8de3e",
+            "version": "2:1.8.7-1ubuntu0.1"
+          },
+          "libxau6:amd64": {
+            "copyright": "libxau6/copyright",
+            "copyrightSHA256": "118dd263a7b91c8f21c489f949bf13281dff9e766deea92b829dac4dce66601a",
+            "version": "1:1.0.9-1build6"
+          },
+          "libxcb1:amd64": {
+            "copyright": "libxcb1/copyright",
+            "copyrightSHA256": "4f7cb9db6bf6542f5417e3d674c780d3a5fd12291a54d63054fb576ee0cfae80",
+            "version": "1.15-1ubuntu2"
+          },
+          "libxdmcp6:amd64": {
+            "copyright": "libxdmcp6/copyright",
+            "copyrightSHA256": "1bcbb50f8603fe8b86d330bfa460b772ea04fbd3c70e4499f0768b5340b9fd6e",
+            "version": "1:1.1.3-0ubuntu6"
+          },
+          "libxext6:amd64": {
+            "copyright": "libxext6/copyright",
+            "copyrightSHA256": "bc57e445ca1d9fe082c8d54189dd411ff26caa8552c9c63d44ea06a982f32124",
+            "version": "2:1.3.4-1build2"
+          },
+          "libxrandr2:amd64": {
+            "copyright": "libxrandr2/copyright",
+            "copyrightSHA256": "6d8e6239cfe9dd25bbeef06dcf0610d802ebbdc8968db87cf5adf00ff98927d4",
+            "version": "2:1.5.2-2build1"
+          },
+          "libxrender1:amd64": {
+            "copyright": "libxrender1/copyright",
+            "copyrightSHA256": "ed2a78123a5076b4f11da38cb1ffb85b5cb9fdc26b5746c517b1d7e7a9029704",
+            "version": "1:0.9.10-1.1ubuntu0.1"
+          }
+        }
+      },
+      "tools": {
+        "pillow": "12.1.0",
+        "python": "3.11.9",
+        "zlib": "1.3.1"
+      }
+    },
     "linkEvidence": {
       "android": {
         "lldReplay": {

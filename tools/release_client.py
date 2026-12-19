@@ -17,6 +17,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_client
 import client_inventory
+import client_payload
 import lld_trace
 from go_toolchain import select_go
 from zan_sdk import ROOT, LOCK, encoded, files, is_notice, verify
@@ -149,8 +150,14 @@ def run(out, sdk, target):
                 report['step'] = 'go-toolchain'
                 report['go'] = select_go(source, env)
             platforms = json.loads((source / 'platforms.lock.json').read_bytes())
-            report['step'] = 'verify-reader'
             inventory = platforms['clientInventory']
+            report['step'] = 'verify-payload-inputs'
+            policy = inventory['payload']
+            client_payload.check_tools(policy, 'ios' in steps or 'android' in steps)
+            if client_payload.gui_sources(sdk) != policy['guiSources']:
+                raise ValueError('Zan.Gui embedded resources changed')
+            resources = {key: (source / key).read_bytes() for key in client_payload.SOURCE_FILES}
+            report['step'] = 'verify-reader'
             reader = client_inventory.reader(inventory['reader'])
             report['reader'] = inventory['reader']
             outputs = {}
@@ -225,10 +232,16 @@ def run(out, sdk, target):
                 else:
                     path.rename(stage / name)
                 report['step'] = 'inspect-' + step
-                outputs[name]['native'] = client_inventory.inspect(reader, name, (stage / name).read_bytes(), inventory)
+                data = (stage / name).read_bytes()
+                outputs[name]['native'] = client_inventory.inspect(reader, name, data, inventory)
+                report['step'] = 'payload-' + step
+                startup = json.loads((build / 'linux-startup.json').read_bytes()) if name == 'ZanDesk' else None
+                outputs[name]['payload'] = client_payload.evidence(
+                    name, client_inventory.native(name, data), data, resources, policy, startup)
             report['step'] = 'notices'
             metadata = notices(sdk, lock, stage, revision, reader=inventory['reader'], outputs=outputs)
-            client_inventory.validate(metadata, {name: (stage / name).read_bytes() for name in outputs}, inventory)
+            client_inventory.validate(metadata, {name: (stage / name).read_bytes() for name in outputs},
+                                      inventory, resources)
             report['inventorySHA256'] = sha256((stage / 'DEPENDENCIES.json').read_bytes()).hexdigest()
             report['step'] = 'recheck-sdk'
             if client_inventory.reader(inventory['reader']) != reader:

@@ -69,6 +69,66 @@ def link_trace(text, system_root=Path('/usr/lib')):
     return dict(systemFiles=system, extractedMembers=extracted)
 
 
+def mapped_libraries(lines, program, root=Path('/usr/lib')):
+    """Consider only file-backed executable mappings of the test child."""
+    libraries = {}
+    found = False
+    for line in lines:
+        fields = line.split(None, 5)
+        if len(fields) < 5:
+            raise ValueError('invalid Linux mapping')
+        if 'x' not in fields[1] or fields[4] == '0':
+            continue
+        if len(fields) != 6 or not Path(fields[5]).is_absolute():
+            raise ValueError('missing mapped file')
+        path = Path(fields[5]).resolve(strict=True)
+        meta = path.stat()
+        device = tuple(int(x, 16) for x in fields[3].split(':'))
+        if (not path.is_file() or int(fields[4]) != meta.st_ino
+                or device != (os.major(meta.st_dev), os.minor(meta.st_dev))):
+            raise ValueError('mapped file changed')
+        if path == program:
+            found = True
+            continue
+        if not path.is_relative_to(root) or not re.fullmatch(r'[\w.+-]+\.so(?:\.\d+)*', path.name):
+            raise ValueError('unexpected executable mapping')
+        libraries[path] = sha256(path.read_bytes()).hexdigest()
+    if not found or not libraries:
+        raise ValueError('incomplete startup mappings')
+    return libraries
+
+
+def package_records(libraries):
+    """Bind observed system files to Ubuntu package versions and notice files."""
+    def query(*args):
+        return subprocess.check_output(['dpkg-query', *args], encoding='ascii', timeout=15).splitlines()
+
+    records = {}
+    for line in query('-S', *sorted(libraries)):
+        package, _, filename = line.partition(': ')
+        path = Path(filename)
+        if path not in libraries or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*:amd64', package):
+            raise ValueError('ambiguous startup library ownership')
+        key = 'system/' + path.relative_to('/usr/lib').as_posix()
+        if key in records:
+            raise ValueError('duplicate startup library ownership')
+        records[key] = dict(package=package, sha256=libraries[path])
+    packages = {item['package'] for item in records.values()}
+    versions = dict(line.split('=', 1) for line in query(
+        '-W', '-f=${Package}:${Architecture}=${Version}\n', *sorted(packages)))
+    if len(records) != len(libraries) or set(versions) != packages:
+        raise ValueError('incomplete startup package records')
+    notices = {}
+    root = Path('/usr/share/doc')
+    for package, version in versions.items():
+        notice = (root / package.split(':')[0] / 'copyright').resolve(strict=True)
+        if not notice.is_relative_to(root) or not notice.is_file() or not notice.stat().st_size:
+            raise ValueError('missing startup package notice')
+        notices[package] = dict(version=version, copyright=notice.relative_to(root).as_posix(),
+                                copyrightSHA256=sha256(notice.read_bytes()).hexdigest())
+    return dict(libraries=records, packages=notices)
+
+
 def smoke():
     # Only invoked inside xvfb-run. Never inherit the WSLg desktop or user profile.
     with subprocess.Popen(['./ZanDesk'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
@@ -80,6 +140,10 @@ def smoke():
                 if b'"ZanDesk"' in tree:
                     time.sleep(.5)
                     if process.poll() is None:
+                        maps = Path(f'/proc/{process.pid}/maps').read_text().splitlines()
+                        libraries = mapped_libraries(maps, Path('ZanDesk').resolve(strict=True))
+                        startup = package_records(libraries)
+                        Path('startup.json').write_text(json.dumps(startup, sort_keys=True), encoding='utf-8')
                         print('PASS Linux Xvfb window on isolated display')
                         return
                 time.sleep(.15)
@@ -118,13 +182,21 @@ def link(build):
         dynamic = subprocess.check_output(['readelf', '-d', 'ZanDesk'], cwd=base, env=env)
         if b'[libc.so.6]' not in dynamic or b'RPATH' in dynamic or b'RUNPATH' in dynamic:
             raise ValueError('expected dynamically linked system libc')
-        (base / 'config').mkdir()
-        (base / 'config/app.json').write_text('{"host":"127.0.0.1","port":8765}')
-        subprocess.run(['xvfb-run', '-a', '-s', '-screen 0 1280x960x24 -nolisten tcp',
-                        sys.executable, '-I', Path(__file__).resolve(), 'smoke'],
-                       cwd=base, env=env, check=True, timeout=30)
+        startup = isolated_startup(base, env)
+        if startup != platforms['clientInventory']['payload']['linuxXvfbStartup']:
+            raise ValueError('Linux startup libraries or notices changed')
+        shutil.copyfile(base / 'startup.json', build / 'linux-startup.json')
         (build / 'linux-link.json').write_text(json.dumps(actual, sort_keys=True), encoding='utf-8')
         shutil.copyfile(base / 'ZanDesk', build / 'ZanDesk')
+
+
+def isolated_startup(base, env):
+    (base / 'config').mkdir()
+    (base / 'config/app.json').write_text('{"host":"127.0.0.1","port":8765}')
+    subprocess.run(['xvfb-run', '-a', '-s', '-screen 0 1280x960x24 -nolisten tcp',
+                    sys.executable, '-I', Path(__file__).resolve(), 'smoke'],
+                   cwd=base, env=env, check=True, timeout=30)
+    return json.loads((base / 'startup.json').read_bytes())
 
 
 if __name__ == '__main__':

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from zipfile import ZipFile
 
+import client_payload
 import linux_client
 import lld_trace
 
@@ -99,7 +100,7 @@ def compiler_inputs(manifest, source, sdk):
     return dict(groups=summary(groups), packages=summary(packages))
 
 
-def validate(deps, files, lock):
+def validate(deps, files, lock, source=None):
     """Recheck the per-output evidence during packaging, without requiring LLVM."""
     records = deps.get('buildOutputs', {})
     if deps.get('reader') != lock['reader'] or set(records) != set(files):
@@ -108,7 +109,8 @@ def validate(deps, files, lock):
     for name, data in files.items():
         system, fmt, member = BINARIES[name]
         entry = records[name]
-        if entry['native'] != dict(member=member, format=fmt, sha256=sha256(native(name, data)).hexdigest(),
+        binary = native(name, data)
+        if entry['native'] != dict(member=member, format=fmt, sha256=sha256(binary).hexdigest(),
                                    neededLibraries=lock['neededLibraries'][system]):
             raise ValueError('client native inventory mismatch for ' + name)
         inputs = entry['compilerInputs']
@@ -124,6 +126,11 @@ def validate(deps, files, lock):
         # Older snapshots lack the link policy. Only the Git lock selects this mode.
         if 'linkEvidence' in lock:
             validate_links(name, entry.get('linkEvidence'), lock['linkEvidence'][system])
+        if 'payload' in lock:
+            policy = lock['payload']
+            if (not source or entry.get('payload') != client_payload.evidence(
+                    name, binary, data, source, policy, policy['linuxXvfbStartup'])):
+                raise ValueError('client payload inventory mismatch for ' + name)
 
 
 def validate_links(name, evidence, expected):

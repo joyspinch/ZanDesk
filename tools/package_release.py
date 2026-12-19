@@ -15,6 +15,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED, ZIP_STORED
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import client_inventory
+import client_payload
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,7 +84,7 @@ def checked_zip(data, names):
 def source_files(revision):
     require(re.fullmatch('[0-9a-f]{40}', revision), 'expected full Git revision')
     names = {'config/app.json', 'config/server.json', 'README.md', 'VERSION', '.go-version',
-             'zan-sdk.lock.json', 'platforms.lock.json', 'accounts/go.sum'}
+             'zan-sdk.lock.json', 'platforms.lock.json', 'accounts/go.sum', *client_payload.SOURCE_FILES}
     data = subprocess.check_output(['git', '-c', 'core.autocrlf=false', 'archive', '--format=zip',
                                     revision, '--', *sorted(names)], cwd=ROOT)
     with ZipFile(BytesIO(data)) as z:
@@ -198,7 +199,9 @@ def assemble(matrix):
     if 'clientInventory' in platforms:
         inventory = platforms['clientInventory']
         require(client.get('reader') == inventory['reader'], 'client reader mismatch')
-        client_inventory.validate(deps, {name: files[name] for name in client_inventory.BINARIES}, inventory)
+        if 'payload' in inventory:
+            client_payload.check_tools(inventory['payload'], False)
+        client_inventory.validate(deps, {name: files[name] for name in client_inventory.BINARIES}, inventory, source)
         if 'linkEvidence' in inventory:
             require(client.get('inventorySHA256') == digest(files[DEPS]), 'client inventory checksum mismatch')
     meta['inputSHA256'] = {k: digest(v) for k, v in {**files, **servers}.items()}

@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import release_client
 import zan_sdk
 import android_client
+import android_notices
 import linux_client
 import lld_trace
 import package_windows
@@ -707,6 +708,52 @@ class ClientReleaseTests(unittest.TestCase):
                      (badging, permissions, xml.replace('0x0\n', '0xffffffff\n'), 'arm64-v8a', '1.0.1')):
             with self.assertRaises(ValueError):
                 android_client.check_manifest(*args)
+
+    def test_android_notice_sources(self):
+        lock = {'buildTools': '1', 'platform': 'android-35', 'sdk': {}, 'platformFiles': {},
+                'toolchainSHA256': {}}
+        for group, part in [('sdk', 'build-tools/1'), ('platformFiles', 'platforms/android-35')]:
+            for name in android_client.TOOL_FILES[group]:
+                if name.endswith('NOTICE.txt'):
+                    path = self.root / part / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b'build notice')
+                    lock[group][name] = sha256(b'build notice').hexdigest()
+        content = b'/* Copyright fixture. License text. */\nint unrelated;'
+        for arch in ('android-arm64', 'android-x64'):
+            for ext in ('c', 'h'):
+                lock['toolchainSHA256'][f'{arch}/android_native_app_glue.{ext}'] = sha256(content).hexdigest()
+        args = lock, self.root, self.root, '1' * 40
+        with patch.object(android_notices.subprocess, 'check_output', return_value=content) as command:
+            report, texts = android_notices.collect(*args)
+            self.assertEqual(len(report['sdkBuildNotices']), 4)
+            self.assertEqual(len(report['nativeSourceHeaders']), 4)
+            self.assertEqual(set(texts.values()), {b'build notice', content.splitlines()[0]})
+            command.return_value = content + b'changed'
+            with self.assertRaisesRegex(ValueError, 'header mismatch'):
+                android_notices.collect(*args)
+            path.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'notice mismatch'):
+                android_notices.collect(*args)
+
+    def test_android_review_separates_generated_and_linked_archives(self):
+        evidence = dict(inputs=[dict(location='toolchain/a.so', sha256='a'),
+                                dict(location='generated/b.a', sha256='b')],
+                        trace=dict(resolvedLibraries={'-la': dict(file='a.so', sha256='a')},
+                                   archiveSHA256={'b.a': 'b', 'c.a': 'c'},
+                                   extractedMembers={'b.a': ['b.o'], 'c.a': []}))
+        hashes = {'android-x64/a.so': 'a', 'android-x64/c.a': 'c'}
+        record = android_notices.linked_files(evidence, 'android-x64', hashes)
+        self.assertEqual(record['sysrootSHA256'], {'a.so': 'a', 'c.a': 'c'})
+        self.assertEqual(record['generatedSHA256'], {'b.a': 'b'})
+        with self.assertRaisesRegex(ValueError, 'sysroot'):
+            android_notices.linked_files(evidence, 'android-arm64', hashes)
+        evidence['trace']['archiveSHA256']['b.a'] = 'changed'
+        with self.assertRaisesRegex(ValueError, 'generated archive'):
+            android_notices.linked_files(evidence, 'android-x64', hashes)
+        evidence['trace']['resolvedLibraries']['-la']['sha256'] = 'changed'
+        with self.assertRaisesRegex(ValueError, 'resolution'):
+            android_notices.linked_files(evidence, 'android-x64', hashes)
 
     def test_android_version_metadata(self):
         lock = json.loads((release_client.ROOT / 'platforms.lock.json').read_bytes())['android']

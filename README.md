@@ -219,7 +219,11 @@ python -I tools/release_client.py --target android --out build/android-run-01
 
 使用 `wsl -d Ubuntu --exec python3 -I tools/linux_client.py review-notices build/linux-review-01` 在本地生成复核材料。每次指定一个新目录。工具对照当前平台锁，重新核对 Linux 链接输入、启动映射、Ubuntu 软件包归属和版权声明，记录链接器实际提取的系统归档成员。`notices/index.json` 关联文件、软件包版本和声明摘要，`notices/<SHA256>.txt` 保存去重的原文，含声明中直接指向 `/usr/share/common-licenses/` 的许可文本。某份声明引用的全部许可未必都适用于当前程序。材料不随预览分发，仍需人工确认实际分发义务。
 
-`--target android` 使用 Android Platform 35、Build Tools 36.1.0、Pillow 12.1.0 和 `JAVA_HOME` 下的 JDK 25.0.1。按 `platforms.lock.json` 校验关键文件。通过 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指定 SDK，另需相邻 `../zan-lang` 仓库中的锁定提交，可用 `ZANDESK_ZAN_REPO` 指定其他路径。脚本从该提交读取两个架构的链接库和应用壳，检查最终 APK 内的原生入口、资源、合并的 DEX、版本、权限、禁用备份和明文流量设置、v2 签名。每次构建只在临时目录生成一把调试密钥，两个架构共用，结束时随目录清理。不同构建之间无法依靠该临时签名覆盖升级。
+`--target android` 使用 Android Platform 35 修订版 2、Build Tools 36.1.0、Pillow 12.1.0 和 `JAVA_HOME` 下的 Eclipse Adoptium JDK 25.0.1+8-LTS（Windows x64）。通过 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指定 SDK，另需相邻 `../zan-lang` 仓库中的锁定提交，可用 `ZANDESK_ZAN_REPO` 指定其他路径。脚本按 `platforms.lock.json` 校验 SDK、JDK 关键文件和版本元数据，核对锁定提交中两个架构的链接库和应用壳。构建结束再次检查工具链，在 `status.json` 的 `androidInputs` 保存项目输入摘要。离线合包按构建提交重新比对这些记录，早期预览继续使用当时的规则。
+
+最终 APK 检查包括原生入口、资源、合并的 DEX、版本、权限、禁用备份和明文流量设置、v2 签名。每次构建只在临时目录生成一把调试密钥，两个架构共用，结束时随目录清理。不同构建之间无法依靠该临时签名覆盖升级。
+
+运行 `python -I tools/android_notices.py <含 status.json 的构建目录> <新建的复核目录>`，从包含 `androidInputs` 的 `android` 或 `all` 构建中提取本地复核材料。`notices/index.json` 分别列出 Android SDK 工具声明、原生源码的版权头、两架构链接输入和归档成员。按摘要保存声明原文，不复制 SDK 程序或完整源码。复核目录独立于预览包，`licenseReview` 保持 `pending`，分发前还需人工核实各组件的来源和许可义务。
 
 ## 跨平台离线预览和恢复
 

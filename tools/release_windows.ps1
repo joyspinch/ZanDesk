@@ -25,6 +25,7 @@ $serverZip = "$out/server-build/packages/ZanDeskServer-$version-$rev-windows-amd
 Expand-Archive -LiteralPath $serverZip -DestinationPath "$out/server-input"
 Copy-Item "$out/server-input/ZanDeskServer.exe" $out
 Invoke-Checked python @('-I', 'tests/database.py')
+Invoke-Checked python @('-I', 'tests/msix.py')
 Invoke-Checked python @('-I','tools/release_client.py','--target','windows','--out',"$out/client-build")
 Copy-Item "$out/client-build/artifacts/ZanDesk.exe" $out
 if ((git status --porcelain) -or (git rev-parse HEAD) -ne $revision) { throw 'Source changed during build' }

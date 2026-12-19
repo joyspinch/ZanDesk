@@ -106,7 +106,83 @@ class SessionTest {
         Console.WriteLine("PASS fallback, approval, synthetic image, file negotiation, shutdown");
     }
 
+    static void WaitFrame(DeskSession peer) {
+        ImageBuffer? image = null;
+        for (int i = 0; i < 200 && image == null; i++) { image = peer.TakeImage(); Thread.Sleep(10); }
+        SessionTest.Check(image != null && image.Width == 16, "Missing foreground frame");
+        if (image != null) { image.Dispose(); }
+    }
+
+    static void MultiDevice() {
+        DeskTabs tabs = new DeskTabs();
+        List<DeskSession> hosts = new List<DeskSession>();
+        List<DeskSession> viewers = new List<DeskSession>();
+        try {
+            for (int i = 0; i < 4; i++) {
+                DeskSession host = new DeskSession();
+                hosts.Add(host);
+                string id = "3000000" + Convert.ToString(i) + "01234567";
+                host.SetDeviceId(id);
+                SessionTest.Share(host);
+                SessionTest.Ready(host);
+                SessionTest.Check(tabs.Connect(host.Code(), host.Password(), host.ServerIp(), host.ServerPort(), false, id) == "", "Open tab");
+                DeskSession peer = tabs.Current();
+                viewers.Add(peer);
+                SessionTest.WaitState(host, 2);
+                SessionTest.Check(tabs.Selected() == i && !peer.Key(13) && peer.TakeImage() == null && !peer.CanHost(), "Unapproved viewer");
+                host.Approve();
+                SessionTest.WaitState(peer, 3);
+                SessionTest.WaitFrame(peer);
+                SessionTest.Check(!peer.Key(13) && !peer.Control(), "View only");
+                SessionTest.Check(tabs.Select(-1) && tabs.Current() == tabs.home && !tabs.CanShare(), "Return to setup");
+                tabs.Share(host.ServerIp(), host.ServerPort(), false, false);
+                SessionTest.Check(!tabs.home.Running() && tabs.Connect(host.Code(), host.Password(), host.ServerIp(), host.ServerPort(), false, "") != "", "Host and duplicate blocked");
+            }
+            SessionTest.Check(tabs.Count() == 4 && tabs.Connect("30000009", "123456", "127.0.0.1", 1, false, "") != "", "Capacity bound");
+            DeskSession a = viewers[0];
+            DeskSession b = viewers[1];
+            SessionTest.Check(tabs.Select(0), "First selection");
+            int revision = tabs.Revision();
+            SessionTest.WaitFrame(a);
+            for (int i = 0; i < 200 && a.FileSession() == 0; i++) { Thread.Sleep(10); }
+            int serial = a.FileSession();
+            File.WriteAllText("sample.txt", "synthetic");
+            SessionTest.Check(serial > 0 && tabs.Select(1) && a.FileSession() == 0 && !a.SendFile(serial, "sample.txt"), "Background file rejected");
+            SessionTest.Check(tabs.Select(0) && tabs.Revision() != revision && a.FileSession() == serial, "Stale file selection");
+            hosts[0].ToggleControl(); hosts[1].ToggleControl();
+            SessionTest.WaitControl(a, true); SessionTest.WaitControl(b, true);
+            SessionTest.Check(a.Key(13) && !b.Key(323) && !b.SendClipboard("wrong") && b.TakeImage() == null, "Only foreground accepts input");
+            for (int i = 0; i < 150 && !File.Exists("events"); i++) { Thread.Sleep(10); }
+            SessionTest.Check(File.ReadAllText("events") == "E" && tabs.Select(1), "First simulated event");
+            SessionTest.WaitFrame(b);
+            SessionTest.Check(!a.TypeText("A") && !a.Move(9999, 0) && b.Key(323) && b.SendClipboard("B"), "Switch input");
+            for (int i = 0; i < 150 && (hosts[1].IncomingClipboard() != "B" || File.ReadAllText("events") != "EC"); i++) { Thread.Sleep(10); }
+            SessionTest.Check(hosts[1].IncomingClipboard() == "B" && hosts[0].IncomingClipboard() == "" && File.ReadAllText("events") == "EC", "Separate delivery");
+            hosts[0].TogglePause();
+            for (int i = 0; i < 200 && !a.Paused(); i++) { Thread.Sleep(10); }
+            SessionTest.Check(a.Paused() && !a.Control() && b.Control() && tabs.Select(0), "Independent pause");
+            Thread.Sleep(100);
+            SessionTest.Check(a.TakeImage() == null && !a.Key(13) && tabs.Select(1), "Paused frame discarded");
+            hosts[1].ToggleControl(); SessionTest.WaitControl(b, false);
+            SessionTest.Check(!b.Key(13), "Revoked tab");
+            hosts[0].Stop(); SessionTest.WaitState(a, 0);
+            tabs.RemoveEnded();
+            SessionTest.Check(tabs.Selected() == 1 && tabs.Current() == b && tabs.At(0) == null && !tabs.Select(0), "Stable slots");
+            b.Stop(); SessionTest.WaitState(hosts[1], 0);
+            SessionTest.Check(tabs.RemoveEnded() != "" && tabs.Selected() == -1 && tabs.Count() == 2 && viewers[2].State() == 3, "No automatic handoff");
+            tabs.StopAll();
+            foreach (DeskSession viewer in viewers) { SessionTest.WaitStopped(viewer); }
+            foreach (DeskSession host in hosts) { SessionTest.WaitState(host, 0); SessionTest.WaitStopped(host); }
+            SessionTest.Check(tabs.Count() == 0 && tabs.CanShare() && File.ReadAllText("events") == "EC", "Close all");
+            File.WriteAllText("tabs-pass", "PASS four concurrent tabs, authorization, focus, clipboard, files, pause, revoke, disconnect and shutdown");
+        } finally {
+            tabs.StopAll();
+            foreach (DeskSession host in hosts) { host.Stop(); }
+        }
+    }
+
     static void Main() {
+        if (File.Exists("tabs")) { SessionTest.MultiDevice(); return; }
         for (int k = 65; k <= 90; k++) {
             int expected = AssistTools.ValidKey(k + 256) ? k + 256 : 0;
             SessionTest.Check(AssistTools.Shortcut(k, 1, false) == expected && AssistTools.Shortcut(k, 9, true) == expected &&

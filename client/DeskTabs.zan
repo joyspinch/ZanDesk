@@ -1,0 +1,101 @@
+using System;
+
+// UI thread only. Slots stay assigned until their own session ends.
+public class DeskTab {
+    public int slot;
+    public string code;
+    public bool local;
+    public DeskSession peer = new DeskSession(true);
+
+    public string Caption() {
+        string state = "连接中";
+        if (peer.Interrupted()) { state = "中断"; }
+        else if (peer.Paused()) { state = "暂停"; }
+        else if (peer.State() == 3) { state = peer.Control() ? "可控" : "仅看"; }
+        return code + " · " + state;
+    }
+}
+
+public class DeskTabs {
+    public const int Limit = 4;
+    public DeskSession home = new DeskSession();
+    private List<DeskTab> peers = new List<DeskTab>();
+    private int selected = -1;
+    private int revision;
+    private string lastRoute = "";
+
+    public int Count() { return peers.Count; }
+    public int Selected() { return selected; }
+    public int Revision() { return revision; }
+    public bool CanShare() { return peers.Count == 0 && home.CanHost(); }
+    public string LastRoute() { return lastRoute == "" ? home.RouteSummary() : lastRoute; }
+    public DeskTab? At(int slot) {
+        foreach (DeskTab tab in peers) { if (tab.slot == slot) { return tab; } }
+        return null;
+    }
+    public DeskSession Current() {
+        DeskTab? tab = this.At(selected);
+        return tab == null ? home : tab.peer;
+    }
+    public bool Local(bool setupMode) {
+        DeskTab? tab = this.At(selected);
+        return tab == null ? setupMode : tab.local;
+    }
+
+    public bool Select(int slot) {
+        if (slot == selected || home.State() != 0 || home.Running()) { return false; }
+        DeskTab? target = this.At(slot);
+        if (slot != -1 && (target == null || target.peer.State() == 0)) { return false; }
+        this.Current().SetForeground(false);
+        selected = slot;
+        revision++;
+        this.Current().SetForeground(true);
+        return true;
+    }
+
+    public string Connect(string code, string password, string address, int port, bool local, string expected) {
+        if (selected != -1 || home.Running() || home.State() != 0) { return "请先结束本机共享或等待连接关闭。"; }
+        foreach (DeskTab existing in peers) {
+            if (existing.code == code) { return "该号码已有连接，请核对设备后选择对应标签。"; }
+        }
+        if (peers.Count >= DeskTabs.Limit) { return "已连接 4 台设备，请先结束其中一台。"; }
+        DeskTab tab = new DeskTab();
+        while (this.At(tab.slot) != null) { tab.slot++; }
+        tab.code = code;
+        tab.local = local;
+        tab.peer.SetForeground(false);
+        tab.peer.Start(false, code, password, address, port, local, false, expected);
+        if (tab.peer.State() == 0) { return tab.peer.Status(); }
+        peers.Add(tab);
+        this.Select(tab.slot);
+        return "";
+    }
+
+    public void Share(string address, int port, bool local, bool quick) {
+        if (!this.CanShare() || home.Running()) { return; }
+        lastRoute = "";
+        home.Start(true, "", "", address, port, local, quick);
+    }
+
+    public string RemoveEnded() {
+        string message = "";
+        for (int i = peers.Count - 1; i >= 0; i--) {
+            DeskTab tab = peers[i];
+            if (tab.peer.State() != 0) { continue; }
+            lastRoute = tab.peer.RouteSummary();
+            // Never transfer focus to a different remote endpoint automatically.
+            if (tab.slot == selected) {
+                this.Select(-1);
+                message = tab.code + " · " + tab.peer.Status();
+            }
+            peers.RemoveAt(i);
+        }
+        return message;
+    }
+
+    public void StopAll() {
+        foreach (DeskTab tab in peers) { tab.peer.Stop(); }
+        home.Stop();
+        this.RemoveEnded();
+    }
+}

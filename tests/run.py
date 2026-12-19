@@ -160,6 +160,18 @@ def run(work):
     try:
         subprocess.run([build / ('SessionTest' + ext)], cwd=work, timeout=70, check=True)
         print((work / 'session-pass').read_text())
+        multi = work / 'multi'
+        (multi / 'config').mkdir(parents=True)
+        (multi / 'config/app.json').write_text(json.dumps(cfg))
+        (multi / 'tabs').touch()
+        subprocess.run([build / ('SessionTest' + ext)], cwd=multi, timeout=45, check=True)
+        print((multi / 'tabs-pass').read_text())
+        if os.name == 'nt':
+            private = multi / 'private'
+            private.mkdir()
+            subprocess.run([build / 'TabWindowTest.exe'], cwd=multi, timeout=35, check=True,
+                           env=dict(os.environ, LOCALAPPDATA=str(private), ZAN_GUI_BACKEND='cpu'))
+            print((multi / 'window-pass').read_text())
     finally:
         stop(server)
 

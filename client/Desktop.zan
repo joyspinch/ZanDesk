@@ -16,7 +16,7 @@ using Zan.Gui.Dialogs;
 using Zan.Gui.Platform.Android;
 #endif
 
-public class DeskDesktop : AppLoopParticipant {
+public partial class DeskDesktop : AppLoopParticipant {
     private const int PollInterval = 30;
     private const int Waiting = 1;
     private const int Confirmation = 2;
@@ -31,7 +31,11 @@ public class DeskDesktop : AppLoopParticipant {
     private const string Title = "ZanDesk";
     private const string WindowDocument = "desk-window.html";
 
+    private DeskTabs tabs = new DeskTabs();
     private DeskSession session;
+    private int seenRevision;
+    private int dialogRevision;
+    private int shownCount = -1;
     private DevicePanel devices = new DevicePanel();
     private int nextPoll;
     private App window;
@@ -143,6 +147,7 @@ public class DeskDesktop : AppLoopParticipant {
     private int tapLocalX;
     private int tapLocalY;
 
+#if !ZANDESK_TAB_TEST
     public static void Main() {
 #if ANDROID
         // Select before App creates the renderer. Continuous GL frames stalled touch dispatch on Android.
@@ -185,9 +190,10 @@ public class DeskDesktop : AppLoopParticipant {
         }
         if (startupFailed) { Environment.Exit(1); }
     }
+#endif
 
     public DeskDesktop() {
-        session = new DeskSession();
+        session = tabs.home;
         initialStatus = session.Status();
     }
 
@@ -237,8 +243,9 @@ public class DeskDesktop : AppLoopParticipant {
         handlers.Add("start-guest", this.StartGuest);
         handlers.Add("approve-share", this.Approve);
         handlers.Add("stop-session", this.Stop);
-        handlers.Add("pause-sharing", session.TogglePause);
-        handlers.Add("display-quality", session.CycleQuality);
+        handlers.AddArg("select-session", this.SelectSession);
+        handlers.Add("pause-sharing", () => session.TogglePause());
+        handlers.Add("display-quality", () => session.CycleQuality());
         handlers.Add("toggle-control", this.ToggleControl);
         handlers.Add("copy-ip", this.CopyIP);
         handlers.Add("next-ip", this.NextIP);
@@ -297,11 +304,6 @@ public class DeskDesktop : AppLoopParticipant {
         serverSettings = root.Find("server-settings");
         serverSettings.Visible = false;
         setup = root.Find("setup");
-        bool canShare = session.CanHost();
-        Control shareCard = root.Find("share-card");
-        if (shareCard != null) { shareCard.Visible = canShare; }
-        if (!canShare) { DeskDesktop.SetLabel((Label)root.Find("connect-heading"), "连接对方的电脑"); }
-        root.SwitchClass("desk-connect-only", !canShare);
         active = root.Find("active");
         invitation = root.Find("invitation");
         viewer = root.Find("viewer");
@@ -385,11 +387,10 @@ public class DeskDesktop : AppLoopParticipant {
         image = (DeskRemoteImage)root.Find("remote-image");
         image.OnRouted(this.HandleImageInput);
         app.OnWindowBlur(this.CancelPointerInput);
-        devices.Attach(app, root, session);
+        devices.Attach(app, root, tabs);
         passwordOptions = root.Find("password-options");
         fixedNew = (DeskCredentialInput)root.Find("fixed-new");
         fixedRepeat = (DeskCredentialInput)root.Find("fixed-repeat");
-        this.SetShown(root.Find("password-mode"), session.CanHost());
         this.PasswordOptions(false);
         return root;
     }
@@ -561,7 +562,7 @@ public class DeskDesktop : AppLoopParticipant {
         bool valid = this.CheckServer(out address, out port);
         report = "ZanDesk " + version + " · 地址格式" + (valid ? "正确" : "有误") +
             " · " + (session.CanHost() ? "支持共享" : "仅可协助") + " · " + (session.CanControl() ? "支持键鼠" : "键鼠不可用") +
-            " · " + (devices.LocalNumber() != "" ? "已保存本机标识" : "无本机标识") + " · " + session.RouteSummary();
+            " · " + (devices.LocalNumber() != "" ? "已保存本机标识" : "无本机标识") + " · " + tabs.LastRoute();
         DeskDesktop.SetLabel((Label)document!.Find("local-report"), report + "。本机检查不测试服务器可达性。");
     }
 
@@ -587,7 +588,8 @@ public class DeskDesktop : AppLoopParticipant {
     }
 
     private void Start(bool host, bool quick = false) {
-        if (devices.Opened() || session.State() != 0 || (host && !session.CanHost())) { return; }
+        if (devices.Opened() || tabs.Selected() != -1 || session.State() != 0 || (host && !tabs.CanShare())) { return; }
+        if (!host && tabs.Count() >= DeskTabs.Limit) { return; }
         if (quick && Environment.TickCount64 >= confirmQuickUntil) {
             confirmQuickUntil = Environment.TickCount64 + 10000;
             notice = "固定密码验证后对方将立即获得键鼠权限。仅限已核实身份的协助人员。再次点击确认。";
@@ -617,8 +619,69 @@ public class DeskDesktop : AppLoopParticipant {
         if (serverSettings.Visible) { this.SetSettingsShown(false); }
         this.PasswordOptions(false);
         this.ClearGuestPassword();
-        session.Start(host, code, password, address, port, lanMode, quick, host ? "" : reconnectId);
+        if (host) { tabs.Share(address, port, lanMode, quick); }
+        else { notice = tabs.Connect(code, password, address, port, lanMode, reconnectId); }
         this.Refresh();
+    }
+
+    private void SelectSession(string value) {
+        int slot = 0;
+        if (closing || devices.Opened() || !int.TryParse(value, out slot) || !tabs.Select(slot)) { return; }
+        if (slot == -1) {
+            inviteInput.SetText("");
+            reconnectId = "";
+            lanAddress.SetText("");
+        }
+        this.Refresh();
+    }
+
+    private string RefreshSessions() {
+        devices.RecordSessions();
+        string ended = tabs.RemoveEnded();
+        if (seenRevision != tabs.Revision()) {
+            seenRevision = tabs.Revision();
+            this.ResetRemoteInput();
+            image.SetControllable(false);
+            image.ClearFrame();
+            filePath = ""; fileHint = ""; fileSession = 0;
+            toolsOpen = false; toolFeedback = ""; observedToolStatus = "";
+            confirmQuickUntil = 0;
+            if (serverSettings.Visible) { this.SetSettingsShown(false); }
+            if (passwordOptions.Visible) { this.PasswordOptions(false); }
+            session = tabs.Current();
+            previousState = -1;
+        }
+        int count = tabs.Count();
+        this.SetShown(document!.Find("session-tabs"), count > 0 && !devices.Opened());
+        if (count != shownCount) {
+            shownCount = count;
+            bool share = tabs.CanShare();
+            bool full = count == DeskTabs.Limit;
+            document!.SwitchClass("desk-connect-only", !share);
+            this.SetShown(document!.Find("share-card"), share);
+            this.SetShown(document!.Find("connect-card"), !full);
+            this.SetShown(document!.Find("password-mode"), share);
+            this.SetShown(document!.Find("session-note"), count > 0);
+            string hint = full ? "已连接 4 台设备。要添加新设备，请选择一个标签并结束协助。" : "最多同时连接 4 台设备。仅当前标签接收操作。";
+            DeskDesktop.SetLabel((Label)document!.Find("session-note"), hint + (tabs.home.CanHost() ? "结束所有连接后可共享本机。" : ""));
+            this.SetShown(document!.Find("account-open"), count == 0);
+            this.SetShown(document!.Find("history-account"), count == 0);
+            DeskDesktop.SetLabel((Label)document!.Find("connect-heading"), count > 0 ? "连接另一台设备" : (share ? "我要帮助别人" : "连接对方的电脑"));
+            DeskDesktop.SetText((Button)document!.Find("session-home"), full ? "连接页 · 已满" : "＋ 连接设备");
+        }
+        if (count > 0) {
+            this.SetSelected((Button)document!.Find("session-home"), tabs.Selected() == -1);
+            for (int i = 0; i < DeskTabs.Limit; i++) {
+                DeskTab? tab = tabs.At(i);
+                Button button = (Button)document!.Find("session-" + Convert.ToString(i));
+                this.SetShown(button, tab != null);
+                if (tab != null) {
+                    DeskDesktop.SetText(button, tab.Caption());
+                    this.SetSelected(button, tabs.Selected() == i);
+                }
+            }
+        }
+        return ended;
     }
 
     private void ClearGuestPassword() {
@@ -732,7 +795,7 @@ public class DeskDesktop : AppLoopParticipant {
     }
 
     private bool MayControl() {
-        return session.State() == DeskDesktop.Connected && !session.Host() && session.Control();
+        return image.HasFrame() && session.State() == DeskDesktop.Connected && !session.Host() && session.Control();
     }
 
     private bool MayUseInputTools() { return this.MayControl() && session.ToolsReady(); }
@@ -862,6 +925,7 @@ public class DeskDesktop : AppLoopParticipant {
             return;
         }
         dialogSession = serial;
+        dialogRevision = tabs.Revision();
         dialogOffer = session.FileOffer();
         choosing = true;
         FileDialogOptions options = new FileDialogOptions();
@@ -879,7 +943,7 @@ public class DeskDesktop : AppLoopParticipant {
 #if WINDOWS || MACOS || (LINUX && !ANDROID)
     private void FileChosen(FileDialogResult choice) {
         choosing = false;
-        if (closing || dialogSession != session.FileSession()) { return; }
+        if (closing || dialogRevision != tabs.Revision() || dialogSession != session.FileSession()) { return; }
         if (!choice.Ok) { if (!choice.Canceled) { fileHint = "未能打开文件选择器。"; } return; }
         if (dialogOffer > 0) { session.AcceptFile(dialogSession, dialogOffer, choice.Path); }
         else if (!session.FileBusy()) { filePath = choice.Path; fileSession = dialogSession; }
@@ -1223,7 +1287,7 @@ public class DeskDesktop : AppLoopParticipant {
         this.SetSelected(directMode, !trackpad);
         this.SetSelected(trackpadMode, trackpad);
         this.SetSelected(dragToggle, dragArmed);
-        DeskDesktop.SetLabel(viewerHint, (lanMode ? "局域网 · " : (session.Relayed() ? "加密中继 · " : "")) + (host ? "正在共享屏幕" : (!control ? "仅观看 · 键鼠未授权"
+        DeskDesktop.SetLabel(viewerHint, (tabs.Local(lanMode) ? "局域网 · " : (session.Relayed() ? "加密中继 · " : "")) + (host ? "正在共享屏幕" : (!control ? "仅观看 · 键鼠未授权"
             : (legacy ? (rightMode ? "鼠标已授权 · 右击" : "鼠标已授权 · 单击") : (trackpad ? "触控板" : "直接点按")))));
         DeskDesktop.SetLabel(hostPermissionNote, control
             ? (ready ? "对方已获键鼠操作权限。" : "对方已获鼠标单击和右击权限。")
@@ -1253,6 +1317,7 @@ public class DeskDesktop : AppLoopParticipant {
     }
 
     private void Refresh() {
+        string ended = this.RefreshSessions();
         int state = session.State();
         bool idle = state == 0;
         bool host = !idle && session.Host();
@@ -1262,7 +1327,7 @@ public class DeskDesktop : AppLoopParticipant {
         bool remoteView = connected && !host && !session.Paused() && !session.Interrupted();
         bool control = connected && session.Control();
         if (state != previousState) {
-            notice = "";
+            notice = ended;
             if (idle) { setup.SmoothScrollTo(0, 0); }
             this.ClearGuestPassword();
             if (previousState == DeskDesktop.Connected) {
@@ -1293,7 +1358,7 @@ public class DeskDesktop : AppLoopParticipant {
             notice = "";
         }
         DeskDesktop.SetText((Button)document!.Find("quick-action"), confirmQuickUntil > 0 ? "确认授权本次直接控制" : "允许本次直接控制");
-        this.SetShown(document!.Find("quick-share"), idle && session.FixedPassword() && session.CanControl() && devices.LocalNumber() != "");
+        this.SetShown(document!.Find("quick-share"), idle && tabs.CanShare() && session.FixedPassword() && session.CanControl() && devices.LocalNumber() != "");
         if (!ready) { showHostPassword = false; }
 
         this.SetShown(header, !connected);
@@ -1319,7 +1384,7 @@ public class DeskDesktop : AppLoopParticipant {
                 : (ready ? "请将设备 ID 和控制密码分别告诉信任的人。5 分钟内有效，查看屏幕需你确认。" : message))
                 : (confirm ? "请提醒对方点击「同意查看屏幕」。" : message);
             if (session.Relayed() && confirm && host) { detail = "本次使用加密中继。" + detail; }
-            if (lanMode) {
+            if (tabs.Local(lanMode)) {
                 heading = "局域网直连 · " + heading;
                 if (ready) { detail = "邀请 5 分钟内有效。请让对方也选择局域网直连，自动发现失败时可填写下方 IP。"; }
             }
@@ -1357,7 +1422,7 @@ public class DeskDesktop : AppLoopParticipant {
         if (closing) { return; }
         closing = true;
         try {
-            session.Stop();
+            tabs.StopAll();
         } finally {
             if (image != null) {
                 image.ClearFrame();

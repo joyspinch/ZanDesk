@@ -13,6 +13,7 @@ public class DevicePanel {
     private Control? root;
     private Control history;
     private DeskSession session;
+    private DeskTabs tabs;
     private DeviceStore store;
     private DeviceList cloud = new DeviceList();
     private DeviceRequest? job;
@@ -126,7 +127,9 @@ public class DevicePanel {
         handlers.Add("account-import", () => this.Send("import"));
     }
 
-    public void Attach(App app, Control document, DeskSession desk) {
+    public void Attach(App app, Control document, DeskTabs sessions) {
+        tabs = sessions;
+        DeskSession desk = tabs.home;
         window = app;
         root = document;
         session = desk;
@@ -275,7 +278,7 @@ public class DevicePanel {
 
     private void Navigate(string target) {
         if (job != null && job.op != "seen" && job.op != "list" && job.op != "heartbeat") { return; }
-        if (session.State() != 0) { return; }
+        if (session.State() != 0 || tabs.Selected() != -1 || (target == "account" && tabs.Count() > 0)) { return; }
         if (screen == "account") { this.ClearPassword(); }
         if (screen == "edit") { alias.SetText(""); editing = ""; }
         confirmPin = "";
@@ -502,10 +505,9 @@ public class DevicePanel {
         this.Render();
     }
 
-    public void Tick() {
-        if (job != null && job.Done()) { this.Complete(); }
+    private void RecordAssisted(DeskSession peer) {
         string address = "";
-        string id = session.TakeAssistedDevice(out address);
+        string id = peer.TakeAssistedDevice(out address);
         if (id != "") {
             page = 0;
             store.Remember(id, address);
@@ -513,6 +515,17 @@ public class DevicePanel {
             else { this.RememberPending(id); paused = false; }
             this.Render();
         }
+    }
+
+    public void RecordSessions() {
+        for (int i = 0; i < DeskTabs.Limit; i++) {
+            DeskTab? tab = tabs.At(i);
+            if (tab != null) { this.RecordAssisted(tab.peer); }
+        }
+    }
+
+    public void Tick() {
+        if (job != null && job.Done()) { this.Complete(); }
         if (job == null && token != "" && proof != "" && Environment.TickCount64 >= heartbeatAt) { this.Send("heartbeat"); }
         if (paused && retryAt > 0 && Environment.TickCount64 >= retryAt) { retryAt = 0; paused = false; }
         if (job == null && token != "" && !paused) {

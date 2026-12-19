@@ -84,6 +84,9 @@
             flex-shrink: 0;
         }
         .desk-tool-row { gap: var(--space-xs); }
+        .desk-sessions { width: 100%; gap: var(--space-xs); }
+        button.desk-session { width: 146px; flex-shrink: 0; }
+        button.desk-session.desk-selected { font-weight: 700; }
         .desk-toolbar-label { padding-left: var(--space-xs); }
         button.desk-selected {
             background: var(--primary-soft-bg);
@@ -149,6 +152,13 @@
     </style>
 </head>
 <body class="desk-root">
+    <flex id="session-tabs" class="desk-row desk-actions desk-sessions">
+        <button id="session-0" class="medium text desk-session" data-on-click="select-session" data-arg="0"></button>
+        <button id="session-1" class="medium text desk-session" data-on-click="select-session" data-arg="1"></button>
+        <button id="session-2" class="medium text desk-session" data-on-click="select-session" data-arg="2"></button>
+        <button id="session-3" class="medium text desk-session" data-on-click="select-session" data-arg="3"></button>
+        <button id="session-home" class="medium text" data-on-click="select-session" data-arg="-1">＋ 连接设备</button>
+    </flex>
     <flex id="desk-header" class="desk-row desk-shell desk-header">
         <flex class="desk-row desk-fill">
             <img class="desk-logo" src="desk-logo.png" alt="" fit="contain" />
@@ -202,6 +212,7 @@
                 <label id="local-report" class="desk-caption"></label>
             </flex>
             <label id="setup-notice" class="desk-caption desk-notice"></label>
+            <label id="session-note" class="desk-caption"></label>
             <flex class="desk-column desk-section desk-entry">
                 <flex id="share-card" class="desk-column desk-card desk-entry-card">
                     <flex class="desk-column desk-section">

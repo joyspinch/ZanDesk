@@ -20,7 +20,7 @@ client() {
     local verbose=()
     if [[ -n ${ZANDESK_DEPS_FILE:-} ]]; then deps=(--emit-deps "$ZANDESK_DEPS_FILE"); fi
     if [[ -n ${ZANDESK_VERBOSE:-} ]]; then verbose=(--verbose); fi
-    compile "${deps[@]}" "${verbose[@]}" client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan client/Frames*.zan client/Pairing.zan client/PeerLink.zan \
+    compile "${deps[@]}" "${verbose[@]}" client/AssistTools.zan client/DeskSession.zan client/DeskTabs.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan client/Frames*.zan client/Pairing.zan client/PeerLink.zan \
         helper/MouseOutput.zan --embed VERSION=desk-version.txt --embed config/app.json=client-defaults.json --embed client/DeskWindow.html=desk-window.html --embed client/assistance.svg=assistance.svg --embed icons/ZanDesk.png=desk-logo.png "$@"
 }
 server() {
@@ -68,9 +68,11 @@ case "${1:-desktop}" in
         if [[ -n "$suffix" ]]; then
             compile -D ZANDESK_INPUT_TEST helper/MouseOutput.zan tests/InputTest.zan -o "$out/InputTest$suffix"
             "$out/InputTest$suffix"
+            compile -D ZANDESK_LAN_TEST -D ZANDESK_TAB_TEST client/Pairing.zan client/PeerLink.zan client/AssistTools.zan client/DeskSession.zan client/DeskTabs.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan tests/SessionAdapters.zan tests/TabWindowTest.zan \
+                --embed VERSION=desk-version.txt --embed client/DeskWindow.html=desk-window.html --embed client/assistance.svg=assistance.svg --embed icons/ZanDesk.png=desk-logo.png -o "$out/TabWindowTest$suffix"
         fi
         compile client/Pairing.zan client/PeerLink.zan client/AssistTools.zan tests/LinkTest.zan -o "$out/LinkTest$suffix"
-        compile -D ZANDESK_LAN_TEST client/Pairing.zan client/PeerLink.zan client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan tests/SessionAdapters.zan tests/SessionTest.zan -o "$out/SessionTest$suffix"
+        compile -D ZANDESK_LAN_TEST client/Pairing.zan client/PeerLink.zan client/AssistTools.zan client/DeskSession.zan client/DeskTabs.zan client/FileTransfer.zan tests/SessionAdapters.zan tests/SessionTest.zan -o "$out/SessionTest$suffix"
         compile client/Frames*.zan tests/FramesTest.zan -o "$out/FramesTest$suffix"
         "$out/FramesTest$suffix"
         "$python" -I tests/run.py

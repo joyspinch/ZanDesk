@@ -38,8 +38,12 @@ public class AssistTools {
     public string incoming = "";
     public string status = "";
 
-    public void Reset() {
+    public void CancelInput() {
         inputs.Clear();
+    }
+
+    public void Reset() {
+        this.CancelInput();
         clipboard = null;
         buffer = null;
         received = -1;

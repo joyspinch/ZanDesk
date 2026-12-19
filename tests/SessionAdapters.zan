@@ -13,8 +13,10 @@ public class Frames {
     public void Discard() {}
     public byte[] Capture(int mode = 0) {
 #endif
-        captures++;
-        File.WriteAllText("captured", "synthetic");
+        if (!File.Exists("tabs")) {
+            captures++;
+            File.WriteAllText("captured", "synthetic");
+        }
         return new byte[2300];
     }
     public static ImageBuffer Decode(byte[] bytes) {

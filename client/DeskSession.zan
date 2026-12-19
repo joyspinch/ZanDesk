@@ -56,10 +56,11 @@ public class DeskSession {
     }
     public void CycleQuality() {
         lock (this) {
-            if (!host && state == 3 && remoteMode != 0) { requestedMode = requestedMode % 3 + 1; }
+            if (foreground && !host && state == 3 && remoteMode != 0) { requestedMode = requestedMode % 3 + 1; }
         }
     }
     void SuspendTools() {
+        this.ClearView();
         permission = 0;
         action = 0;
         tools.Reset();
@@ -124,7 +125,7 @@ public class DeskSession {
     bool negotiated;
     FileTransfer files = new FileTransfer();
     int sessionSerial;
-    public int FileSession() { lock (this) { return state == 3 && !paused && !interrupted && negotiated && files.supported && permission == 0 ? sessionSerial : 0; } }
+    public int FileSession() { lock (this) { return foreground && state == 3 && !paused && !interrupted && negotiated && files.supported && permission == 0 ? sessionSerial : 0; } }
     public int FileOffer() { lock (this) { return files.sending || files.accepted ? 0 : files.id; } }
     public bool FileBusy() { lock (this) { return files.id > 0; } }
     public string FileName() { lock (this) { return files.name; } }
@@ -136,10 +137,10 @@ public class DeskSession {
         }
     }
     public bool SendFile(int serial, string path) {
-        lock (this) { return serial > 0 && serial == sessionSerial && state == 3 && !paused && !interrupted && permission == 0 && negotiated && files.Offer(path); }
+        lock (this) { return foreground && serial > 0 && serial == sessionSerial && state == 3 && !paused && !interrupted && permission == 0 && negotiated && files.Offer(path); }
     }
     public bool AcceptFile(int serial, int offer, string path) {
-        lock (this) { return serial > 0 && serial == sessionSerial && state == 3 && !paused && !interrupted && permission == 0 && negotiated && files.Accept(offer, path); }
+        lock (this) { return foreground && serial > 0 && serial == sessionSerial && state == 3 && !paused && !interrupted && permission == 0 && negotiated && files.Accept(offer, path); }
     }
     public void CancelFile() { lock (this) { files.Cancel(); } }
     // Only a new viewer explicitly requesting device history receives an ID.
@@ -157,6 +158,27 @@ public class DeskSession {
     int x;
     int y;
     ImageBuffer? image;
+    bool foreground = true;
+    byte[]? latestFrame;
+    bool decodePending;
+
+    void ClearView() {
+        latestFrame = null;
+        decodePending = false;
+        if (image != null) { image!.Dispose(); image = null; }
+    }
+
+    public void SetForeground(bool value) {
+        lock (this) {
+            if (foreground == value) { return; }
+            foreground = value;
+            action = 0;
+            tools.CancelInput();
+            if (image != null) { image!.Dispose(); image = null; }
+            // Re-decode on the socket worker even if the source desktop is static.
+            decodePending = value && latestFrame != null;
+        }
+    }
 
     void Defaults(JsonDoc cfg) {
         server = cfg.Str(0, "host", "");
@@ -166,7 +188,8 @@ public class DeskSession {
         if (server == "0.0.0.0") { server = ""; }
     }
 
-    public DeskSession() {
+    public DeskSession(bool viewerOnly = false) {
+        if (viewerOnly) { return; }
         string path = "config/app.json";
 #if WINDOWS || LINUX
         if (!File.Exists(path)) { path = Path.Combine(Path.GetDirectoryName(Environment.ProcessPath), "config/app.json"); }
@@ -338,12 +361,12 @@ public class DeskSession {
     public string IncomingClipboard() { lock (this) { return tools.incoming; } }
     public void DismissClipboard() { lock (this) { tools.incoming = ""; } }
     public bool SendClipboard(string text) {
-        lock (this) { return state == 3 && !paused && !interrupted && negotiated && tools.SendClipboard(text); }
+        lock (this) { return foreground && state == 3 && !paused && !interrupted && negotiated && tools.SendClipboard(text); }
     }
 
     bool Submit(int op, int nx, int ny, int a, int b, string text) {
         lock (this) {
-            return !host && state == 3 && negotiated && permission > 0 && tools.Queue(op, nx, ny, a, b, text);
+            return foreground && !host && state == 3 && negotiated && permission > 0 && tools.Queue(op, nx, ny, a, b, text);
         }
     }
     public bool Move(int nx, int ny) { return this.Submit(AssistTools.Move, nx, ny, 0, 0, ""); }
@@ -355,7 +378,7 @@ public class DeskSession {
 
     public void Click(int nx, int ny, bool right) {
         lock (this) {
-            if (host || state != 3 || permission == 0 || nx < 0 || ny < 0 || nx > 9999 || ny > 9999) { return; }
+            if (!foreground || host || state != 3 || permission == 0 || nx < 0 || ny < 0 || nx > 9999 || ny > 9999) { return; }
             if (negotiated) {
                 tools.Queue(right ? AssistTools.Right : AssistTools.Left, nx, ny, 0, 0, "");
                 return;
@@ -369,7 +392,6 @@ public class DeskSession {
     public void Stop() { this.End("协助已结束。"); }
 
     void End(string text) {
-        ImageBuffer? last = null;
         lock (this) {
             state = 0;
             quickUntil = 0;
@@ -384,10 +406,8 @@ public class DeskSession {
             tools.Reset();
             files.Close("");
             status = text;
-            last = image;
-            image = null;
+            this.ClearView();
         }
-        if (last != null) { last.Dispose(); }
     }
 
     void Work() {
@@ -439,14 +459,20 @@ public class DeskSession {
         }
     }
 
-    void ShowFrame(byte[] bytes, int number) {
+    void DecodeLatest() {
+        byte[]? bytes = null;
+        lock (this) {
+            if (!foreground || !decodePending) { return; }
+            bytes = latestFrame;
+            decodePending = false;
+        }
+        if (bytes == null) { return; }
         ImageBuffer? decoded = Frames.Decode(bytes);
         if (decoded == null) { return; }
         ImageBuffer? old = decoded;
         lock (this) {
-            if (state == 3 && !paused && !interrupted) {
+            if (foreground && state == 3 && !paused && !interrupted) {
                 old = image; image = decoded;
-                receivedFrame = number;
                 frameCount++;
             }
         }
@@ -564,18 +590,10 @@ public class DeskSession {
     }
 
     void SendClick(PeerLink link) {
-        int kind = 0;
-        int token = 0;
-        int nx = 0;
-        int ny = 0;
         lock (this) {
-            kind = action;
+            if (foreground && action != 0 && permission > 0) { link.Send(action, permission, x, y); }
             action = 0;
-            token = permission;
-            nx = x;
-            ny = y;
         }
-        if (kind != 0 && token > 0) { link.Send(kind, token, nx, ny); }
     }
 
     void Loop(PeerLink link) {
@@ -714,7 +732,15 @@ public class DeskSession {
                 if (kind == PeerLink.Frame) {
                     if (!host && this.State() == 3 && !this.Paused() && !this.Interrupted()) {
                         byte[]? data = reader.Add(body);
-                        if (data != null) { this.ShowFrame(data, BitConverter.ToInt32(body, 5)); }
+                        if (data != null) {
+                            lock (this) {
+                                if (state == 3 && !paused && !interrupted) {
+                                    latestFrame = data;
+                                    receivedFrame = BitConverter.ToInt32(body, 5);
+                                    decodePending = foreground;
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
@@ -780,9 +806,10 @@ public class DeskSession {
                 }
             }
             if (this.State() == 3) {
+                if (!host) { this.DecodeLatest(); }
                 lock (this) {
                     if (state == 3 && !paused && !interrupted && negotiated) {
-                        tools.Flush(link, now, permission);
+                        tools.Flush(link, now, foreground ? permission : 0);
                         if (permission == 0 && files.supported) { files.Flush(link, now); }
                     }
                 }

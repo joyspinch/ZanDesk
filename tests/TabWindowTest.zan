@@ -1,0 +1,114 @@
+using System;
+using System.IO;
+using System.Threading;
+using Zan.Gui;
+using Zan.Gui.Widget;
+
+// Linked only to the synthetic adapters, with an isolated local device store.
+public partial class DeskDesktop {
+    private static void Require(bool valid, string detail) {
+        if (!valid) { throw new Exception(detail); }
+    }
+
+    private void Press(string name) {
+        Button button = (Button)document!.Find(name);
+        DeskDesktop.Require(button.Visible, "Hidden button " + name);
+        button.Click.Raise(button);
+    }
+
+    private void CheckLayout(int width, int height) {
+        window.SetOffscreenViewport(width, height, 100);
+        Control root = document!;
+        root.MeasureTree(window, width);
+        root.Arrange(0, 0, width, height);
+        Control row = root.Find("session-tabs")!;
+        Control stopButton = root.Find("stop-viewer")!;
+        DeskDesktop.Require(row.Visible && row.bh > 0 && viewer.Visible && image.bh > 0, "Missing remote view");
+        DeskDesktop.Require(stopButton.by >= row.by + row.bh && stopButton.by + stopButton.bh <= height, "Stop outside viewport");
+        Control? previous = null;
+        for (int i = 0; i <= DeskTabs.Limit; i++) {
+            Control tab = root.Find(i == DeskTabs.Limit ? "session-home" : "session-" + Convert.ToString(i))!;
+            DeskDesktop.Require(tab.Visible && tab.bx >= 0 && tab.bw > 0 && tab.bx + tab.bw <= width && tab.by + tab.bh <= row.by + row.bh, "Tab overflow");
+            DeskDesktop.Require(previous == null || previous.bx + previous.bw <= tab.bx || previous.by + previous.bh <= tab.by, "Tab overlap");
+            previous = tab;
+        }
+        Console.WriteLine("PASS tab layout " + Convert.ToString(width) + "x" + Convert.ToString(height) + " row " + Convert.ToString(row.bh));
+    }
+
+    private void ExerciseTabs() {
+        DeskSession host = new DeskSession();
+        DeskSession second = new DeskSession();
+        DeskDesktop.Require(host.ServerIp() == "127.0.0.1" && File.Exists("tabs"), "Loopback fixture required");
+        try {
+            host.SetDeviceId("4100000000123456");
+            host.Start(true, "", "", host.ServerIp(), host.ServerPort());
+            for (int i = 0; i < 300 && !host.InviteReady(); i++) { Thread.Sleep(10); }
+            DeskDesktop.Require(host.InviteReady(), "No invitation");
+            inviteInput.SetText(host.Code()); passwordInput.SetText(host.Password());
+            this.Press("start-guest");
+            for (int i = 0; i < 400 && host.State() != 2; i++) { Thread.Sleep(10); }
+            DeskDesktop.Require(host.State() == 2 && tabs.Count() == 1, "Window connection");
+            host.Approve();
+            for (int i = 0; i < 400 && !image.HasFrame(); i++) { this.Refresh(); Thread.Sleep(10); }
+            DeskDesktop.Require(image.HasFrame() && !this.MayControl(), "First synthetic frame");
+            host.ToggleControl();
+            for (int i = 0; i < 200 && !this.MayControl(); i++) { this.Refresh(); Thread.Sleep(10); }
+            DeskDesktop.Require(this.MayControl(), "Control grant");
+            second.SetDeviceId("4100000100123456");
+            second.Start(true, "", "", second.ServerIp(), second.ServerPort());
+            for (int i = 0; i < 300 && !second.InviteReady(); i++) { Thread.Sleep(10); }
+            DeskDesktop.Require(second.InviteReady(), "Second invitation");
+            tapDeadline = 1; holdDeadline = 1; dragArmed = true;
+            filePath = "old"; remoteText.SetText("old");
+            for (int i = 1; i < DeskTabs.Limit; i++) {
+                this.Press("session-home");
+                DeskDesktop.Require(!image.HasFrame() && !this.MayControl() && setup.Visible && !document!.Find("share-card")!.Visible, "Clear old frame");
+                DeskDesktop.Require(!dragArmed && holdDeadline == 0 && tapDeadline == 0 && filePath == "" && remoteText.GetText() == "", "Clear input and file intent");
+                inviteInput.SetText("4100000" + Convert.ToString(i)); passwordInput.SetText(i == 1 ? second.Password() : "123456");
+                this.Press("start-guest");
+                DeskDesktop.Require(tabs.Selected() == i && passwordInput.GetText() == "", "New selection");
+                if (i == 1) {
+                    for (int j = 0; j < 400 && second.State() != 2; j++) { Thread.Sleep(10); }
+                    second.Approve();
+                    for (int j = 0; j < 400 && !image.HasFrame(); j++) { this.Refresh(); Thread.Sleep(10); }
+                    second.ToggleControl();
+                    for (int j = 0; j < 200 && !this.MayControl(); j++) { this.Refresh(); Thread.Sleep(10); }
+                    DeskDesktop.Require(this.MayControl(), "Second control grant");
+                    this.Press("tools-toggle");
+                    tapDeadline = 1; holdDeadline = 1; dragArmed = true;
+                    filePath = "second"; remoteText.SetText("second");
+                    this.Press("session-0");
+                    DeskDesktop.Require(tabs.Selected() == 0 && !toolsOpen && !dragArmed && tapDeadline == 0 && holdDeadline == 0 &&
+                        remoteText.GetText() == "" && filePath == "", "Direct switch between authorized viewers");
+                }
+            }
+            this.Press("session-home");
+            DeskDesktop.Require(!document!.Find("connect-card")!.Visible, "No credential prompt when full");
+            this.Press("session-0");
+            for (int i = 0; i < 150 && !image.HasFrame(); i++) { this.Refresh(); Thread.Sleep(10); }
+            DeskDesktop.Require(this.MayControl() && document!.Find("session-0")!.HasClass("desk-selected"), "Reselect first viewer");
+            this.CheckLayout(1000, 668);
+            this.CheckLayout(360, 328);
+            this.Press("stop-viewer");
+            DeskDesktop.Require(tabs.Count() == 3 && tabs.Selected() == -1 && !image.HasFrame(), "Stop only selected");
+            this.Press("session-2");
+            this.Press("stop-session");
+            DeskDesktop.Require(tabs.Count() == 2 && tabs.Selected() == -1, "Cancel only selected");
+        } finally { host.Stop(); second.Stop(); }
+    }
+
+    public static void Main() {
+        App app = App.CreateOffscreen("ZanDesk tabs", 1000, 668);
+        DeskDesktop desktop = new DeskDesktop();
+        try {
+            app.SetRootControl(desktop.Build(app));
+            desktop.Refresh();
+            desktop.ExerciseTabs();
+        } finally {
+            app.SetRootControl(null);
+            desktop.Close();
+        }
+        DeskDesktop.Require(desktop.tabs.Count() == 0, "Close all");
+        File.WriteAllText("window-pass", "PASS offscreen tab actions, selection, reset, stop and window close");
+    }
+}

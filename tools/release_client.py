@@ -193,6 +193,8 @@ def run(out, sdk, target):
                 with log.open('w', encoding='utf-8') as output:
                     subprocess.run([bash, 'build.sh', step], cwd=source, env=step_env,
                                    stdout=output, stderr=subprocess.STDOUT, check=True)
+                if step == 'test':
+                    report['windowsOffscreenTabs'] = json.loads((source / 'build/test/tab-modules.json').read_bytes())
                 if step in OUTPUTS:
                     report['step'] = 'compiler-inputs-' + step
                     inputs = client_inventory.compiler_inputs(source / step_env['ZANDESK_DEPS_FILE'], source, sdk)

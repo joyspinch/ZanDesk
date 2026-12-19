@@ -19,6 +19,7 @@ import android_client
 import linux_client
 import lld_trace
 import package_windows
+import tab_modules
 import client_inventory as inventory
 import client_payload as payload
 
@@ -202,6 +203,33 @@ class ClientReleaseTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'mode'):
                             check(files, mode)
 
+    def test_tab_module_candidates_are_locked_filenames(self):
+        literals = ['User32.dll', 'dwrite.dll']
+        inventory = dict(neededLibraries=dict(windows=['KERNEL32.dll', 'USER32.dll']),
+                         payload=dict(libraryLiterals={'ZanDesk.exe': literals}))
+        self.assertEqual(tab_modules.candidates(inventory), ['dwrite.dll', 'kernel32.dll', 'user32.dll'])
+        for invalid in ('x.exe', '../test.dll', 'c:\\test.dll', 'test.dll\nother.dll', ''):
+            literals[1] = invalid
+            with self.assertRaisesRegex(ValueError, 'candidates'):
+                tab_modules.candidates(inventory)
+
+    def test_tab_module_observations_require_all_phases(self):
+        names = ['kernel32.dll', 'user32.dll']
+        valid = b'system kernel32.dll\nabsent user32.dll\n'
+        for phase in tab_modules.PHASES:
+            (self.root / f'modules-{phase}.txt').write_bytes(valid)
+        result = tab_modules.observations(self.root, names)
+        self.assertEqual(result['systemModules'], {key: ['kernel32.dll'] for key in tab_modules.PHASES})
+        path = self.root / 'modules-two-grants.txt'
+        for change in (b'', valid * 2, valid.replace(b'absent', b'unknown'),
+                       valid.replace(b'user32', b'kernel32'), valid.replace(b'system', b'absent')):
+            path.write_bytes(change)
+            with self.assertRaisesRegex(ValueError, 'two-grants'):
+                tab_modules.observations(self.root, names)
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            tab_modules.observations(self.root, names)
+
     def test_linux_mapped_files_must_match_child_and_system(self):
         root = self.root.resolve()
         folder = root / 'lib'
@@ -221,6 +249,58 @@ class ClientReleaseTests(unittest.TestCase):
             for lines in (valid[1:], valid[:1], valid + [mapping(other)], valid + [mapping(lib, 1)]):
                 with self.assertRaises(ValueError):
                     linux_client.mapped_libraries(lines, app, folder)
+
+    def test_linux_notice_review_distinguishes_link_and_startup(self):
+        root = self.root.resolve()
+        checksum = payload.digest(b'fixture')
+        for name in ('link.a', 'shared.so', 'late.so'):
+            (root / name).write_bytes(b'fixture')
+        linked = {'system/link.a': checksum, 'system/shared.so': checksum}
+        loaded = {key: dict(sha256=checksum, package='demo:amd64')
+                  for key in ('system/shared.so', 'system/late.so')}
+        trace = dict(systemFiles=linked, extractedMembers={'system/link.a': ['item.o']})
+        packages = {'demo:amd64': dict(version='1')}
+        startup = dict(libraries=loaded, packages=packages)
+        inventory = dict(linkEvidence=dict(linux=dict(trace=trace)), payload=dict(linuxXvfbStartup=startup))
+
+        def packages_for(files):
+            return dict(libraries={'system/' + k.name: dict(sha256=v, package='demo:amd64')
+                                   for k, v in files.items()}, packages={'demo:amd64': dict(version='1')})
+
+        with patch.object(linux_client, 'package_records', side_effect=packages_for):
+            result = linux_client.review_libraries(inventory, root)['libraries']
+            self.assertEqual(result['system/link.a']['extractedMembers'], ['item.o'])
+            self.assertFalse(result['system/link.a']['observedAtStartup'])
+            self.assertTrue(result['system/shared.so']['observedAtStartup'])
+            self.assertTrue(result['system/shared.so']['linked'])
+            self.assertFalse(result['system/late.so']['linked'])
+            with patch.dict(linked, {'system/../other': checksum}), self.assertRaisesRegex(ValueError, 'path'):
+                linux_client.review_libraries(inventory, root)
+            with patch.dict(packages, {'demo:amd64': {}}), self.assertRaisesRegex(ValueError, 'notice'):
+                linux_client.review_libraries(inventory, root)
+            (root / 'link.a').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'library changed'):
+                linux_client.review_libraries(inventory, root)
+
+    def test_linux_review_notice_contents_and_references(self):
+        root = self.root.resolve()
+        docs, common = root / 'docs', root / 'common'
+        docs.mkdir()
+        common.mkdir()
+        text = b"See `/usr/share/common-licenses/LGPL-2.1'. See /usr/share/common-licenses/GPL."
+        (docs / 'copyright').write_bytes(text)
+        for name in ('GPL', 'LGPL-2.1'):
+            (common / name).write_bytes(b'license')
+        item = dict(copyright='copyright', copyrightSHA256=payload.digest(text))
+        report = dict(packages={'a': item, 'b': item})
+        texts = linux_client.collect_notices(report, docs, common)
+        self.assertEqual(set(report['commonLicenses']), {'GPL', 'LGPL-2.1'})
+        self.assertEqual(set(texts.values()), {b'license', text})
+        with patch.dict(item, dict(copyright='../common/GPL')), self.assertRaisesRegex(ValueError, 'path'):
+            linux_client.collect_notices(report, docs, common)
+        (docs / 'copyright').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'notice changed'):
+            linux_client.collect_notices(report, docs, common)
 
     def test_payload_tool_versions(self):
         tools = dict(python=sys.version.split()[0], zlib=payload.zlib.ZLIB_RUNTIME_VERSION)

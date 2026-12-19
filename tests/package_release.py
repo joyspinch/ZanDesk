@@ -1,4 +1,5 @@
 """Offline matrix packaging, rollback and failure isolation with synthetic payloads."""
+from io import BytesIO
 import json
 from pathlib import Path
 import plistlib
@@ -42,7 +43,8 @@ def platform_files():
             entries = {'MacOS/ZanDesk': binary, 'Resources/ZanDesk.icns': b'icon'}
         entries['Info.plist'] = plistlib.dumps(dict(CFBundleIdentifier='dev.zan.zandesk',
                                                     CFBundleShortVersionString=VERSION, CFBundleVersion=VERSION))
-        yield name, bundle.archive({folder + key: data for key, data in entries.items()})
+        yield name, bundle.archive({folder + key: data for key, data in entries.items()},
+                                   {bundle.client_inventory.BINARIES[name][2]})
 
 
 def write_inputs(base, contents):
@@ -50,6 +52,11 @@ def write_inputs(base, contents):
     for name, data in contents.items():
         (base / name).write_bytes(data)
     (base / 'SHA256SUMS').write_bytes(bundle.sums(contents))
+
+
+def unpack(data):
+    with ZipFile(BytesIO(data)) as archive:
+        return {name: archive.read(name) for name in archive.namelist()}
 
 
 class OfflineTests(unittest.TestCase):
@@ -227,6 +234,100 @@ class OfflineTests(unittest.TestCase):
         altered = bundle.archive(files)
         with self.assertRaisesRegex(ValueError, 'release inputs'):
             bundle.verify(altered, bundle.digest(altered))
+
+    def test_restore_rejects_repacked_desktop_and_server(self):
+        # Config, launcher and Unix file modes aren't covered by the raw client binary hash.
+        original = unpack(bundle.assemble(self.matrix))
+        for change, expected in [('launcher', 'launcher'), ('config', 'cross-platform'),
+                                 ('permissions', 'file mode'), ('server', 'server package'),
+                                 ('endpoint', 'endpoints')]:
+            with self.subTest(change=change):
+                files = original.copy()
+                files.pop('SHA256SUMS')
+                name = 'ZanDeskServer-linux-x64.zip' if change == 'server' else 'ZanDesk-linux-x64.zip'
+                inner = unpack(files[name])
+                modes = {'ZanDesk', 'ZanDesk.sh'}
+                if change == 'launcher':
+                    inner['ZanDesk.sh'] = b'changed'
+                elif change == 'config':
+                    inner['config/app.json'] += b'\n'
+                elif change == 'endpoint':
+                    inner['config/app.json'] = b'{"host":"127.0.0.1","port":7001}'
+                elif change == 'permissions':
+                    modes.remove('ZanDesk.sh')
+                else:
+                    modes = {'ZanDeskServer'}
+                    inner[bundle.NOTICES] = b'wrong notices'
+                files[name] = bundle.archive(inner, modes)
+                files['SHA256SUMS'] = bundle.sums(files)
+                data = bundle.archive(files)
+                source = self.root / (change + '.zip')
+                source.write_bytes(data)
+                out = self.root / change
+                with self.assertRaisesRegex(ValueError, expected):
+                    bundle.release(source, out, bundle.digest(data))
+                self.assertEqual([p.name for p in out.iterdir()], ['status.json'])
+
+    def test_restore_binds_desktop_files_to_runtime_records(self):
+        policy = dict(runtimeResourceChecks=list(bundle.DESKTOP.values()),
+                      guiSources={'icons/tabler.json': bundle.digest(b'icons')}, publishedCssSHA256={})
+        for binary in bundle.DESKTOP.values():
+            client = {binary: self.clients[binary], 'VERSION': self.source['VERSION'],
+                      'config/app.json': self.source['config/app.json']}
+            hashes = {alias: bundle.digest(client.get(path, b'fixture'))
+                      for alias, path in bundle.client_payload.EMBEDS.items()}
+            hashes.update(policy['guiSources'])
+            embedded = {name: dict(sourceSHA256=value) for name, value in hashes.items()}
+            record = dict(native=dict(sha256=bundle.digest(client[binary])),
+                          payload=dict(embedded=embedded), runtimeResourceSHA256=hashes)
+            with self.subTest(binary=binary):
+                bundle.verify_desktop_resources(binary, client, policy, {binary: record})
+                with patch.dict(policy['guiSources'], {'icons/tabler.json': '0' * 64}), \
+                        self.assertRaisesRegex(ValueError, 'GUI source mismatch'):
+                    bundle.verify_desktop_resources(binary, client, policy, {binary: record})
+                for path in client:
+                    with self.assertRaisesRegex(ValueError, 'restored desktop'):
+                        bundle.verify_desktop_resources(binary, {**client, path: b'changed'}, policy, {binary: record})
+                hashes['desk-window.html'] = '0' * 64
+                with self.assertRaisesRegex(ValueError, 'desktop resource mismatch'):
+                    bundle.verify_desktop_resources(binary, client, policy, {binary: record})
+                del embedded['desk-window.html']
+                with self.assertRaisesRegex(ValueError, 'incomplete desktop resource'):
+                    bundle.verify_desktop_resources(binary, client, policy, {binary: record})
+
+    def test_restore_checks_native_images_icons_and_packaged_files(self):
+        for name, data in platform_files():
+            entries = unpack(data)
+            kind = name.rsplit('.', 1)[1]
+            member = bundle.client_inventory.BINARIES[name][2]
+            images = {path: bundle.digest(blob) for path, blob in entries.items()
+                      if path.endswith(('.png', '.icns'))}
+            hashes = {path: bundle.digest(blob) for path, blob in entries.items()
+                      if path not in images and path != member}
+            icons = dict(imagesSHA256=images)
+            policy = dict(archiveFilesSHA256={kind: hashes}, iconSHA256={kind: bundle.lld_trace.digest(icons)})
+            record = dict(native=dict(member=member, sha256=bundle.digest(entries[member])),
+                          payload=dict(icons=icons, archiveFilesSHA256=hashes.copy()))
+            with self.subTest(name=name):
+                bundle.verify_platform_files(name, data, VERSION, policy, {name: record})
+                for path, message in [(member, 'native image'), (next(iter(images)), 'icon'),
+                                      (next(iter(hashes)), 'content mismatch')]:
+                    changed = entries.copy()
+                    if path.endswith('Info.plist'):
+                        info = plistlib.loads(changed[path])
+                        info['CFBundleName'] = 'Changed'
+                        changed[path] = plistlib.dumps(info)
+                    else:
+                        changed[path] += b'changed'
+                    with self.assertRaisesRegex(ValueError, message):
+                        bundle.verify_platform_files(name, bundle.archive(changed, {member}), VERSION,
+                                                     policy, {name: record})
+                if kind != 'apk':
+                    with self.assertRaisesRegex(ValueError, 'file mode'):
+                        bundle.verify_platform_files(name, bundle.archive(entries), VERSION, policy, {name: record})
+                record['payload']['archiveFilesSHA256'].clear()
+                with self.assertRaisesRegex(ValueError, 'archive inventory'):
+                    bundle.verify_platform_files(name, data, VERSION, policy, {name: record})
 
     def test_failed_publish_leaves_no_partial_package(self):
         out = self.root / 'interrupted'

@@ -206,6 +206,7 @@ python -I tools/release_client.py --target android --out build/android-run-01
 - `trace.resolvedLibraries` 记录按库名匹配到的唯一文件及摘要，`archiveSHA256` 和 `extractedMembers` 分别记录归档摘要及重放时提取的成员。构建和合包按目标复核 `traceSHA256`。更新 SDK、链接参数或代码导致清单变化时，需核对实际差异后再更新锁文件。
 - Linux 在生成程序的同一次链接中向 GNU ld 传递两次 `--trace`。`trace.systemFiles` 记录打开的系统文件及摘要，路径以 `system/` 代替解析符号链接后的 `/usr/lib/`。`trace.extractedMembers` 记录从每份归档提取的成员，空数组表示没有提取成员。发布构建和离线合包都按平台锁复核。链接器仍可能裁剪已提取成员中的未用代码。运行时直接依赖另见 `native`。
 - `payload.libraryLiterals` 从原生程序中提取具有 Zan 0.2.22 字符串标记的完整库名和系统框架路径。这些候选可能与直接导入重叠，可能来自未执行的分支，也可能漏掉动态拼接的路径。不能用它推断某个库已经加载。
+- Windows 可以单独运行 `bash build.sh test-tabs`。离屏标签测试只查询自身进程，在窗口就绪、等待同意、观看合成画面、两台分别授权、切换标签、关窗后，逐项核查平台锁中的直接导入和 DLL 名称候选。已加载的候选须来自系统目录。结果写入 `build/test/tab-modules.json`。从包含该测试的提交构建 Windows 或全平台客户端时，`client/status.json` 的 `windowsOffscreenTabs` 也会记录结果。该测试使用 CPU 后端和模拟适配器，无法覆盖采样间隔内的短暂加载、候选集以外的模块或真实桌面采集。
 - `payload.linuxXvfbStartup` 在独立的 Linux Xvfb 窗口出现约半秒后，读取当前测试子进程的可执行文件映射，核对设备号和 inode。记录 `/usr/lib` 下的系统库摘要、Ubuntu 包版本及 `/usr/share/doc` 下版权声明的相对路径与摘要。只覆盖 CPU 后端开窗时刻，包含间接依赖，无法覆盖所有运行阶段或其他平台。
 - `payload.embedded` 核对原生程序中带标记的资源名与数量。5 个应用输入来自 Git 快照和 `build.sh`，另有 Zan.Gui 的样式和图标库。`sourceSHA256` 对应编译前的源文件。Windows 和 Linux 新构建的客户端还会用 SDK 读取 19 项内嵌资源并记录 `runtimeResourceSHA256`，其他平台仍待验证运行时读取内容。`payload.icons` 记录 Windows ICO 内各幅图像及 Apple、Android 归档内图标的摘要。Linux 复用内嵌的 PNG。
 - 新构建的 `payload.archiveFilesSHA256` 记录 Apple 的 `Info.plist`、IPA 的 `PkgInfo` 和 Android 的 `AndroidManifest.xml`、`classes.dex`、`resources.arsc`。构建和离线合包会核对完整文件列表、这些文件的内容摘要及 Apple 文件权限。更改版本号、权限声明、Android 编辑器或打包模板时需复核文件差异并更新 `platforms.lock.json`。合包旧快照时仍使用对应提交的校验规则。
@@ -215,6 +216,8 @@ python -I tools/release_client.py --target android --out build/android-run-01
 新矩阵在合包时按构建提交中的平台锁复核链接清单，并与 `client/status.json` 中的 `inventorySHA256` 比对。摘要用于发现清单变化。正式发布还需签名和独立可信的校验来源。旧提交沿用当时的清单要求。
 
 `--target linux` 要求项目和输出目录可通过 WSL 的 `Ubuntu` 发行版访问。使用 Ubuntu 24.04 x64、Python 3、g++-13、binutils、Xvfb、xauth 和 x11-utils。`platforms.lock.json` 记录链接工具和开发库版本，可用 `wsl -d Ubuntu --exec python3 -I tools/linux_client.py versions` 比对。脚本使用快照中的源码预编译运行库，核对参与链接的文件摘要，在 Ubuntu 上动态链接和精简二进制，再使用临时用户目录、回环地址和独立虚拟屏幕检查窗口启动。`artifacts/ZanDesk` 是未压缩的 Linux 程序，复制到 Linux 后需保留可执行权限。
+
+使用 `wsl -d Ubuntu --exec python3 -I tools/linux_client.py review-notices build/linux-review-01` 在本地生成复核材料。每次指定一个新目录。工具对照当前平台锁，重新核对 Linux 链接输入、启动映射、Ubuntu 软件包归属和版权声明，记录链接器实际提取的系统归档成员。`notices/index.json` 关联文件、软件包版本和声明摘要，`notices/<SHA256>.txt` 保存去重的原文，含声明中直接指向 `/usr/share/common-licenses/` 的许可文本。某份声明引用的全部许可未必都适用于当前程序。材料不随预览分发，仍需人工确认实际分发义务。
 
 `--target android` 使用 Android Platform 35、Build Tools 36.1.0、Pillow 12.1.0 和 `JAVA_HOME` 下的 JDK 25.0.1。按 `platforms.lock.json` 校验关键文件。通过 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指定 SDK，另需相邻 `../zan-lang` 仓库中的锁定提交，可用 `ZANDESK_ZAN_REPO` 指定其他路径。脚本从该提交读取两个架构的链接库和应用壳，检查最终 APK 内的原生入口、资源、合并的 DEX、版本、权限、禁用备份和明文流量设置、v2 签名。每次构建只在临时目录生成一把调试密钥，两个架构共用，结束时随目录清理。不同构建之间无法依靠该临时签名覆盖升级。
 
@@ -230,7 +233,7 @@ python -I tools/package_release.py build/matrix/run-01 --out build/offline/run-0
 
 成功后从 `build/offline/run-01/packages` 取得 `ZanDesk-full.zip` 和分平台包。`RELEASE.json` 包含构建提交和原始输入的 SHA-256，`SHA256SUMS` 覆盖包内文件。完整 ZIP 的 SHA-256 另存于 `ZanDesk-full.zip.sha256`。请将验收通过的摘要独立保存在可信记录中。这些校验可发现文件损坏与误混版本，无法替代发布者签名。Windows 便携版使用矩阵构建的原始程序，带版本资源的 Windows ZIP 和 MSIX 由下节单独生成。
 
-需要取回先前验收的预览包时，请用对应的独立记录替换示例摘要。恢复只读入新版格式的完整 ZIP，在新目录中重建分平台包，无需 Git 和 SDK。该步骤不会安装软件、替换当前版本或变更数据库。合包及恢复均拒绝覆盖已有输出目录。若失败，可检查本次目录的 `status.json`。
+需要取回先前验收的预览包时，请用对应的独立记录替换示例摘要。恢复只读入新版格式的完整 ZIP，在新目录中重建分平台包，无需 Git 和 SDK。恢复时会复核九个内层包的文件列表、目标架构、桌面端与服务端配置、文件权限和 Linux 启动脚本。带相应清单的包还会复核桌面资源读取记录、Apple 和 Android 归档内的程序、图标与配置文件摘要。恢复过程不会执行包内程序、安装软件、替换当前版本或变更数据库。合包及恢复均拒绝覆盖已有输出目录。若失败，可检查本次目录的 `status.json`。
 
 ```powershell
 python -I tools/package_release.py build/offline/run-01/packages/ZanDesk-full.zip --restore-sha256 '已记录的64位摘要' --out build/offline/restore-01

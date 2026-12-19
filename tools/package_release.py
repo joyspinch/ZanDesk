@@ -16,6 +16,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import client_inventory
 import client_payload
+import lld_trace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,10 +75,15 @@ def archive(files, executable=(), compression=ZIP_DEFLATED):
     return stream.getvalue()
 
 
-def checked_zip(data, names):
+def checked_zip(data, names, *, executable=None):
     with ZipFile(BytesIO(data)) as z:
         require(sorted(z.namelist()) == sorted(names), 'unexpected or duplicate archive entries')
         require(sum(item.file_size for item in z.infolist()) <= 256 * 1024 * 1024, 'archive too large')
+        if executable is not None:
+            for item in z.infolist():
+                mode = 0o100755 if item.filename in executable else 0o100644
+                require(item.create_system == 3 and item.external_attr >> 16 == mode,
+                        'unexpected file mode for ' + item.filename)
         return {name: z.read(name) for name in names}
 
 
@@ -151,21 +157,24 @@ def check_platform(name, data, version):
                 and program[:8] == b'\xcf\xfa\xed\xfe' + bytes([APPLE[name], 0, 0, 1]),
                 'Apple platform or version mismatch')
     check_client(program)
+    return files
 
 
-def check_server(data, program, target, common, meta, source):
-    files = checked_zip(data, {program, DEPS, NOTICES, 'config/app.json', *common})
+def check_server(data, program, target, common, meta, source=None):
+    files = checked_zip(data, {program, DEPS, NOTICES, 'config/app.json', *common}, executable={program})
     info = json.loads(files[DEPS])
-    require(files['config/app.json'] == source['config/server.json']
-            and all(files[k] == v for k, v in common.items())
+    require(all(files[k] == v for k, v in common.items())
             and info['revision'] == meta['revision'] and info['version'] == meta['version']
             and info['target'] == target + '/amd64' and info['go'] == meta['go']
-            and info['noticesSHA256'] == digest(files[NOTICES]),
+            and info['noticesSHA256'] == digest(files[NOTICES]) and info['modules'],
             'inconsistent server package')
     check_amd64(files[program], target == 'windows')
-    locked = set(source['accounts/go.sum'].decode().splitlines())
-    require(info['modules'] and all(f"{m['path']} {m['version']} {m['sum']}" in locked
-                                    for m in info['modules']), 'server dependency mismatch')
+    if source is not None:
+        require(files['config/app.json'] == source['config/server.json'], 'inconsistent server package')
+        locked = set(source['accounts/go.sum'].decode().splitlines())
+        require(all(f"{m['path']} {m['version']} {m['sum']}" in locked
+                    for m in info['modules']), 'server dependency mismatch')
+    return files['config/app.json']
 
 
 def assemble(matrix):
@@ -225,9 +234,48 @@ def assemble(matrix):
     return archive(result, compression=ZIP_STORED)
 
 
+def verify_platform_files(name, data, version, policy, records):
+    """Recompute the archive evidence without Git, platform SDKs or executing any payload."""
+    entries = check_platform(name, data, version)
+    if 'archiveFilesSHA256' not in policy:
+        return  # Pre-lock archives still undergo the original platform checks.
+    kind = name.rsplit('.', 1)[1]
+    member = client_inventory.BINARIES[name][2]
+    record = records[name]
+    require(record['native']['member'] == member and record['native']['sha256'] == digest(entries[member]),
+            'restored native image mismatch for ' + name)
+    payload = record['payload']
+    images = {path: digest(blob) for path, blob in entries.items() if path.endswith(('.png', '.icns'))}
+    require(images == payload['icons']['imagesSHA256']
+            and lld_trace.digest(payload['icons']) == policy['iconSHA256'][kind],
+            'restored icon mismatch for ' + name)
+    actual = client_payload.archive_files(kind, data, member, images, policy['archiveFilesSHA256'][kind])
+    require(actual == payload.get('archiveFilesSHA256'), 'restored archive inventory mismatch for ' + name)
+
+
+def verify_desktop_resources(binary, client, policy, records):
+    """Compare recorded runtime reads with the portable files, never run a restored app."""
+    if 'runtimeResourceChecks' not in policy:
+        return
+    require(sorted(policy['runtimeResourceChecks']) == sorted(DESKTOP.values()),
+            'incomplete desktop runtime policy')
+    record = records[binary]
+    require(record['native']['sha256'] == digest(client[binary]), 'restored desktop image mismatch')
+    embedded = record['payload']['embedded']
+    require(set(embedded) == set(client_payload.EMBEDS) | set(policy['guiSources']),
+            'incomplete desktop resource inventory')
+    require(all(embedded[alias]['sourceSHA256'] == checksum
+                for alias, checksum in policy['guiSources'].items()), 'restored GUI source mismatch')
+    expected = client_payload.resource_hashes(embedded, policy['publishedCssSHA256'])
+    require(record.get('runtimeResourceSHA256') == expected, 'restored desktop resource mismatch')
+    for alias in ('desk-version.txt', 'client-defaults.json'):
+        path = client_payload.EMBEDS[alias]
+        require(expected[alias] == digest(client[path]), 'restored desktop file mismatch for ' + path)
+
+
 def verify(data, expected):
     require(digest(data) == expected, 'offline archive SHA-256 mismatch')
-    files = checked_zip(data, PAYLOAD | {'SHA256SUMS'})
+    files = checked_zip(data, PAYLOAD | {'SHA256SUMS'}, executable=set())
     require(files['SHA256SUMS'] == sums({k: files[k] for k in PAYLOAD}), 'offline content hash mismatch')
     meta = json.loads(files['RELEASE.json'])
     deps = json.loads(files[DEPS])
@@ -236,19 +284,37 @@ def verify(data, expected):
             and meta['revision'] == deps['revision'] and meta['sdkSHA256'] == digest(encode(deps['sdk']))
             and deps['noticesSHA256'] == digest(files[NOTICES]), 'inconsistent offline metadata')
     inputs = {name: digest(files[name]) for name in SIDE | MOBILE_MAC}
+    platforms = json.loads(files['platforms.lock.json'])
+    policy = platforms.get('clientInventory', {}).get('payload', {})
+    records = deps.get('buildOutputs', {})
+    common = {key: files[key] for key in ('VERSION', 'README.md')}
+    configs = set()
     for target, binary in DESKTOP.items():
         windows = target == 'win-x64'
         system = 'windows' if windows else 'linux'
         names = {binary, DEPS, NOTICES, 'VERSION', 'README.md', 'config/app.json'}
         if not windows:
             names.add('ZanDesk.sh')
-        client = checked_zip(files[f'ZanDesk-{target}.zip'], names)
+        client = checked_zip(files[f'ZanDesk-{target}.zip'], names,
+                             executable={binary} if windows else {binary, 'ZanDesk.sh'})
         require(all(client[k] == files[k] for k in (DEPS, NOTICES, 'VERSION', 'README.md')),
                 'inconsistent desktop metadata')
+        require(windows or client['ZanDesk.sh'] == LAUNCHER, 'inconsistent Linux launcher')
+        check_amd64(client[binary], windows)
+        check_client(client[binary])
+        verify_desktop_resources(binary, client, policy, records)
         inputs[binary] = digest(client[binary])
         name = f"ZanDeskServer-{meta['version']}-{meta['revision'][:12]}-{system}-amd64.zip"
-        inputs[name] = digest(files[f'ZanDeskServer-{target}.zip'])
+        service = files[f'ZanDeskServer-{target}.zip']
+        inputs[name] = digest(service)
+        server_config = check_server(service, 'ZanDeskServer.exe' if windows else 'ZanDeskServer',
+                                     system, common, meta)
+        check_config(client['config/app.json'], server_config)
+        configs.add((client['config/app.json'], server_config))
+    require(len(configs) == 1, 'inconsistent cross-platform configurations')
     require(inputs == meta['inputSHA256'], 'release inputs do not match the bundled files')
+    for name in MOBILE_MAC:
+        verify_platform_files(name, files[name], meta['version'], policy, records)
     return files
 
 

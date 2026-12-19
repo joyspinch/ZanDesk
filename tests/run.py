@@ -5,12 +5,16 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
 root = Path(__file__).resolve().parents[1]
 build = root / 'build' / 'test'
 ext = '.exe' if os.name == 'nt' else ''
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(root / 'tools'))
+import tab_modules
 
 
 def stop(proc):
@@ -135,13 +139,21 @@ def check_remap(work, during_proof=False, host_first=False):
             stop(client)
 
 
-def run(work):
+def run(work, tabs_only=False):
     cfg = json.loads((root / 'config/server.json').read_text())
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(('127.0.0.1', 0))
         cfg.update(host='127.0.0.1', tlsIP='127.0.0.1', port=sock.getsockname()[1])
     (work / 'config').mkdir()
     (work / 'config/app.json').write_text(json.dumps(cfg))
+    if tabs_only:
+        (work / 'tabs').touch()
+        server = subprocess.Popen([build / 'ZanDeskServer.exe'], cwd=work)
+        try:
+            tab_modules.run(build, work, json.loads((root / 'platforms.lock.json').read_bytes())['clientInventory'])
+        finally:
+            stop(server)
+        return
     server = subprocess.Popen([build / ('ZanDeskServer' + ext)], cwd=work)
     try:
         check_directory((cfg['host'], cfg['port']))
@@ -167,16 +179,18 @@ def run(work):
         subprocess.run([build / ('SessionTest' + ext)], cwd=multi, timeout=45, check=True)
         print((multi / 'tabs-pass').read_text())
         if os.name == 'nt':
-            private = multi / 'private'
-            private.mkdir()
-            subprocess.run([build / 'TabWindowTest.exe'], cwd=multi, timeout=35, check=True,
-                           env=dict(os.environ, LOCALAPPDATA=str(private), ZAN_GUI_BACKEND='cpu'))
-            print((multi / 'window-pass').read_text())
+            tab_modules.run(build, multi, json.loads((root / 'platforms.lock.json').read_bytes())['clientInventory'])
     finally:
         stop(server)
 
 
 if __name__ == '__main__':
+    if os.name == 'nt' and sys.argv[1:] == ['--tabs-only']:
+        with tempfile.TemporaryDirectory() as folder:
+            run(Path(folder), tabs_only=True)
+        sys.exit(0)
+    if sys.argv[1:]:
+        raise ValueError('unexpected test arguments')
     with tempfile.TemporaryDirectory() as folder:
         run(Path(folder))
     # The test build redirects LAN discovery to loopback. No directory or external network.

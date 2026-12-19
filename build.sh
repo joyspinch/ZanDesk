@@ -5,7 +5,7 @@ compiler=${ZANC:-zanc2}
 python=${PYTHON:-python3}
 out=${OUT_DIR:-build/release}
 flags=(--publish -Oz --strip)
-if [[ ${1:-desktop} == test ]]; then
+if [[ ${1:-desktop} == test || ${1:-desktop} == test-tabs ]]; then
     out=build/test
     flags=(-O0)
 fi
@@ -66,14 +66,24 @@ case "${1:-desktop}" in
     benchmark)
         "$compiler" --auto-stdlib -Oz --strip client/Frames*.zan tests/CodecBenchmark.zan -o "$out/CodecBenchmark$suffix"
         "$out/CodecBenchmark$suffix" ;;
-    test)
+    test|test-tabs)
+        if [[ $1 == test-tabs && -z "$suffix" ]]; then
+            printf 'test-tabs requires Windows\n' >&2
+            exit 2
+        fi
         server
-        (cd accounts && go test ./...)
+        if [[ $1 == test ]]; then (cd accounts && go test ./...); fi
         if [[ -n "$suffix" ]]; then
-            compile -D ZANDESK_INPUT_TEST helper/MouseOutput.zan tests/InputTest.zan -o "$out/InputTest$suffix"
-            "$out/InputTest$suffix"
+            if [[ $1 == test ]]; then
+                compile -D ZANDESK_INPUT_TEST helper/MouseOutput.zan tests/InputTest.zan -o "$out/InputTest$suffix"
+                "$out/InputTest$suffix"
+            fi
             compile -D ZANDESK_LAN_TEST -D ZANDESK_TAB_TEST client/Pairing.zan client/PeerLink.zan client/AssistTools.zan client/DeskSession.zan client/DeskTabs.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan tests/SessionAdapters.zan tests/TabWindowTest.zan \
                 "${window_assets[@]}" -o "$out/TabWindowTest$suffix"
+            if [[ $1 == test-tabs ]]; then
+                "$python" -I tests/run.py --tabs-only
+                exit 0
+            fi
         fi
         compile client/Pairing.zan client/PeerLink.zan client/AssistTools.zan tests/LinkTest.zan -o "$out/LinkTest$suffix"
         compile -D ZANDESK_LAN_TEST client/Pairing.zan client/PeerLink.zan client/AssistTools.zan client/DeskSession.zan client/DeskTabs.zan client/FileTransfer.zan tests/SessionAdapters.zan tests/SessionTest.zan -o "$out/SessionTest$suffix"
@@ -82,5 +92,5 @@ case "${1:-desktop}" in
         "$python" -I tests/run.py
         "$python" -I tests/fallback.py "$out/ZanDeskServer$suffix" "$out/SessionTest$suffix"
         "$python" -I tests/server_start.py "$out/ZanDeskServer$suffix" ;;
-    *) printf 'Usage: bash build.sh [desktop|linux-objects|server|test-accounts|android|android-x64|ios|macos-arm64|macos-x64|benchmark|test]\n' >&2; exit 2 ;;
+    *) printf 'Usage: bash build.sh [desktop|linux-objects|server|test-accounts|android|android-x64|ios|macos-arm64|macos-x64|benchmark|test|test-tabs]\n' >&2; exit 2 ;;
 esac

@@ -108,25 +108,97 @@ def package_records(libraries):
         package, _, filename = line.partition(': ')
         path = Path(filename)
         if path not in libraries or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*:amd64', package):
-            raise ValueError('ambiguous startup library ownership')
+            raise ValueError('ambiguous system library ownership')
         key = 'system/' + path.relative_to('/usr/lib').as_posix()
         if key in records:
-            raise ValueError('duplicate startup library ownership')
+            raise ValueError('duplicate system library ownership')
         records[key] = dict(package=package, sha256=libraries[path])
     packages = {item['package'] for item in records.values()}
     versions = dict(line.split('=', 1) for line in query(
         '-W', '-f=${Package}:${Architecture}=${Version}\n', *sorted(packages)))
     if len(records) != len(libraries) or set(versions) != packages:
-        raise ValueError('incomplete startup package records')
+        raise ValueError('incomplete system package records')
     notices = {}
     root = Path('/usr/share/doc')
     for package, version in versions.items():
         notice = (root / package.split(':')[0] / 'copyright').resolve(strict=True)
         if not notice.is_relative_to(root) or not notice.is_file() or not notice.stat().st_size:
-            raise ValueError('missing startup package notice')
+            raise ValueError('missing system package notice')
         notices[package] = dict(version=version, copyright=notice.relative_to(root).as_posix(),
                                 copyrightSHA256=sha256(notice.read_bytes()).hexdigest())
     return dict(libraries=records, packages=notices)
+
+
+def review_libraries(inventory, root=Path('/usr/lib')):
+    """Reconcile the pinned link and Xvfb inventories with local Ubuntu packages."""
+    trace = inventory['linkEvidence']['linux']['trace']
+    linked = trace['systemFiles']
+    startup = inventory['payload']['linuxXvfbStartup']
+    loaded = startup['libraries']
+    if not linked or not loaded:
+        raise ValueError('missing Linux evidence')
+    files = {}
+    for key in sorted(set(linked) | set(loaded)):
+        if not re.fullmatch(r'system/(?:[\w+-][\w.+-]*/)*[\w+-][\w.+-]*', key):
+            raise ValueError('invalid Linux evidence path')
+        path = root / key.removeprefix('system/')
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError('unexpected system library path')
+        actual = sha256(path.read_bytes()).hexdigest()
+        if ((key in linked and linked[key] != actual) or
+                (key in loaded and loaded[key]['sha256'] != actual)):
+            raise ValueError('system library changed: ' + key)
+        files[path] = actual
+    report = package_records(files)
+    if (any(report['libraries'].get(k) != v for k, v in loaded.items())
+            or any(report['packages'].get(k) != v for k, v in startup['packages'].items())):
+        raise ValueError('startup package or notice changed')
+    for key, record in report['libraries'].items():
+        record.update(linked=key in linked, observedAtStartup=key in loaded)
+        if key.endswith('.a'):
+            record['extractedMembers'] = trace['extractedMembers'][key]
+    return report
+
+
+def collect_notices(report, docs=Path('/usr/share/doc'), common=Path('/usr/share/common-licenses')):
+    texts, references = {}, set()
+    for record in report['packages'].values():
+        path = (docs / record['copyright']).resolve(strict=True)
+        if not path.is_relative_to(docs):
+            raise ValueError('unexpected notice path')
+        text = path.read_bytes()
+        if not text or sha256(text).hexdigest() != record['copyrightSHA256']:
+            raise ValueError('Ubuntu notice changed during review')
+        texts[record['copyrightSHA256']] = text
+        references.update(re.findall(r'/usr/share/common-licenses/([A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9])',
+                                     text.decode('utf-8', errors='replace')))
+    report['commonLicenses'] = {}
+    for name in sorted(references):
+        path = (common / name).resolve(strict=True)
+        if not path.is_relative_to(common) or not path.is_file() or not path.stat().st_size:
+            raise ValueError('unexpected common license path')
+        data = path.read_bytes()
+        checksum = sha256(data).hexdigest()
+        report['commonLicenses'][name] = checksum
+        texts[checksum] = data
+    return texts
+
+
+def review_notices(out):
+    """Write a local review packet. Never include it in client distributions."""
+    lock = Path('platforms.lock.json').read_bytes()
+    report = review_libraries(json.loads(lock)['clientInventory'])
+    report.update(platformsLockSHA256=sha256(lock).hexdigest(), licenseReview='pending')
+    texts = collect_notices(report)
+    out.mkdir()
+    with TemporaryDirectory(dir=out) as work:
+        stage = Path(work) / 'notices'
+        stage.mkdir()
+        for checksum, text in texts.items():
+            (stage / (checksum + '.txt')).write_bytes(text)
+        (stage / 'index.json').write_bytes((json.dumps(report, sort_keys=True, indent=2) + '\n').encode())
+        stage.rename(out / 'notices')
+    print('PASS Ubuntu notices for', len(report['libraries']), 'files and', len(report['packages']), 'packages')
 
 
 def smoke():
@@ -209,5 +281,7 @@ if __name__ == '__main__':
         link(Path('build'))
     elif sys.argv[1:] == ['versions']:
         print(json.dumps(toolchain()))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'review-notices':
+        review_notices(Path(sys.argv[2]).absolute())
     else:
-        raise SystemExit('expected link or versions')
+        raise SystemExit('expected link, versions or review-notices OUTPUT')

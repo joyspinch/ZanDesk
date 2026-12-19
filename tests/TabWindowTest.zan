@@ -6,6 +6,43 @@ using Zan.Gui.Widget;
 
 // Linked only to the synthetic adapters, with an isolated local device store.
 public partial class DeskDesktop {
+    // Only query the current test image. A missing candidate must stay unloaded.
+    [DllImport("kernel32", EntryPoint = "GetModuleHandleW")]
+    private static extern nint LoadedModule(nint name);
+    [DllImport("kernel32", EntryPoint = "GetModuleFileNameW")]
+    private static extern int ModulePath(nint module, nint buffer, int capacity);
+    [DllImport("kernel32", EntryPoint = "GetSystemDirectoryW")]
+    private static extern int SystemPath(nint buffer, int capacity);
+
+    private static void RecordModules(string phase) {
+        List<string> names = File.ReadAllLines("module-candidates.txt");
+        nint buffer = NativeMemory.Alloc(8192);
+        DeskDesktop.Require(buffer != 0, "Cannot allocate path buffer");
+        string observations = "";
+        try {
+            int size = DeskDesktop.SystemPath(buffer, 4096);
+            DeskDesktop.Require(size > 0 && size < 4096, "Unknown system directory");
+            string system = Wide.Read(buffer).ToLower() + "\\";
+            for (int i = 0; i < names.Count; i++) {
+                string name = names[i];
+                nint wide = Wide.Of(name);
+                DeskDesktop.Require(wide != 0, "Cannot encode DLL name");
+                nint handle = 0;
+                try { handle = DeskDesktop.LoadedModule(wide); }
+                finally { Wide.Free(wide); }
+                if (handle == 0) {
+                    observations = observations + "absent " + name + "\n";
+                    continue;
+                }
+                size = DeskDesktop.ModulePath(handle, buffer, 4096);
+                DeskDesktop.Require(size > 0 && size < 4096 && Wide.Read(buffer).ToLower() == system + name,
+                    "Unexpected system module location for " + name);
+                observations = observations + "system " + name + "\n";
+            }
+        } finally { NativeMemory.Free(buffer); }
+        File.WriteAllText("modules-" + phase + ".txt", observations);
+    }
+
     private static void Require(bool valid, string detail) {
         if (!valid) { throw new Exception(detail); }
     }
@@ -48,9 +85,11 @@ public partial class DeskDesktop {
             this.Press("start-guest");
             for (int i = 0; i < 400 && host.State() != 2; i++) { Thread.Sleep(10); }
             DeskDesktop.Require(host.State() == 2 && tabs.Count() == 1, "Window connection");
+            DeskDesktop.RecordModules("pending");
             host.Approve();
             for (int i = 0; i < 400 && !image.HasFrame(); i++) { this.Refresh(); Thread.Sleep(10); }
             DeskDesktop.Require(image.HasFrame() && !this.MayControl(), "First synthetic frame");
+            DeskDesktop.RecordModules("view");
             host.ToggleControl();
             for (int i = 0; i < 200 && !this.MayControl(); i++) { this.Refresh(); Thread.Sleep(10); }
             DeskDesktop.Require(this.MayControl(), "Control grant");
@@ -74,6 +113,7 @@ public partial class DeskDesktop {
                     second.ToggleControl();
                     for (int j = 0; j < 200 && !this.MayControl(); j++) { this.Refresh(); Thread.Sleep(10); }
                     DeskDesktop.Require(this.MayControl(), "Second control grant");
+                    DeskDesktop.RecordModules("two-grants");
                     this.Press("tools-toggle");
                     tapDeadline = 1; holdDeadline = 1; dragArmed = true;
                     filePath = "second"; remoteText.SetText("second");
@@ -89,6 +129,7 @@ public partial class DeskDesktop {
             DeskDesktop.Require(this.MayControl() && document!.Find("session-0")!.HasClass("desk-selected"), "Reselect first viewer");
             this.CheckLayout(1000, 668);
             this.CheckLayout(360, 328);
+            DeskDesktop.RecordModules("switched");
             this.Press("stop-viewer");
             DeskDesktop.Require(tabs.Count() == 3 && tabs.Selected() == -1 && !image.HasFrame(), "Stop only selected");
             this.Press("session-2");
@@ -103,12 +144,14 @@ public partial class DeskDesktop {
         try {
             app.SetRootControl(desktop.Build(app));
             desktop.Refresh();
+            DeskDesktop.RecordModules("ready");
             desktop.ExerciseTabs();
         } finally {
             app.SetRootControl(null);
             desktop.Close();
         }
         DeskDesktop.Require(desktop.tabs.Count() == 0, "Close all");
+        DeskDesktop.RecordModules("closed");
         File.WriteAllText("window-pass", "PASS offscreen tab actions, selection, reset, stop and window close");
     }
 }

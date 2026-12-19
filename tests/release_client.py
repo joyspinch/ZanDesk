@@ -210,11 +210,37 @@ class ClientReleaseTests(unittest.TestCase):
         literals = ['User32.dll', 'dwrite.dll']
         inventory = dict(neededLibraries=dict(windows=['KERNEL32.dll', 'USER32.dll']),
                          payload=dict(libraryLiterals={'ZanDesk.exe': literals}))
-        self.assertEqual(tab_modules.candidates(inventory), ['dwrite.dll', 'kernel32.dll', 'user32.dll'])
+        self.assertEqual(tab_modules.candidates(inventory),
+                         ['crypt32.dll', 'dwrite.dll', 'kernel32.dll', 'msvcrt.dll', 'ucrtbase.dll', 'user32.dll'])
         for invalid in ('x.exe', '../test.dll', 'c:\\test.dll', 'test.dll\nother.dll', ''):
             literals[1] = invalid
             with self.assertRaisesRegex(ValueError, 'candidates'):
                 tab_modules.candidates(inventory)
+
+    def test_windows_runtime_names_require_reviewed_compiler_inputs(self):
+        sources = {}
+        for key in tab_modules.RUNTIME_NAMES:
+            path = self.root / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(key.encode())
+            sources[key] = sha256(key.encode()).hexdigest()
+        manifest = self.root / 'desktop.deps'
+        manifest.write_text('\n'.join(str(self.root / key) for key in sources), encoding='utf-8-sig')
+        inventory = dict(neededLibraries=dict(windows=['USER32.dll', 'KERNEL32.dll', 'msvcrt.dll']),
+                         payload=dict(libraryLiterals={'ZanDesk.exe': ['crypt32.dll']}), windowsRuntimeSources=sources)
+        report = dict(candidates=tab_modules.candidates(inventory))
+        args = self.root, manifest, inventory, report
+        result = tab_modules.verify_runtime_sources(*args)
+        self.assertIn('ucrtbase.dll', result['src/runtime/mem/rt_mem_slab.zan']['candidates'])
+        with patch.dict(inventory, windowsRuntimeSources={}), self.assertRaisesRegex(ValueError, 'incomplete'):
+            tab_modules.verify_runtime_sources(*args)
+        with patch.dict(report, candidates=[]), self.assertRaisesRegex(ValueError, 'incomplete'):
+            tab_modules.verify_runtime_sources(*args)
+        with patch.dict(sources, {key: '0' * 64}), self.assertRaisesRegex(ValueError, 'changed'):
+            tab_modules.verify_runtime_sources(*args)
+        manifest.write_bytes(b'')
+        with self.assertRaisesRegex(ValueError, 'not compiled'):
+            tab_modules.verify_runtime_sources(*args)
 
     def test_tab_module_observations_require_all_phases(self):
         names = ['kernel32.dll', 'user32.dll']

@@ -20,6 +20,7 @@ import android_client
 import client_inventory
 import client_payload
 import lld_trace
+import tab_modules
 from go_toolchain import select_go
 from zan_sdk import ROOT, LOCK, encoded, files, is_notice, verify
 
@@ -226,7 +227,11 @@ def run(out, sdk, target):
                     report['windowsOffscreenTabs'] = json.loads((source / 'build/test/tab-modules.json').read_bytes())
                 if step in OUTPUTS:
                     report['step'] = 'compiler-inputs-' + step
-                    inputs = client_inventory.compiler_inputs(source / step_env['ZANDESK_DEPS_FILE'], source, sdk)
+                    manifest = source / step_env['ZANDESK_DEPS_FILE']
+                    inputs = client_inventory.compiler_inputs(manifest, source, sdk)
+                    if step == 'desktop':
+                        report['windowsRuntimeSources'] = tab_modules.verify_runtime_sources(
+                            sdk, manifest, inventory, report['windowsOffscreenTabs'])
                     outputs[OUTPUTS[step]] = dict(compilerInputs=inputs)
                     if step != 'linux-objects':
                         report['step'] = 'link-evidence-' + step

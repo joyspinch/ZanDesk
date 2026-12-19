@@ -2,21 +2,44 @@
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 
 
 PHASES = ('ready', 'pending', 'view', 'two-grants', 'switched', 'closed')
+# Reviewed against windowsRuntimeSources. The allocator writes the CRT names
+# byte by byte. The certificate code copies its ASCII name to a wide buffer.
+RUNTIME_NAMES = {
+    'src/runtime/mem/rt_mem_slab.zan': ('msvcrt.dll', 'ucrtbase.dll'),
+    'src/runtime/io/rt_io_addr.zan': ('crypt32.dll',),
+}
 
 
 def candidates(inventory):
     imports = inventory['neededLibraries']['windows']
     literals = inventory['payload']['libraryLiterals']['ZanDesk.exe']
-    names = sorted({name.lower() for name in imports + literals})
+    names = {name.lower() for name in imports + literals}
+    for runtime in RUNTIME_NAMES.values():
+        names.update(runtime)
+    names = sorted(names)
     if (not {'kernel32.dll', 'user32.dll'} <= set(names) or len(names) > 128
             or any(not re.fullmatch(r'[a-z0-9][a-z0-9._-]*\.dll', name) for name in names)):
         raise ValueError('invalid Windows DLL candidates')
     return names
+
+
+def verify_runtime_sources(sdk, manifest, inventory, report):
+    """Bind the offscreen candidate list to the verified desktop compilation."""
+    expected = inventory['windowsRuntimeSources']
+    if set(expected) != set(RUNTIME_NAMES) or report['candidates'] != candidates(inventory):
+        raise ValueError('incomplete Windows runtime module review')
+    inputs = {Path(line) for line in manifest.read_text(encoding='utf-8-sig').splitlines()}
+    for relative, digest in expected.items():
+        path = sdk / relative
+        if path not in inputs or sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError('Windows runtime source changed or not compiled: ' + relative)
+    return {path: dict(sha256=expected[path], candidates=list(names)) for path, names in RUNTIME_NAMES.items()}
 
 
 def observations(folder, names):

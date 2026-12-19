@@ -112,6 +112,10 @@
       "ld.lld.exe": "20.1.8",
       "llvm-ar.exe": "20.1.8"
     },
+    "windowsRuntimeSources": {
+      "src/runtime/io/rt_io_addr.zan": "37f86ee4abce7a1dc51cc503ab4c47e56a91af5f7c1b6a6c845c596ae077e069",
+      "src/runtime/mem/rt_mem_slab.zan": "ca074e75de4d2806bfb941833c115069b98eb59cd1fae66aa6dbba764d56d91a"
+    },
     "payload": {
       "appleBuild": {
         "loader": "/usr/lib/dyld",

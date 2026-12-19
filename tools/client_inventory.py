@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from zipfile import ZipFile
 
+import android_client
 import client_payload
 import linux_client
 import lld_trace
@@ -152,6 +153,10 @@ def validate(deps, files, lock, source=None):
             validate_links(name, entry.get('linkEvidence'), lock['linkEvidence'][system])
         if 'payload' in lock:
             policy = lock['payload']
+            if (system == 'android' and 'androidSelfLookup' in policy
+                    and entry.get('androidSelfLookup') != android_client.lookup_record(
+                        binary, policy['androidSelfLookup'])):
+                raise ValueError('Android self lookup mismatch for ' + name)
             if (not source or entry.get('payload') != client_payload.evidence(
                     name, binary, data, source, policy, policy['linuxXvfbStartup'], member=member)):
                 raise ValueError('client payload inventory mismatch for ' + name)

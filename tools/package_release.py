@@ -261,6 +261,9 @@ def verify_platform_files(name, data, version, policy, records):
     record = records[name]
     require(record['native']['member'] == member and record['native']['sha256'] == digest(entries[member]),
             'restored native image mismatch for ' + name)
+    if name in ANDROID and 'androidSelfLookup' in policy:
+        require(record.get('androidSelfLookup') == android_client.lookup_record(
+            entries[member], policy['androidSelfLookup']), 'restored Android self lookup mismatch for ' + name)
     payload = record['payload']
     images = {path: digest(blob) for path, blob in entries.items() if path.endswith(('.png', '.icns'))}
     require(images == payload['icons']['imagesSHA256']

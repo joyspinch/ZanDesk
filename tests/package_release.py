@@ -352,6 +352,16 @@ class OfflineTests(unittest.TestCase):
                           payload=dict(icons=icons, archiveFilesSHA256=hashes.copy()))
             with self.subTest(name=name):
                 bundle.verify_platform_files(name, data, VERSION, policy, {name: record})
+                if kind == 'apk':
+                    policy['androidSelfLookup'] = {'glue': '1' * 64, 'native': '2' * 64}
+                    with self.assertRaisesRegex(ValueError, 'Android self lookup'):
+                        bundle.verify_platform_files(name, data, VERSION, policy, {name: record})
+                    lookup = bundle.android_client.lookup_record(entries[member], policy['androidSelfLookup'])
+                    record['androidSelfLookup'] = lookup
+                    bundle.verify_platform_files(name, data, VERSION, policy, {name: record})
+                    for key in lookup:
+                        with patch.dict(lookup, {key: 'changed'}), self.assertRaisesRegex(ValueError, 'self lookup'):
+                            bundle.verify_platform_files(name, data, VERSION, policy, {name: record})
                 for path, message in [(member, 'native image'), (next(iter(images)), 'icon'),
                                       (next(iter(hashes)), 'content mismatch')]:
                     changed = entries.copy()

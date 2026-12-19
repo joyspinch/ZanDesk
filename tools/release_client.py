@@ -238,7 +238,7 @@ def run(out, sdk, target):
                     report.setdefault('loaderSources', {})[OUTPUTS[step]] = loader_sources.review(
                         paths, policy['libraryLiterals'][OUTPUTS[step]],
                         report['windowsRuntimeSources'] if step == 'desktop' else None,
-                        target=step)
+                        target=step, android_lookup=policy['androidSelfLookup'] if step in ANDROID else None)
                     outputs[OUTPUTS[step]] = dict(compilerInputs=inputs)
                     if step != 'linux-objects':
                         report['step'] = 'link-evidence-' + step
@@ -293,6 +293,11 @@ def run(out, sdk, target):
                 report['step'] = 'inspect-' + step
                 data = (stage / name).read_bytes()
                 outputs[name]['native'] = client_inventory.inspect(reader, name, data, inventory)
+                if step in ANDROID:
+                    report['step'] = 'android-self-lookup-' + step
+                    outputs[name]['androidSelfLookup'] = android_client.inspect_lookup(
+                        reader, client_inventory.native(name, data), outputs[name]['native']['format'],
+                        policy['androidSelfLookup'])
                 report['step'] = 'payload-' + step
                 startup = json.loads((build / 'linux-startup.json').read_bytes()) if name == 'ZanDesk' else None
                 outputs[name]['payload'] = client_payload.evidence(

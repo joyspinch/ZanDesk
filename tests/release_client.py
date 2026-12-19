@@ -517,6 +517,73 @@ class ClientReleaseTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 check(bad)
 
+    def test_android_self_lookup_requires_both_reviewed_inputs_and_one_active_call(self):
+        glue, native = loader_sources.GLUE, loader_sources.NATIVE
+        paths = {glue: self.root / 'Glue.zan', native: self.root / 'Native.zan'}
+        code = (b'#if ANDROID\nAndroidNative.Dlopen(Marshal.ReadIntPtr(block, 48), 6);\n'
+                b'// AndroidNative.Dlopen(fake, 6);\n#endif\n')
+        paths[glue].write_bytes(code)
+        paths[native].write_bytes(b'public static extern nint Dlopen(nint fileName, int flags);')
+        lock = {key: sha256(path.read_bytes()).hexdigest() for key, path in paths.items()}
+
+        def review(files=paths, target='android', expected=lock):
+            return loader_sources.review(files, ['libmain.so'], target=target, android_lookup=expected)
+
+        for step in ('android', 'android-x64'):
+            result = review(target=step)
+            self.assertEqual(result['unmatched'], ['libmain.so'])
+            self.assertEqual(result['unresolvedCount'], 0)
+            self.assertEqual(result['sources'][glue]['calls'], [
+                dict(api='AndroidNative.Dlopen', line=2, kind='selfLookup', flags=['RTLD_NOW', 'RTLD_NOLOAD'])])
+        self.assertEqual(review(expected=None)['unresolvedCount'], 1)
+        self.assertEqual(review(target='linux', expected=None)['inactiveCount'], 1)
+        for key in paths:
+            with self.assertRaisesRegex(ValueError, 'source missing'):
+                review({key: paths[key]})
+            with self.assertRaisesRegex(ValueError, 'source missing'):
+                review(expected={**lock, key: '0' * 64})
+        extra = self.root / 'Extra.zan'
+        extra.write_bytes(b'AndroidNative . Dlopen(other, 6);\n')
+        with self.assertRaisesRegex(ValueError, 'lookup call'):
+            review({**paths, 'source/Extra.zan': extra})
+        changed = code.replace(b', 6);', b', 2);')
+        paths[glue].write_bytes(changed)
+        with self.assertRaisesRegex(ValueError, 'lookup arguments'):
+            review(expected={**lock, glue: sha256(changed).hexdigest()})
+
+    def test_android_entry_symbols_require_correct_image_and_distinct_global_functions(self):
+        def symbol(name):
+            return dict(Symbol=dict(Name=dict(Name=name), Binding=dict(Name='Global'),
+                                    Type=dict(Name='Function'), Other=dict(Value=0),
+                                    Section=dict(Name='Undefined' if '@' in name else '.text')))
+
+        symbols = [symbol(name) for name in ('dladdr@LIBC', 'dlopen@LIBC', 'dlsym@LIBC',
+                                              'ANativeActivity_onCreate', 'android_main', 'main')]
+        summary = dict(Format='elf64-x86-64', LoadName='libmain.so')
+        with patch.object(android_client.subprocess, 'run') as run:
+            def inspect(entries=symbols, image=summary):
+                run.return_value.stdout = json.dumps([dict(FileSummary=image, DynamicSymbols=entries)]).encode()
+                run.return_value.stderr = b''
+                return android_client.inspect_lookup('reader', b'fixture', 'elf64-x86-64', {})
+
+            record = inspect()
+            self.assertEqual(record['nativeSHA256'], sha256(b'fixture').hexdigest())
+            self.assertEqual(record['exports'], ['ANativeActivity_onCreate', 'android_main', 'main'])
+            for image in (dict(summary, LoadName='other.so'), dict(summary, Format='elf64-littleaarch64')):
+                with self.assertRaisesRegex(ValueError, 'lookup image'):
+                    inspect(image=image)
+            for missing in symbols:
+                with self.assertRaisesRegex(ValueError, 'missing Android entry'):
+                    inspect([s for s in symbols if s != missing])
+            for extra in (symbol('dlopen'), symbol('main'), symbol('main@LIBC')):
+                with self.assertRaisesRegex(ValueError, 'unexpected Android entry'):
+                    inspect([*symbols, extra])
+            for index, field, value in [(0, 'Section', '.text'), (-1, 'Section', 'Undefined'),
+                                        (-1, 'Type', 'Object'), (1, 'Binding', 'Weak'), (-1, 'Other', 2)]:
+                with patch.dict(symbols[index]['Symbol'][field], {'Value' if field == 'Other' else 'Name': value}), \
+                        self.assertRaisesRegex(ValueError, 'unexpected Android entry'):
+                    inspect()
+
     def test_android_controller_excludes_desktop_backends(self):
         android_client.check_controller_binary(b'libandroid.so\0libEGL.so\0DISPLAY')
         for name in (b'libxcb.so.1', b'libxcb-randr.so.0', b'xcb_connect', b'xcb_get_image_reply',

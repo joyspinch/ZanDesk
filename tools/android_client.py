@@ -1,6 +1,7 @@
 """Use pinned Android tools and verify the final preview APKs without installing them."""
 from hashlib import sha256
 from io import BytesIO
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -10,6 +11,8 @@ from zan_sdk import encoded, files
 
 
 ARCHES = {'ZanDesk': ('arm64-v8a', 183), 'ZanDesk-x64': ('x86_64', 62)}
+LOOKUP_IMPORTS = ('dladdr@LIBC', 'dlopen@LIBC', 'dlsym@LIBC')
+ENTRY_EXPORTS = ('ANativeActivity_onCreate', 'android_main', 'main')
 PROJECT = ('VERSION', 'build.sh', 'icons/ZanDesk.png', 'client/DeskAndroidEditor.java',
            'client/DeskAndroidInput.zan', 'tools/AndroidManifest.xml.in', 'tools/android_shell.py')
 TOOL_FILES = {
@@ -127,6 +130,41 @@ def check_manifest(badging, permissions, xml, abi, version):
     for field in ('allowBackup', 'usesCleartextTraffic'):
         if not re.search(rf'android:{field}\(0x\w+\)=\(type 0x12\)0x0$', xml, re.M):
             raise ValueError('missing disabled Android setting: ' + field)
+
+
+def lookup_record(data, sources):
+    """Offline packages bind the build-time symbol review to the actual native image."""
+    return dict(sourceSHA256=sources, nativeSHA256=sha256(data).hexdigest(), soname='libmain.so',
+                imports=list(LOOKUP_IMPORTS), exports=list(ENTRY_EXPORTS), flags=['RTLD_NOW', 'RTLD_NOLOAD'])
+
+
+def inspect_lookup(reader, data, fmt, sources):
+    result = subprocess.run([reader, '--dyn-symbols', '--elf-output-style=JSON', '-'],
+                            input=data, capture_output=True, check=True, timeout=30)
+    images = json.loads(result.stdout)
+    if result.stderr or len(images) != 1:
+        raise ValueError('unexpected Android symbol reader output')
+    image = images[0]
+    summary = image['FileSummary']
+    if summary['Format'] != fmt or summary['LoadName'] != 'libmain.so':
+        raise ValueError('unexpected Android self lookup image')
+    required = {name.partition('@')[0]: name for name in LOOKUP_IMPORTS + ENTRY_EXPORTS}
+    found = set()
+    for item in image['DynamicSymbols']:
+        symbol = item['Symbol']
+        name = symbol['Name']['Name']
+        base = name.partition('@')[0]
+        if base not in required:
+            continue
+        section = 'Undefined' if name in LOOKUP_IMPORTS else '.text'
+        if (name != required[base] or name in found or symbol['Binding']['Name'] != 'Global'
+                or symbol['Type']['Name'] != 'Function' or symbol['Other']['Value'] != 0
+                or symbol['Section']['Name'] != section):
+            raise ValueError('unexpected Android entry symbol: ' + base)
+        found.add(name)
+    if found != set(required.values()):
+        raise ValueError('missing Android entry symbol')
+    return lookup_record(data, sources)
 
 
 def check_controller_binary(data):

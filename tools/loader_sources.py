@@ -10,7 +10,8 @@ TOKEN = re.compile(
     r'//[^\n]*|/\*[\s\S]*?\*/|@"(?:[^"]|"")*"|' + STRING + r"|'(?:\\.|[^'\\\n])*'|"
     r'(?m:^[ \t]*#[ \t]*(?P<directive>if|elif|else|endif)\b)|'
     r'\b(?P<api>Interop\.(?:Load|Entry|PosixLoad|WinLoad|LoadLibrarySafe|MapLibraryName)'
-    r'|Pal\.Library\.(?:LoadLibrary|MapLibraryName)|WinLoadLibrary[AW]|PosixDlopen)\s*\('
+    r'|Pal\.Library\.(?:LoadLibrary|MapLibraryName)|WinLoadLibrary[AW]|PosixDlopen'
+    r'|AndroidNative\s*\.\s*Dlopen)\s*\('
     r'|\bprivate\s+const\s+string\s+Quartz\s*=\s*(?P<quartz>' + STRING + r')\s*;')
 PART = r'"[a-zA-Z0-9_./+-]+"'
 ARGUMENT = re.compile(r'\s*(?:\(nint\)\s*)?(' + PART + r'(?:\s*\+\s*' + PART +
@@ -20,6 +21,10 @@ FORWARDS = {
     'sdk/stdlib/System/Platform/Windows/WindowsLibraryLoader.zan': 'wname',
     'sdk/stdlib/System/Platform/Posix/PosixLibraryLoader.zan': 'name',
 }
+ANDROID_GUI = 'sdk/packages/Zan.Gui/src/Zan/Gui/Platform/Android/'
+GLUE = ANDROID_GUI + 'AndroidGlue.zan'
+NATIVE = ANDROID_GUI + 'AndroidNative.zan'
+SELF_LOOKUP = 'AndroidNative.Dlopen'
 
 
 # TargetSpec.DefaultDefines for the release steps in build.sh (no test defines).
@@ -134,6 +139,7 @@ def calls(relative, text, reviewed, target, file_defines):
         api = token['api']
         if not api:
             continue
+        api = re.sub(r'\s+', '', api)
         start = token.end()
         if api in ('WinLoadLibraryA', 'WinLoadLibraryW', 'PosixDlopen') and re.match(
                 r'\s*(?:nint|string)\s+\w+', text[start:start+80]):
@@ -159,7 +165,25 @@ def calls(relative, text, reviewed, target, file_defines):
         yield dict(line=text.count('\n', 0, token.start()) + 1, api=api, kind=kind), names
 
 
-def review(paths, literals, windows_sources=None, *, target=None):
+def verify_android_lookup(paths, sources, expected):
+    """Classify the one reviewed dladdr -> dlopen(RTLD_NOLOAD) call, never a library name."""
+    if set(expected) != {GLUE, NATIVE} or any(
+            key not in paths or sha256(paths[key].read_bytes()).hexdigest() != digest
+            for key, digest in expected.items()):
+        raise ValueError('Android self lookup source missing or changed')
+    sites = [(key, site) for key, source in sources.items() for site in source['calls']
+             if site['api'] == SELF_LOOKUP and site['kind'] != 'inactiveBranch']
+    if (len(sites) != 1 or sites[0][0] != GLUE or sites[0][1]['kind'] != 'unresolved'
+            or sources[GLUE]['sha256'] != expected[GLUE]):
+        raise ValueError('unexpected Android self lookup call')
+    site = sites[0][1]
+    line = paths[GLUE].read_text(encoding='utf-8-sig').splitlines()[site['line'] - 1]
+    if 'AndroidNative.Dlopen(Marshal.ReadIntPtr(block, 48), 6);' not in line:
+        raise ValueError('unexpected Android self lookup arguments')
+    site.update(kind='selfLookup', flags=['RTLD_NOW', 'RTLD_NOLOAD'])
+
+
+def review(paths, literals, windows_sources=None, *, target=None, android_lookup=None):
     """Report only relative source locations and names already in the inventory."""
     reviewed = {}
     if windows_sources:
@@ -171,11 +195,10 @@ def review(paths, literals, windows_sources=None, *, target=None):
                 reviewed['sdk/' + file, api, arg] = name
     known = set(literals)
     matched, files = set(), {}
-    unresolved = 0
     inactive = 0
     for relative, path in sorted(paths.items()):
         data = path.read_bytes()
-        if not any(tag in data for tag in (b'Interop.', b'Pal.Library.', b'WinLoadLibrary', b'PosixDlopen')):
+        if not any(tag in data for tag in (b'Interop.', b'Pal.Library.', b'WinLoadLibrary', b'Dlopen')):
             continue
         sites = []
         digest = sha256(data).hexdigest()
@@ -183,13 +206,17 @@ def review(paths, literals, windows_sources=None, *, target=None):
         for site, names in calls(relative, data.decode('utf-8-sig'), reviewed, target, file_defines):
             if site['kind'] == 'inactiveBranch':
                 inactive += 1
-            if site['kind'] in ('unresolved', 'unknownBranch'):
-                unresolved += 1
             if names and names[0] in known and not site['api'].endswith('MapLibraryName'):
                 site['candidate'] = names[0]
                 matched.add(names[0])
             sites.append(site)
         if sites:
             files[relative] = dict(sha256=digest, calls=sites)
+    if android_lookup is not None:
+        if target not in ('android', 'android-x64'):
+            raise ValueError('unexpected Android self lookup target')
+        verify_android_lookup(paths, files, android_lookup)
+    unresolved = sum(site['kind'] in ('unresolved', 'unknownBranch')
+                     for source in files.values() for site in source['calls'])
     return dict(inputCount=len(paths), matched=sorted(matched), unmatched=sorted(known - matched),
                 unresolvedCount=unresolved, inactiveCount=inactive, sources=files)

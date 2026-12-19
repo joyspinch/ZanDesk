@@ -117,6 +117,10 @@
       "src/runtime/mem/rt_mem_slab.zan": "ca074e75de4d2806bfb941833c115069b98eb59cd1fae66aa6dbba764d56d91a"
     },
     "payload": {
+      "androidSelfLookup": {
+        "sdk/packages/Zan.Gui/src/Zan/Gui/Platform/Android/AndroidGlue.zan": "7b938cccd23e8b84da79a7c6657a8b3056b8da7e8bce54b631ac1adc6e643ce0",
+        "sdk/packages/Zan.Gui/src/Zan/Gui/Platform/Android/AndroidNative.zan": "848bf44ef9f47a8c12df53fb4f7c88278b85cda73eb2826fe953943f30839ce3"
+      },
       "appleBuild": {
         "loader": "/usr/lib/dyld",
         "libraries": [

@@ -13,14 +13,14 @@ mkdir -p "$out"
 suffix=
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) suffix=.exe;; esac
 compile() {
-    local verbose=()
-    if [[ -n ${ZANDESK_VERBOSE:-} ]]; then verbose=(--verbose); fi
-    "$compiler" --auto-stdlib "${flags[@]}" "${verbose[@]}" "$@"
+    "$compiler" --auto-stdlib "${flags[@]}" "$@"
 }
 client() {
     local deps=()
+    local verbose=()
     if [[ -n ${ZANDESK_DEPS_FILE:-} ]]; then deps=(--emit-deps "$ZANDESK_DEPS_FILE"); fi
-    compile "${deps[@]}" client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan client/Frames*.zan client/Pairing.zan client/PeerLink.zan \
+    if [[ -n ${ZANDESK_VERBOSE:-} ]]; then verbose=(--verbose); fi
+    compile "${deps[@]}" "${verbose[@]}" client/AssistTools.zan client/DeskSession.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan client/Frames*.zan client/Pairing.zan client/PeerLink.zan \
         helper/MouseOutput.zan --embed VERSION=desk-version.txt --embed config/app.json=client-defaults.json --embed client/DeskWindow.html=desk-window.html --embed client/assistance.svg=assistance.svg --embed icons/ZanDesk.png=desk-logo.png "$@"
 }
 server() {

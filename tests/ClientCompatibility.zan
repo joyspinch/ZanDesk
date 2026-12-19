@@ -26,13 +26,15 @@ class ClientCompatibility {
         if (image != null) { image.Dispose(); }
         ClientCompatibility.Check(!session.Control() && !session.Key(13), "Expected view only");
     }
-    static void Host(DeskSession session, bool deny) {
-        session.Start(true, "", "", "", 0, true);
+    static void Host(DeskSession session, bool deny, bool relay) {
+        if (relay) { session.Start(true, "", "", "127.0.0.1", session.ServerPort()); }
+        else { session.Start(true, "", "", "", 0, true); }
         for (int i = 0; i < 400 && !session.InviteReady(); i++) { Thread.Sleep(10); }
         ClientCompatibility.Check(session.InviteReady(), "Local invitation");
         File.WriteAllText("invite", session.Code() + session.Password());
         File.WriteAllText("ready", "ok");
         ClientCompatibility.State(session, 2);
+        ClientCompatibility.Check(session.Relayed() == relay, "Host route");
         ClientCompatibility.Check(Frames.captures == 0 && !session.Control() && !session.ToolsReady(), "Before consent");
         if (deny) { session.Stop(); return; }
         session.Approve();
@@ -61,13 +63,15 @@ class ClientCompatibility {
         ClientCompatibility.Check(!session.Control() && session.State() == 3, "Expected view-only resume");
         session.Stop();
     }
-    static void Viewer(DeskSession session, bool deny) {
+    static void Viewer(DeskSession session, bool deny, bool relay) {
         ClientCompatibility.Wait("ready");
         string invite = File.ReadAllText("invite");
-        session.Start(false, invite.Substring(0, 8), invite.Substring(8), "127.0.0.1", 0, true);
+        session.Start(false, invite.Substring(0, 8), invite.Substring(8), "127.0.0.1", relay ? session.ServerPort() : 0, !relay);
         ClientCompatibility.Check(session.Running(), "Local viewer");
+        ClientCompatibility.Check(!session.Key(13) && !session.SendClipboard("early"), "Input before consent");
         if (!deny) {
             ClientCompatibility.State(session, 3);
+            ClientCompatibility.Check(session.Relayed() == relay, "Viewer route");
             ClientCompatibility.Frame(session);
             File.WriteAllText("viewed", "ok");
             for (int i = 0; i < 400 && !session.Control(); i++) { Thread.Sleep(10); }
@@ -86,14 +90,20 @@ class ClientCompatibility {
             File.WriteAllText("resumed", "ok");
         }
         ClientCompatibility.State(session, 0);
+        ClientCompatibility.Check(session.Relayed() == relay && session.Status().Contains("对方已拒绝或结束协助"), "Peer end on expected route");
+        ClientCompatibility.Check(session.TakeImage() == null && !session.Key(13) && !session.SendClipboard("late"), "After close");
     }
     static void Main() {
         DeskSession session = new DeskSession();
         string role = Environment.GetEnvironmentVariable("ZANDESK_TEST_ROLE");
         bool deny = File.Exists("deny");
+        bool relay = File.Exists("relay");
         try {
-            if (role == "host") { ClientCompatibility.Host(session, deny); }
-            else if (role == "viewer") { ClientCompatibility.Viewer(session, deny); }
+            if (relay) {
+                ClientCompatibility.Check(session.ServerIp() == "127.0.0.1" && session.ServerPort() > 0, "Loopback relay required");
+            }
+            if (role == "host") { ClientCompatibility.Host(session, deny, relay); }
+            else if (role == "viewer") { ClientCompatibility.Viewer(session, deny, relay); }
             else { throw new Exception("Missing test role"); }
             for (int i = 0; i < 300 && session.Running(); i++) { Thread.Sleep(10); }
             ClientCompatibility.Check(!session.Running() && !session.ToolsReady() && !session.Control(), "Stop cleanup");

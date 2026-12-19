@@ -1,6 +1,7 @@
 """Exercise both roles of the baseline and HEAD Windows session code on loopback."""
 import argparse
 from contextlib import ExitStack
+from hashlib import sha256
 from io import BytesIO
 import json
 import os
@@ -13,7 +14,10 @@ from zipfile import ZipFile
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT / 'tools'))
+from fallback import run_relay
+from go_toolchain import select_go
 from release_client import environment
 from zan_sdk import LOCK, verify
 
@@ -38,20 +42,28 @@ def build(folder, revision, env):
     return program
 
 
+def build_server(folder, revision, env):
+    source = subprocess.check_output(['git', 'archive', '--format=zip', revision, '--',
+                                      'accounts/*.go', 'accounts/go.mod', 'accounts/go.sum'], cwd=ROOT)
+    with ZipFile(BytesIO(source)) as archive:
+        archive.extractall(folder)
+    program = folder / 'server.exe'
+    subprocess.run(['go', 'build', '-trimpath', '-buildvcs=false', '-o', program, '.'],
+                   cwd=folder / 'accounts', env=env, check=True, timeout=180)
+    return program
+
+
 def stop(proc):
     if proc.poll() is None:
         proc.kill()
     proc.wait(timeout=5)
 
 
-def exercise(folder, host, viewer, deny, env):
-    folder.mkdir()
-    if deny:
-        (folder / 'deny').touch()
+def direct(folder, clients):
     with ExitStack() as stack:
         procs = []
-        for role, program in (('host', host), ('viewer', viewer)):
-            proc = subprocess.Popen([program], cwd=folder, env=dict(env, ZANDESK_TEST_ROLE=role))
+        for program, env in clients:
+            proc = subprocess.Popen([program], cwd=folder, env=env)
             stack.callback(stop, proc)
             procs.append(proc)
         deadline = monotonic() + 30
@@ -61,34 +73,69 @@ def exercise(folder, host, viewer, deny, env):
             sleep(.05)
         if any(proc.returncode for proc in procs):
             raise RuntimeError(f'peer failed in {folder.name}')
+
+
+def exercise(folder, host, viewer, deny, env, server):
+    folder.mkdir()
+    if deny:
+        (folder / 'deny').touch()
+    clients = [(program, dict(env, ZANDESK_TEST_ROLE=role))
+               for role, program in (('host', host), ('viewer', viewer))]
+    dropped = [0, 0]
+    if server is None:
+        direct(folder, clients)
+    else:
+        (folder / 'relay').touch()
+        dropped = run_relay(server, folder, clients, (0, 1))
     for role in ('host', 'viewer'):
         if (folder / (role + '-pass')).read_bytes() != b'ok':
             raise RuntimeError(f'incomplete {role} in {folder.name}')
     if any((folder / marker).exists() for marker in ('unexpected', 'events')):
         raise RuntimeError('unexpected simulated input')
-    for marker in ('captured', 'viewed', 'clicked', 'revoked', 'resumed'):
-        if (folder / marker).exists() == deny:
+    for marker, value in (('captured', b'synthetic'), ('viewed', b'ok'), ('clicked', b'right'),
+                          ('revoked', b'ok'), ('resumed', b'ok')):
+        path = folder / marker
+        if path.exists() == deny or (not deny and path.read_bytes() != value):
             raise RuntimeError(f'unexpected {marker} result in {folder.name}')
-    print('PASS', folder.name)
+    print('PASS', folder.name, flush=True)
+    return dropped
 
 
 def run(sdk):
     head = subprocess.check_output(['git', 'rev-parse', '--verify', 'HEAD'], cwd=ROOT, text=True).strip()
-    lock = json.loads(subprocess.check_output(['git', 'show', head + ':' + LOCK.name], cwd=ROOT))
+    lock_bytes = subprocess.check_output(['git', 'show', head + ':' + LOCK.name], cwd=ROOT)
+    lock = json.loads(lock_bytes)
     verify(sdk, lock)
     with TemporaryDirectory() as work:
         temp = Path(work)
         env = environment(sdk, temp)
+        go = select_go(ROOT, env)
         old = build(temp / 'baseline', BASELINE, env)
         new = build(temp / 'head', head, env)
+        routes = [('direct', None), ('old-relay', build_server(temp / 'old-service', BASELINE, env)),
+                  ('new-relay', build_server(temp / 'new-service', head, env))]
         verify(sdk, lock)
-        print('Testing', BASELINE, head)
-        for name, host, viewer in (('old-host', old, new), ('new-host', new, old)):
-            exercise(temp / (name + '-deny'), host, viewer, True, env)
-            exercise(temp / (name + '-approve'), host, viewer, False, env)
+        print('Testing', BASELINE, head, go, flush=True)
+        results = []
+        for route, server in routes:
+            for name, host, viewer in (('old-host', old, new), ('new-host', new, old)):
+                for decision in ('deny', 'approve'):
+                    dropped = exercise(temp / f'{route}-{name}-{decision}', host, viewer,
+                                       decision == 'deny', env, server)
+                    results.append(dict(route=route, host=name, decision=decision, droppedDirect=dropped))
+        return dict(baseline=BASELINE, revision=head, go=go, sdkLockSHA256=sha256(lock_bytes).hexdigest(),
+                    transport='loopback', adapters='synthetic', passed=results)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sdk', type=Path, default=os.environ.get('ZANDESK_SDK', ROOT / 'build/zan-0.2.22/sdk'))
-    run(parser.parse_args().sdk.resolve())
+    parser.add_argument('--report', type=Path, help='write a new JSON report only on full success')
+    args = parser.parse_args()
+    if args.report and args.report.exists():
+        parser.error('report already exists')
+    report = run(args.sdk.resolve())
+    if args.report:
+        with args.report.open('x', encoding='utf-8', newline='\n') as output:
+            json.dump(report, output, indent=2, sort_keys=True)
+            output.write('\n')

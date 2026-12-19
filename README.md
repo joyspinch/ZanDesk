@@ -199,6 +199,8 @@ python -I tools/release_client.py --target android --out build/android-run-01
 
 `status.json` 中的 `zanWarnings` 按构建步骤统计 Zan 编译器警告编号和次数。`test-accounts` 与 `test` 是测试程序，`desktop`、`android`、`android-x64` 等是各发布目标。某一步的空对象表示该步骤未检测到带编号的 Zan 警告。该统计不包含 Java 等其他工具的提示，也不保存原始日志和本机路径。
 
+`tools/release_client.py` 在 `test-accounts`、`test` 和 `desktop` 三个 Windows 步骤检查 K0004、S0203 和 W2216。任一编号再次出现都会停止该次构建，失败阶段和计数保存在 `status.json`。其他编号继续记录。单独运行 `bash build.sh test` 时可直接查看编译器输出。
+
 客户端发布还需要 PATH 中的 `llvm-readobj.exe`。`platforms.lock.json` 的 `clientInventory` 记录当前使用的 LLVM 19.1.5 工具摘要、各平台直接导入的动态库、可复核的链接输入路径和库参数。工具、目标格式、导入库或链接清单不符时发布停止。变更依赖时请复核新旧差异及许可，再更新锁文件。离线合包和恢复无需 LLVM。
 
 `DEPENDENCIES.json` 的 `availablePackages` 列出快照内全部包及其版本和许可。`buildOutputs` 按客户端产物分别记录以下信息。
@@ -212,7 +214,8 @@ python -I tools/release_client.py --target android --out build/android-run-01
 - `trace.resolvedLibraries` 记录按库名匹配到的唯一文件及摘要，`archiveSHA256` 和 `extractedMembers` 分别记录归档摘要及重放时提取的成员。构建和合包按目标复核 `traceSHA256`。更新 SDK、链接参数或代码导致清单变化时，需核对实际差异后再更新锁文件。
 - Linux 在生成程序的同一次链接中向 GNU ld 传递两次 `--trace`。`trace.systemFiles` 记录打开的系统文件及摘要，路径以 `system/` 代替解析符号链接后的 `/usr/lib/`。`trace.extractedMembers` 记录从每份归档提取的成员，空数组表示没有提取成员。发布构建和离线合包都按平台锁复核。链接器仍可能裁剪已提取成员中的未用代码。运行时直接依赖另见 `native`。
 - `payload.libraryLiterals` 从原生程序中提取具有 Zan 0.2.22 字符串标记的完整库名和系统框架路径。这些候选可能与直接导入重叠，可能来自未执行的分支，也可能漏掉动态拼接的路径。不能用它推断某个库已经加载。
-- Windows 可以单独运行 `bash build.sh test-tabs`。离屏标签测试只查询自身进程，在窗口就绪、等待同意、观看合成画面、两台分别授权、切换标签、关窗后，逐项核查平台锁中的直接导入和 DLL 名称候选。已加载的候选须来自系统目录。结果写入 `build/test/tab-modules.json`。从包含该测试的提交构建 Windows 或全平台客户端时，`client/status.json` 的 `windowsOffscreenTabs` 也会记录结果。该测试使用 CPU 后端和模拟适配器，无法覆盖采样间隔内的短暂加载、候选集以外的模块或真实桌面采集。
+- Windows 可以单独运行 `bash build.sh test-tabs`。离屏标签测试只查询自身进程，在窗口就绪、等待同意、观看合成画面、两台分别授权、切换标签、关窗后，逐项核查直接导入、库名字面量和运行库在缓冲区内构造的候选名称。已加载的候选须来自系统目录。结果写入 `build/test/tab-modules.json`。该测试使用 CPU 后端和模拟适配器，无法覆盖采样间隔内的短暂加载、候选集以外的模块或真实桌面采集。
+- 构建 Windows 或全平台客户端时，`status.json` 的 `windowsOffscreenTabs` 记录上述观察，`windowsRuntimeSources` 单列已复查的源码与候选名。`rt_mem_slab.zan` 构造 `msvcrt.dll` 和 `ucrtbase.dll`，`rt_io_addr.zan` 将 `crypt32.dll` 转成宽字符。发布脚本核对桌面编译输入与 `platforms.lock.json` 中的文件摘要。升级 SDK 时若这些文件变化，需重新检查缓冲区内容及调用位置，同步更新 `tools/tab_modules.py` 和锁文件。
 - `payload.linuxXvfbStartup` 在独立的 Linux Xvfb 窗口出现约半秒后，读取当前测试子进程的可执行文件映射，核对设备号和 inode。记录 `/usr/lib` 下的系统库摘要、Ubuntu 包版本及 `/usr/share/doc` 下版权声明的相对路径与摘要。只覆盖 CPU 后端开窗时刻，包含间接依赖，无法覆盖所有运行阶段或其他平台。
 - `payload.embedded` 核对原生程序中带标记的资源名与数量。5 个应用输入来自 Git 快照和 `build.sh`，另有 Zan.Gui 的样式和图标库。`sourceSHA256` 对应编译前的源文件。Windows 和 Linux 新构建的客户端还会用 SDK 读取 19 项内嵌资源并记录 `runtimeResourceSHA256`，其他平台仍待验证运行时读取内容。`payload.icons` 记录 Windows ICO 内各幅图像及 Apple、Android 归档内图标的摘要。Linux 复用内嵌的 PNG。
 - 新构建的 `payload.archiveFilesSHA256` 记录 Apple 的 `Info.plist`、IPA 的 `PkgInfo` 和 Android 的 `AndroidManifest.xml`、`classes.dex`、`resources.arsc`。构建和离线合包会核对完整文件列表、这些文件的内容摘要及 Apple 文件权限。更改版本号、权限声明、Android 编辑器或打包模板时需复核文件差异并更新 `platforms.lock.json`。合包旧快照时仍使用对应提交的校验规则。

@@ -161,8 +161,12 @@ def run(out, sdk, target):
                 report['go'] = select_go(source, env)
             platforms = json.loads((source / 'platforms.lock.json').read_bytes())
             inventory = platforms['clientInventory']
+            report['step'] = 'verify-native-tools'
+            report['nativeTools'] = client_inventory.native_tools(sdk, lock, inventory['nativeTools'])
             report['step'] = 'verify-payload-inputs'
             policy = inventory['payload']
+            if policy['appleBuild']['lld'] != report['nativeTools']['ld.lld.exe']:
+                raise ValueError('Apple linker version differs from SDK')
             if set(policy['archiveFilesSHA256']) != {'zip', 'ipa', 'apk'}:
                 raise ValueError('missing archive file policy')
             client_payload.check_tools(policy, 'ios' in steps or 'android' in steps)

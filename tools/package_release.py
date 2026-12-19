@@ -15,6 +15,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED, ZIP_STORED
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_client
+import apple_client
 import client_inventory
 import client_payload
 import lld_trace
@@ -220,6 +221,10 @@ def assemble(matrix):
     if 'clientInventory' in platforms:
         inventory = platforms['clientInventory']
         require(client.get('reader') == inventory['reader'], 'client reader mismatch')
+        if 'nativeTools' in inventory:
+            require(client.get('nativeTools') == inventory['nativeTools']
+                    and inventory['nativeTools']['ld.lld.exe'] == inventory['payload']['appleBuild']['lld'],
+                    'client native tool mismatch')
         if 'payload' in inventory:
             client_payload.check_tools(inventory['payload'], False)
         client_inventory.validate(deps, {name: files[name] for name in client_inventory.BINARIES}, inventory, source)
@@ -263,6 +268,10 @@ def verify_platform_files(name, data, version, policy, records):
             'restored icon mismatch for ' + name)
     actual = client_payload.archive_files(kind, data, member, images, policy['archiveFilesSHA256'][kind])
     require(actual == payload.get('archiveFilesSHA256'), 'restored archive inventory mismatch for ' + name)
+    if name in APPLE and 'appleBuild' in policy:
+        plist = next(path for path in actual if path.endswith('/Info.plist'))
+        build = apple_client.evidence(name, entries[member], entries[plist], policy['appleBuild'])
+        require(build == payload.get('appleBuild'), 'restored Apple build mismatch for ' + name)
 
 
 def verify_desktop_resources(binary, client, policy, records):

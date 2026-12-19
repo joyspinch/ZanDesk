@@ -108,7 +108,20 @@
     }
   },
   "clientInventory": {
+    "nativeTools": {
+      "ld.lld.exe": "20.1.8",
+      "llvm-ar.exe": "20.1.8"
+    },
     "payload": {
+      "appleBuild": {
+        "loader": "/usr/lib/dyld",
+        "libraries": [
+          {"path": "/usr/lib/libSystem.B.dylib", "current": "1356.0", "compatibility": "1.0"}
+        ],
+        "lld": "20.1.8",
+        "ios": {"minimumOS": "15.0", "sdk": "15.0"},
+        "macos": {"minimumOS": "11.0", "sdk": "11.0"}
+      },
       "archiveFilesSHA256": {
         "apk": {
           "AndroidManifest.xml": "5c39e008dbcc57a3ca00a2352e6fb4d55325bf63175a14e684b50a5ab6e31da5",

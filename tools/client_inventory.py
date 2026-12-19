@@ -26,6 +26,25 @@ BINARIES = {
 }
 
 
+def native_tools(sdk, sdk_lock, expected):
+    """Read versions only from the two SDK programs pinned by the build commit."""
+    result = {}
+    for name, pattern in [('ld.lld.exe', r'^LLD ([0-9.]+)(?: |$)'),
+                          ('llvm-ar.exe', r'^\s*LLVM version ([0-9.]+)$')]:
+        relative = 'build/' + name
+        path = sdk / relative
+        if sha256(path.read_bytes()).hexdigest() != sdk_lock['inputs'][relative]['sha256']:
+            raise ValueError('native tool checksum mismatch: ' + name)
+        output = subprocess.check_output([path, '--version'], encoding='ascii', timeout=15)
+        versions = re.findall(pattern, output, re.M)
+        if len(versions) != 1 or not re.fullmatch(r'\d+\.\d+\.\d+', versions[0]):
+            raise ValueError('invalid native tool version: ' + name)
+        result[name] = versions[0]
+    if result != expected:
+        raise ValueError('native tool version drift')
+    return result
+
+
 def reader(lock):
     location = shutil.which('llvm-readobj.exe')
     if not location:

@@ -186,6 +186,19 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'endpoints'):
             bundle.assemble(self.matrix)
 
+    def test_reject_unrecorded_native_tools(self):
+        lock = dict(reader={}, nativeTools={'ld.lld.exe': '20.1.8', 'llvm-ar.exe': '20.1.8'},
+                    payload=dict(appleBuild=dict(lld='20.1.8')))
+        self.source['platforms.lock.json'] = self.clients['platforms.lock.json'] = bundle.encode(
+            dict(clientInventory=lock))
+        write_inputs(self.inputs, self.clients)
+        status = self.matrix / 'client/status.json'
+        client = dict(json.loads(status.read_bytes()), reader={})
+        for tools in (None, {}, {**lock['nativeTools'], 'llvm-ar.exe': '20.1.7'}):
+            status.write_bytes(bundle.encode(dict(client, nativeTools=tools)))
+            with self.assertRaisesRegex(ValueError, 'native tool mismatch'):
+                bundle.assemble(self.matrix)
+
     def test_native_and_compiler_inventory_bound_to_outputs(self):
         reader = {'version': 'fixture', 'sha256': 'a' * 64}
         libs = {system: ['test'] for system in ('apple', 'windows', 'android', 'linux')}
@@ -354,6 +367,14 @@ class OfflineTests(unittest.TestCase):
                 if kind != 'apk':
                     with self.assertRaisesRegex(ValueError, 'file mode'):
                         bundle.verify_platform_files(name, bundle.archive(entries), VERSION, policy, {name: record})
+                    with patch.object(bundle.apple_client, 'evidence', return_value={'sdk': '15.0'}) as check:
+                        locked = dict(policy, appleBuild={'fixture': True})
+                        with self.assertRaisesRegex(ValueError, 'Apple build mismatch'):
+                            bundle.verify_platform_files(name, data, VERSION, locked, {name: record})
+                        record['payload']['appleBuild'] = {'sdk': '15.0'}
+                        bundle.verify_platform_files(name, data, VERSION, locked, {name: record})
+                        plist = next(path for path in entries if path.endswith('/Info.plist'))
+                        check.assert_called_with(name, entries[member], entries[plist], locked['appleBuild'])
                 record['payload']['archiveFilesSHA256'].clear()
                 with self.assertRaisesRegex(ValueError, 'archive inventory'):
                     bundle.verify_platform_files(name, data, VERSION, policy, {name: record})

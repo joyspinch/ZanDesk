@@ -7,6 +7,7 @@ import sys
 from zipfile import ZipFile
 import zlib
 
+import apple_client
 import lld_trace
 
 
@@ -192,6 +193,10 @@ def evidence(name, binary, data, source, lock, startup=None, *, member=''):
         if kind != 'exe' and 'archiveFilesSHA256' in lock:
             result['archiveFilesSHA256'] = archive_files(
                 kind, data, member, result['icons']['imagesSHA256'], lock['archiveFilesSHA256'][kind])
+            if name in apple_client.TARGETS and 'appleBuild' in lock:
+                plist = next(path for path in result['archiveFilesSHA256'] if path.endswith('/Info.plist'))
+                with ZipFile(BytesIO(data)) as z:
+                    result['appleBuild'] = apple_client.evidence(name, binary, z.read(plist), lock['appleBuild'])
     if name == 'ZanDesk':
         if not startup or startup != lock['linuxXvfbStartup']:
             raise ValueError('Linux startup evidence mismatch')

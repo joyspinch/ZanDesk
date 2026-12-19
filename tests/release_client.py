@@ -3,6 +3,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+import plistlib
 import struct
 import sys
 import tarfile
@@ -17,6 +18,7 @@ import release_client
 import zan_sdk
 import android_client
 import android_notices
+import apple_client
 import linux_client
 import lld_trace
 import package_windows
@@ -302,6 +304,22 @@ class ClientReleaseTests(unittest.TestCase):
         (docs / 'copyright').write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'notice changed'):
             linux_client.collect_notices(report, docs, common)
+
+    def test_sdk_native_tool_versions(self):
+        expected = {'ld.lld.exe': '20.1.8', 'llvm-ar.exe': '20.1.8'}
+        args = self.sdk, self.lock, expected
+        lld = 'LLD 20.1.8 (compatible with GNU linkers)\n'
+        ar = 'LLVM (http://llvm.org/):\n  LLVM version 20.1.8\n  Optimized build.\n'
+        with patch.object(inventory.subprocess, 'check_output', side_effect=[lld, ar]):
+            self.assertEqual(inventory.native_tools(*args), expected)
+        for output in ([lld, ar + ar], [lld, 'LLVM version unknown'], [lld, ar.replace('20.1.8', '20.1.7')]):
+            with patch.object(inventory.subprocess, 'check_output', side_effect=output), \
+                    self.assertRaisesRegex(ValueError, 'version'):
+                inventory.native_tools(*args)
+        (self.sdk / 'build/ld.lld.exe').write_bytes(b'different')
+        with patch.object(inventory.subprocess, 'check_output') as command, self.assertRaisesRegex(ValueError, 'checksum'):
+            inventory.native_tools(*args)
+        command.assert_not_called()
 
     def test_payload_tool_versions(self):
         tools = dict(python=sys.version.split()[0], zlib=payload.zlib.ZLIB_RUNTIME_VERSION)
@@ -626,6 +644,47 @@ class ClientReleaseTests(unittest.TestCase):
             files['lib.a'] = b'changed'
             with self.assertRaisesRegex(ValueError, 'explicit input'):
                 lld_trace.evidence(*args, b'program', bytes)
+
+    def test_apple_load_table_and_plist_binding(self):
+        lock = json.loads((release_client.ROOT / 'platforms.lock.json').read_bytes())['clientInventory']['payload']['appleBuild']
+        loader = struct.pack('<3I20s', 14, 32, 12, b'/usr/lib/dyld')
+        library = struct.pack('<6I32s', 12, 56, 24, 0, 1356 << 16, 1 << 16, b'/usr/lib/libSystem.B.dylib')
+
+        def image(cpu, *records):
+            table = b''.join(records)
+            return struct.pack('<8I', 0xfeedfacf, cpu, 0, 2, len(records), len(table), 0, 0) + table
+
+        for name, (system, cpu) in apple_client.TARGETS.items():
+            ios = system == 'ios'
+            key = 'MinimumOSVersion' if ios else 'LSMinimumSystemVersion'
+            major = 15 if ios else 11
+            info = dict(CFBundleExecutable='ZanDesk', **{key: f'{major}.0'})
+            plist = plistlib.dumps(info)
+            version = struct.pack('<8I', 50, 32, 2 if ios else 1, major << 16, major << 16, 1, 4, 0x140108)
+            binary = image(cpu, loader, version, library)
+            result = apple_client.evidence(name, binary, plist, lock)
+            self.assertEqual(result['system'], system)
+            self.assertEqual(result['sdk'], info[key])
+            self.assertEqual(result['libraries'], lock['libraries'])
+            for bad in (b'', binary[:-1], image(cpu + 1, loader, version, library),
+                        image(cpu, loader, version, library, loader), image(cpu, loader, library),
+                        image(cpu, version, library), image(cpu, loader, version, version, library),
+                        image(cpu, loader, version, library, struct.pack('<2I', 0x8000001c, 8)),
+                        image(cpu, loader, version, library.replace(b'libSystem', b'libSample')),
+                        image(cpu, loader, version, library, library),
+                        image(cpu, loader, version, library[:4] + bytes(4) + library[8:]),
+                        image(cpu, loader[:8] + bytes(4) + loader[12:], version, library),
+                        image(cpu, loader[:-1] + b'x', version, library)):
+                with self.assertRaises(ValueError):
+                    apple_client.evidence(name, bad, plist, lock)
+            for position in (8, 12, 16, 20, 24, 28):
+                changed = bytearray(version)
+                changed[position] ^= 1
+                with self.assertRaises(ValueError):
+                    apple_client.evidence(name, image(cpu, loader, changed, library), plist, lock)
+            for field in (key, 'CFBundleExecutable'):
+                with self.assertRaisesRegex(ValueError, 'minimum OS'):
+                    apple_client.evidence(name, binary, plistlib.dumps({**info, field: 'different'}), lock)
 
     def test_apple_stub_inventory_per_platform(self):
         log = self.root / 'apple.log'

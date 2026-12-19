@@ -313,6 +313,53 @@ class ClientReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'invalid client link evidence'):
                 inventory.validate(deps, {name: b'native'}, lock)
 
+    def test_apple_stub_inventory_per_platform(self):
+        log = self.root / 'apple.log'
+        stubs = {target: [f'sdk/toolchain/{target}/libc++abi.tbd'] for target in ('ios', 'macos')}
+        expected = dict(inputs=[], flags=[], stubs=stubs)
+        for target, name, wrong in (('ios', 'ZanDesk.ipa', 'ZanDesk-macos-x64.zip'),
+                                    ('macos', 'ZanDesk-macos-arm64.zip', 'ZanDesk.ipa')):
+            path = self.root / stubs[target][0]
+            path.write_bytes(target.encode())
+            log.write_text(f'[link] ld.lld -flavor darwin "{path}"\n', encoding='utf8')
+            evidence = inventory.link_evidence(log, self.root / 'src', self.sdk)
+            inventory.validate_links(name, evidence, expected)
+            self.assertEqual(evidence['inputs'][0]['sha256'], sha256(target.encode()).hexdigest())
+            with self.assertRaisesRegex(ValueError, 'input drift'):
+                inventory.validate_links(wrong, evidence, expected)
+
+    def test_linux_link_trace(self):
+        root = self.root / 'lib'
+        root.mkdir()
+        system = root / 'libc_nonshared.a'
+        system.write_bytes(b'system')
+        lines = ['gui.o', *linux_client.OBJECTS, '(libzancrypto.a)first.o',
+                 str(system), f'({system})atexit.oS', str(system)]
+        trace = linux_client.link_trace('\n'.join(lines), root)
+        self.assertEqual(trace['systemFiles'], {'system/libc_nonshared.a': sha256(b'system').hexdigest()})
+        self.assertEqual(trace['extractedMembers'], {
+            'runtime/libzancrash.a': [], 'runtime/libzantimer.a': [],
+            'runtime/libzancrypto.a': ['first.o'], 'system/libc_nonshared.a': ['atexit.oS']})
+        for bad in (lines[1:], lines + ['(other.a)extra.o'], lines + ['(libzancrypto.a)../extra.o'],
+                    lines + [str(self.sdk / 'LICENSE')], lines + ['untracked.o'], lines + ['(gui.o)extra.o']):
+            with self.assertRaises(ValueError):
+                linux_client.link_trace('\n'.join(bad), root)
+
+    def test_linux_trace_drift_and_member_coverage(self):
+        archive = 'runtime/libzancrypto.a'
+        trace = dict(systemFiles={'system/libdl.a': 'a' * 64}, extractedMembers={archive: ['first.o']})
+        expected = dict(inputs=[archive], flags=[], trace=trace)
+        record = dict(location=archive, sha256='b' * 64, members=['first.o', 'unused.o'])
+        evidence = dict(inputs=[record], flags=[])
+        for bad in (None, dict(trace, systemFiles={}), dict(trace, extractedMembers={archive: []})):
+            with self.assertRaisesRegex(ValueError, 'trace drift'):
+                inventory.validate_links('ZanDesk', dict(evidence, trace=bad), expected)
+        evidence['trace'] = trace
+        inventory.validate_links('ZanDesk', evidence, expected)
+        record['members'] = ['unused.o']
+        with self.assertRaisesRegex(ValueError, 'extracted member'):
+            inventory.validate_links('ZanDesk', evidence, expected)
+
     def test_linux_link_inputs(self):
         lines = ['# zan-runtime-v1 x86_64-unknown-linux-gnu cpu=x86-64 features=']
         for name in linux_client.OBJECTS:

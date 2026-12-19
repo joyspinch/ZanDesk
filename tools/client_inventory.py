@@ -1,6 +1,7 @@
 """Record compiler inputs separately from imports of the shipped native binaries."""
 from hashlib import sha256
 from io import BytesIO
+import json
 from pathlib import Path
 import re
 import shutil
@@ -140,8 +141,19 @@ def validate_links(name, evidence, expected):
                     or any(not re.fullmatch(r'[\w+-][\w.+-]*', member) for member in members)):
                 raise ValueError('invalid archive members for ' + name)
         locations.append(location)
-    if locations != sorted(set(locations)) or locations != expected['inputs']:
+    required = expected['inputs']
+    if 'stubs' in expected:
+        platform = 'ios' if name.endswith('.ipa') else 'macos'
+        required = sorted(required + expected['stubs'][platform])
+    if locations != sorted(set(locations)) or locations != required:
         raise ValueError('client link input drift for ' + name)
+    if 'trace' in expected:
+        if evidence.get('trace') != expected['trace']:
+            raise ValueError('client link trace drift for ' + name)
+        selected = evidence['trace']['extractedMembers']
+        for item in evidence['inputs']:
+            if 'members' in item and not set(selected[item['location']]).issubset(item['members']):
+                raise ValueError('extracted member missing from archive for ' + name)
 
 
 def _link_input(path, location, sdk):
@@ -175,7 +187,7 @@ def link_evidence(log, source, sdk):
                 flags.add(token)
                 continue
             path = source / token
-            if path.suffix.lower() not in ('.a', '.lib', '.o', '.obj', '.dylib', '.so', '.dll'):
+            if path.suffix.lower() not in ('.a', '.lib', '.o', '.obj', '.dylib', '.so', '.dll', '.tbd'):
                 continue
             # zanc2 removes its own intermediate object before returning.
             if not path.exists() and path.suffix in ('.o', '.obj') and path.is_relative_to(source / 'build'):
@@ -205,4 +217,5 @@ def linux_evidence(build, sdk):
     records = [_link_input(runtime / name, 'runtime/' + name, sdk)
                for name in sorted(linux_client.OBJECTS)]
     records.append(_link_input(build / 'gui.o', 'source/gui.o', sdk))
-    return dict(inputs=records, flags=sorted(linux_client.LIBRARIES))
+    return dict(inputs=records, flags=sorted(linux_client.LIBRARIES),
+                trace=json.loads((build / 'linux-link.json').read_bytes()))

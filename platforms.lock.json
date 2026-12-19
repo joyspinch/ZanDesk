@@ -30,6 +30,14 @@
       },
       "apple": {
         "inputs": ["generated/libzancrypto.a"],
+        "stubs": {
+          "macos": ["sdk/toolchain/macos/libSystem.tbd", "sdk/toolchain/macos/libc++abi.tbd"],
+          "ios": [
+            "sdk/toolchain/ios/CoreGraphics.tbd", "sdk/toolchain/ios/CoreText.tbd", "sdk/toolchain/ios/Foundation.tbd",
+            "sdk/toolchain/ios/QuartzCore.tbd", "sdk/toolchain/ios/UIKit.tbd", "sdk/toolchain/ios/libSystem.tbd",
+            "sdk/toolchain/ios/libc++abi.tbd"
+          ]
+        },
         "flags": []
       },
       "linux": {
@@ -38,7 +46,53 @@
           "runtime/zanc2_zanrt_core.o", "runtime/zanrt_decimal.o", "runtime/zanrt_file.o", "runtime/zanrt_io_mt.o",
           "runtime/zanrt_mem.o", "runtime/zanrt_sync.o", "source/gui.o"
         ],
-        "flags": ["-ldl", "-lm", "-lpthread"]
+        "flags": ["-ldl", "-lm", "-lpthread"],
+        "trace": {
+          "extractedMembers": {
+            "runtime/libzancrash.a": [],
+            "runtime/libzancrypto.a": [
+              "zanrt_crypto_HwAes.o",
+              "zanrt_crypto_HwAsym.o",
+              "zanrt_crypto_HwBase64.o",
+              "zanrt_crypto_HwCpu.o",
+              "zanrt_crypto_HwGcm.o",
+              "zanrt_crypto_HwHash.o",
+              "zanrt_crypto_HwPixel.o"
+            ],
+            "runtime/libzantimer.a": [
+              "zanrt_timer_sched.o",
+              "zanrt_timer_diag.o",
+              "zanrt_timer_base.o",
+              "zanrt_timer_dbl.o"
+            ],
+            "system/gcc/x86_64-linux-gnu/13/libgcc.a": [],
+            "system/x86_64-linux-gnu/libc_nonshared.a": [
+              "atexit.oS"
+            ],
+            "system/x86_64-linux-gnu/libdl.a": [],
+            "system/x86_64-linux-gnu/libpthread.a": []
+          },
+          "systemFiles": {
+            "system/gcc/x86_64-linux-gnu/13/crtbegin.o": "092c2546e5c1a04340a35db6ba04802f3bba1d82aeea2776b8493578595efdd2",
+            "system/gcc/x86_64-linux-gnu/13/crtend.o": "9c8b2caad195193301ef072895dc89bea1d23371d4c19accd821debe27773063",
+            "system/gcc/x86_64-linux-gnu/13/libgcc.a": "d9376c55f97863a4e5fbb6c6beca2591b319bf786f3a7ca56da8964c5662171f",
+            "system/gcc/x86_64-linux-gnu/13/libgcc_s.so": "69a56a9993b7729b29b274e65016031c81f2397f176ed5ad44d59bd50425e0bd",
+            "system/x86_64-linux-gnu/crt1.o": "5cfb30db1d2c92a9a818f6c015ad7fcd6519afaa1b88148e831504fe6e299479",
+            "system/x86_64-linux-gnu/crti.o": "077ccb6c68db1794da3ee262c4a16a3c6f8e902845dd0829110ad4b7065e5aa3",
+            "system/x86_64-linux-gnu/crtn.o": "a2266079f95b84ccc2162ebbf279bcd78858a748aa1882e0bdb912316c76a58f",
+            "system/x86_64-linux-gnu/ld-linux-x86-64.so.2": "5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f",
+            "system/x86_64-linux-gnu/libc.so": "fe2a4ce2930fc6b3966aa987fae808375446c8d3823b8c21792e991aad9c75df",
+            "system/x86_64-linux-gnu/libc.so.6": "755a371e86cc9f564ab54f66140747700fb0a103f698f659f2060f707897e09a",
+            "system/x86_64-linux-gnu/libc_nonshared.a": "3341391290ddd596521a61152b4e2612f4625cc85f737d875b918f6cfb2b2786",
+            "system/x86_64-linux-gnu/libdl.a": "f0a17a43c74d2fe5474fa2fd29c8f14799e777d7d75a2cc4d11c20a6e7b161c5",
+            "system/x86_64-linux-gnu/libgcc_s.so.1": "d93224d2b0dab4247598be683adca02f5cf00586f99c187579cd7e92058fb7cb",
+            "system/x86_64-linux-gnu/libm.so": "55de4a3e12e17c3e2b18eb95ee21b3f46a8893ea6cab68c0a1c3a5caaf32e6cf",
+            "system/x86_64-linux-gnu/libm.so.6": "5dcc4d25466e29ca390ed6fabb371c69b65dff6fa4e91c34561057a020d6994a",
+            "system/x86_64-linux-gnu/libmvec.so.1": "0d658201b7db51447c7b860f3d9eddb04017439955f7b13d28541d609012c32d",
+            "system/x86_64-linux-gnu/libpthread.a": "f0a17a43c74d2fe5474fa2fd29c8f14799e777d7d75a2cc4d11c20a6e7b161c5",
+            "system/x86_64-linux-gnu/libstdc++.so.6.0.33": "1fd75fe70354a416d75aef22bcae68c47bd25d20e2d0568c30b1a9838cf62f11"
+          }
+        }
       },
       "windows": {
         "inputs": ["generated/libzancrypto.a", "sdk/build/mingw/lib/crt2.o", "sdk/build/mingw/lib/crtbegin.o", "sdk/build/mingw/lib/crtend.o"],

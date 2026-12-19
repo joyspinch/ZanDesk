@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,39 @@ def verify_runtime(runtime):
             raise ValueError('runtime checksum mismatch: ' + name)
 
 
+def link_trace(text, system_root=Path('/usr/lib')):
+    """Parse GNU ld's double --trace output, including extracted archive members."""
+    local = {'gui.o', *OBJECTS}
+    seen, system, extracted = {}, {}, {}
+    for line in text.splitlines():
+        match = re.fullmatch(r'\(([^()]+\.a)\)([\w+-][\w.+-]*)', line)
+        if match:
+            archive, member = match.groups()
+            if archive not in seen:
+                raise ValueError('unreported archive in Linux link trace')
+            extracted[seen[archive]].append(member)
+            continue
+        if line in seen:  # ld may search system archives more than once.
+            continue
+        if line in local:
+            key = ('source/' if line == 'gui.o' else 'runtime/') + line
+        else:
+            path = Path(line)
+            if not path.is_absolute():
+                raise ValueError('unexpected Linux link input')
+            path = path.resolve(strict=True)
+            if not path.is_relative_to(system_root) or not path.is_file():
+                raise ValueError('Linux link input outside system libraries')
+            key = 'system/' + path.relative_to(system_root).as_posix()
+            system[key] = sha256(path.read_bytes()).hexdigest()
+        seen[line] = key
+        if line.endswith('.a'):
+            extracted.setdefault(key, [])
+    if not local.issubset(seen) or not system:
+        raise ValueError('incomplete Linux link trace')
+    return dict(systemFiles=system, extractedMembers=extracted)
+
+
 def smoke():
     # Only invoked inside xvfb-run. Never inherit the WSLg desktop or user profile.
     with subprocess.Popen(['./ZanDesk'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
@@ -59,8 +93,8 @@ def smoke():
 
 
 def link(build):
-    expected = json.loads(Path('platforms.lock.json').read_bytes())['linux']
-    if toolchain() != expected:
+    platforms = json.loads(Path('platforms.lock.json').read_bytes())
+    if toolchain() != platforms['linux']:
         raise ValueError('Ubuntu linker or development package drift')
     with TemporaryDirectory() as work:
         base = Path(work)
@@ -72,10 +106,14 @@ def link(build):
         env = dict(PATH='/usr/bin:/bin', HOME=work, TMPDIR=work, LANG='C.UTF-8',
                    ZAN_GUI_BACKEND='cpu', XDG_CONFIG_HOME=work, XDG_DATA_HOME=work,
                    XDG_CACHE_HOME=work, XDG_RUNTIME_DIR=work)
-        subprocess.run(['g++-13', '-no-pie', '-Wl,--gc-sections',
-                        '-Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc',
-                        'gui.o', *OBJECTS, *LIBRARIES, '-o', 'ZanDesk.symbols'],
-                       cwd=base, env=env, check=True)
+        trace = subprocess.check_output(
+            ['g++-13', '-no-pie', '-Wl,--gc-sections,--trace,--trace',
+             '-Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc',
+             'gui.o', *OBJECTS, *LIBRARIES, '-o', 'ZanDesk.symbols'],
+            cwd=base, env=env, encoding='utf-8')
+        actual = link_trace(trace)
+        if actual != platforms['clientInventory']['linkEvidence']['linux']['trace']:
+            raise ValueError('Linux system libraries or extracted archive members changed')
         subprocess.run(['strip', '-o', 'ZanDesk', 'ZanDesk.symbols'], cwd=base, env=env, check=True)
         dynamic = subprocess.check_output(['readelf', '-d', 'ZanDesk'], cwd=base, env=env)
         if b'[libc.so.6]' not in dynamic or b'RPATH' in dynamic or b'RUNPATH' in dynamic:
@@ -85,6 +123,7 @@ def link(build):
         subprocess.run(['xvfb-run', '-a', '-s', '-screen 0 1280x960x24 -nolisten tcp',
                         sys.executable, '-I', Path(__file__).resolve(), 'smoke'],
                        cwd=base, env=env, check=True, timeout=30)
+        (build / 'linux-link.json').write_text(json.dumps(actual, sort_keys=True), encoding='utf-8')
         shutil.copyfile(base / 'ZanDesk', build / 'ZanDesk')
 
 

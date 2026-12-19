@@ -248,6 +248,7 @@ bash build.sh server
 bash build.sh test-accounts
 bash build.sh desktop
 bash build.sh test
+bash build.sh benchmark
 bash build.sh android
 bash build.sh android-x64
 bash build.sh ios
@@ -256,6 +257,10 @@ bash build.sh macos-x64
 ```
 
 以上命令用于本地开发。跨平台合包请使用前文的完整构建流程。通用包的 `config/app.json` 仅含客户端 `host`、`port`。如需定制固定公钥的客户端，请从可信服务器取得连接码，将 `accountServer`、`accountPin` 同时写入源码配置，再重建各平台并核对内嵌配置。服务端发布配置取自 `config/server.json`。
+
+`bash build.sh benchmark` 使用 `-Oz --strip` 编译合成图像基准。`local-marker` 在 1080p 办公画面中移动标记，`row-scroll` 同时更新表格各行。两者通过会话使用的 `Frames.Compress` 编码、解码并核对标记位置。`local-strip` 为测试原型，扫描同样的局部移动画面，只压缩发生变化的 32 行，多个区域变化时回退完整帧。只有成功应用的更新才推进测试基线。客户端当前仍按整帧发送。
+
+各场景在初始帧之后统计 60 帧，`serialP95Us` 为串行处理耗时从小到大第 57 个样本，单位为微秒。分块场景计入差异比较、裁剪和合成。`meanBytes` 仅统计 JPEG 字节。结果不包含采集、传输、真实确认等待、显示与输入，无法直接推算端到端帧率或操作延迟。
 
 客户端发布目标使用 `--publish -Oz --strip`，成品写入 `build/release/`。直接调用编译器时也需显式传入这些参数。Windows 客户端嵌入 `icons/ZanDesk.ico`。请保留 `icons/` 目录名，Zan 会自动将根目录的 `assets/` 嵌入程序。
 

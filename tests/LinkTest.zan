@@ -67,12 +67,38 @@ class LinkTest {
     }
     static byte[] Next(PeerLink link) {
         for (int i = 0; i < 200; i++) {
-            byte[] b = link.Poll();
+            byte[]? b = link.Poll();
             if (b != null) { return b; }
             Thread.Sleep(5);
         }
         throw new Exception("No authenticated datagram");
     }
+
+    static void FrameRecovery(PeerLink host, PeerLink guest, FrameReader reader, byte[] old) {
+        // Lose the middle slice of one frame. Start the next frame from its
+        // one-byte tail, then deliver the delayed slice before it completes.
+        int chunk = PeerLink.Chunk;
+        byte[] current = new byte[2 * chunk + 1];
+        for (int i = 0; i < current.Length; i++) { current[i] = (byte)((i + 17) % 251); }
+        LinkTest.Check(host.Slice(old, 2, 0) && reader.Add(LinkTest.Next(guest)) == null, "Lost middle");
+        LinkTest.Check(host.Slice(old, 2, 2 * chunk) && reader.Add(LinkTest.Next(guest)) == null, "Incomplete tail");
+        LinkTest.Check(host.Slice(current, 3, 2 * chunk) && reader.Add(LinkTest.Next(guest)) == null, "New tail");
+        LinkTest.Check(host.Slice(old, 2, chunk) && reader.Add(LinkTest.Next(guest)) == null, "Late old slice");
+        LinkTest.Check(host.Slice(current, 3, 0) && reader.Add(LinkTest.Next(guest)) == null, "New first");
+        LinkTest.Check(host.Slice(current, 3, chunk), "New middle");
+        byte[]? complete = reader.Add(LinkTest.Next(guest));
+        LinkTest.Check(complete != null && Convert.ToHexString(complete) == Convert.ToHexString(current), "Recovery after loss");
+        LinkTest.Check(host.Slice(current, 3, chunk) && reader.Add(LinkTest.Next(guest)) == null, "Duplicate completion");
+        // A static desktop can resend the same JPEG under a fresh frame ID.
+        LinkTest.Check(host.Slice(current, 4, 0) && reader.Add(LinkTest.Next(guest)) == null, "Refresh header");
+        for (int offset = 0; offset < current.Length; offset += chunk) {
+            LinkTest.Check(host.Slice(current, 5, offset), "Refresh data");
+            complete = reader.Add(LinkTest.Next(guest));
+            LinkTest.Check((complete != null) == (offset + chunk >= current.Length), "Refresh completion");
+        }
+        LinkTest.Check(complete != null && Convert.ToHexString(complete) == Convert.ToHexString(current), "Refresh recovery");
+    }
+
     static void Main() {
         int port = JsonDoc.ParseScoped<int>(File.ReadAllText("config/app.json"), LinkTest.Port);
         LinkTest.Check(port > 0 && port <= 65535, "Config port");
@@ -107,13 +133,14 @@ class LinkTest {
             a.Slice(data, 1, 2200);
             a.Slice(data, 1, 0);
             for (int i = 0; i < 3; i++) { LinkTest.Check(reader.Add(LinkTest.Next(b)) == null, "Partial frame"); }
-            byte[] frame = reader.Add(LinkTest.Next(b));
+            byte[]? frame = reader.Add(LinkTest.Next(b));
             LinkTest.Check(frame != null && Convert.ToHexString(frame) == Convert.ToHexString(data), "Frame mismatch");
+            LinkTest.FrameRecovery(a, b, reader, data);
             b.Send(PeerLink.Left, 11, 125, 7900);
             byte[] click = LinkTest.Next(a);
             LinkTest.Check(click[0] == PeerLink.Left && BitConverter.ToInt32(click, 13) == 7900, "Control message");
             LinkTest.Tools(a, b);
-            File.WriteAllText("passed", "PASS direct AEAD after directory shutdown, frame reorder, missing receipt, retry deduplication, malformed text and queue limits");
+            File.WriteAllText("passed", "PASS direct AEAD after directory shutdown, frame reorder, loss and refresh recovery, missing receipt, retry deduplication, malformed text and queue limits");
         } finally { a.Close(); b.Close(); }
     }
 }

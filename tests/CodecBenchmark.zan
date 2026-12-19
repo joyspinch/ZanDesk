@@ -3,17 +3,162 @@ using Zan.Drawing;
 
 // Synthetic office-like content only. Excludes capture, transport, presentation and input.
 public class CodecBenchmark {
-    private static void Measure(int mode) {
+    // Nearest-rank percentile over a complete sample, excluding warm-up.
+    private static long P95(long[] times) {
+        for (int i = 1; i < times.Length; i++) {
+            long next = times[i];
+            int j = i;
+            while (j > 0 && times[j - 1] > next) {
+                times[j] = times[j - 1];
+                j--;
+            }
+            times[j] = next;
+        }
+        return times[(times.Length * 95 + 99) / 100 - 1];
+    }
+
+    private static void Office(ImageBuffer input, int scroll) {
+        input.Clear(0xFFF6F8FB);
+        input.FillRect(0, 0, 1920, 58, 0xFF283749);
+        input.FillRect(0, 58, 238, 1022, 0xFFD3DCE9);
+        for (int i = 0; i < 31; i++) {
+            input.FillRect(260, 89 + i * 31, 1480, 1, 0xFFCAD5DE);
+            for (int j = 0; j < 7; j++) {
+                input.FillRect(284 + j * 198, 99 + i * 31, 42 + ((i + scroll + j * 7) % 12) * 9, 7, 0xFF546477);
+            }
+        }
+    }
+
+    private static void Motion(bool scroll) {
+        int samples = 60;
+        long[] encode = new long[samples];
+        long[] decode = new long[samples];
+        long[] combined = new long[samples];
+        long bytes = 0;
+        long elapsed = 0;
+        int overBudget = 0;
+        Frames encoder = new Frames();
         using (ImageBuffer input = new ImageBuffer(1920, 1080)) {
-            input.Clear(0xFFF6F8FB);
-            input.FillRect(0, 0, 1920, 58, 0xFF283749);
-            input.FillRect(0, 58, 238, 1022, 0xFFD3DCE9);
-            for (int i = 0; i < 31; i++) {
-                input.FillRect(260, 89 + i * 31, 1480, 1, 0xFFCAD5DE);
-                for (int j = 0; j < 7; j++) {
-                    input.FillRect(284 + j * 198, 99 + i * 31, 42 + ((i + j * 7) % 12) * 9, 7, 0xFF546477);
+            CodecBenchmark.Office(input, 0);
+            for (int i = 0; i <= samples; i++) {
+                if (scroll) { CodecBenchmark.Office(input, i); }
+                int x = 268 + i * 24;
+                if (i > 0) { input.FillRect(x - 24, 64, 20, 20, 0xFFF6F8FB); }
+                input.FillRect(x, 64, 20, 20, 0xFF103050);
+                long start = Stopwatch.GetMicroseconds();
+                byte[]? data = encoder.Compress(input, 3);
+                long mid = Stopwatch.GetMicroseconds();
+                if (data == null || data.Length > 200000 || encoder.Encodes != i + 1) {
+                    Console.WriteLine("FAIL changed frame encode or stale cache"); Environment.Exit(1); return;
+                }
+                ImageBuffer? result = Frames.Decode(data);
+                long end = Stopwatch.GetMicroseconds();
+                if (result == null) { Console.WriteLine("FAIL changed frame decode"); Environment.Exit(1); return; }
+                using (result) {
+                    if (result.Width != 1920 || result.Height != 1080 ||
+                        (result.GetPixel(x + 10, 74) & 255) > 128 ||
+                        (i > 0 && (result.GetPixel(x - 14, 74) & 255) < 200)) {
+                        Console.WriteLine("FAIL resolution or moving marker"); Environment.Exit(1); return;
+                    }
+                }
+                if (i == 0) { continue; }
+                encode[i - 1] = mid - start;
+                decode[i - 1] = end - mid;
+                combined[i - 1] = end - start;
+                elapsed += end - start;
+                bytes += data.Length;
+                if ((end - start) * 30 > 1000000) { overBudget++; }
+            }
+        }
+        string scene = scroll ? "row-scroll" : "local-marker";
+        Console.WriteLine("scene=" + scene + " output=1920x1080 frames=" + Convert.ToString(samples) +
+            " encodeP95Us=" + Convert.ToString(CodecBenchmark.P95(encode)) +
+            " decodeP95Us=" + Convert.ToString(CodecBenchmark.P95(decode)) +
+            " serialP95Us=" + Convert.ToString(CodecBenchmark.P95(combined)) +
+            " serialTotalUs=" + Convert.ToString(elapsed) + " serialOver30FpsBudget=" + Convert.ToString(overBudget) +
+            " meanBytes=" + Convert.ToString(bytes / samples));
+    }
+
+    // Benchmark only. Compare the raw source with the last confirmed source.
+    // One changed strip can be encoded independently. Multiple strips need a full refresh.
+    private static int ChangedStrip(ImageBuffer input, ImageBuffer confirmed) {
+        int changed = -1;
+        for (int y = 0; y < input.Height; y += 32) {
+            int offset = input.Stride * y;
+            int size = input.Stride * Math.Min(32, input.Height - y);
+            if (NativeMemory.Compare(input.Pixels + (nint)offset, confirmed.Pixels + (nint)offset, size) != 0) {
+                if (changed >= 0) { return -2; }
+                changed = y;
+            }
+        }
+        return changed;
+    }
+
+    private static int ApplyStrip(ImageBuffer input, ImageBuffer confirmed, ImageBuffer display, bool drop) {
+        int y = CodecBenchmark.ChangedStrip(input, confirmed);
+        if (y == -1) { return 0; }
+        int height = 32;
+        if (y == -2) { y = 0; height = input.Height; }
+        using (ImageBuffer strip = input.Crop(0, y, input.Width, height)) {
+            byte[]? data = Frames.Encode(strip, 3);
+            if (data == null) { return -1; }
+            if (drop) { return 0; }
+            ImageBuffer? decoded = Frames.Decode(data);
+            if (decoded == null) { return -1; }
+            using (decoded) {
+                if (decoded.Width != strip.Width || decoded.Height != strip.Height) { return -1; }
+                display.Blit(decoded, 0, y, false);
+                confirmed.Blit(strip, 0, y, false);
+            }
+            return data.Length;
+        }
+    }
+
+    private static void StripTrial() {
+        using (ImageBuffer input = new ImageBuffer(1920, 1080)) {
+            using (ImageBuffer confirmed = new ImageBuffer(1920, 1080)) {
+                using (ImageBuffer display = new ImageBuffer(1920, 1080)) {
+                    confirmed.Clear(0);
+                    CodecBenchmark.Office(input, 0);
+                    input.FillRect(268, 64, 20, 20, 0xFF103050);
+                    if (CodecBenchmark.ApplyStrip(input, confirmed, display, false) <= 0 ||
+                        CodecBenchmark.ChangedStrip(input, confirmed) != -1) { Environment.Exit(1); }
+                    long[] times = new long[60];
+                    long bytes = 0;
+                    for (int i = 1; i <= times.Length; i++) {
+                        int x = 268 + i * 24;
+                        input.FillRect(x - 24, 64, 20, 20, 0xFFF6F8FB);
+                        input.FillRect(x, 64, 20, 20, 0xFF103050);
+                        long start = Stopwatch.GetMicroseconds();
+                        int size = CodecBenchmark.ApplyStrip(input, confirmed, display, false);
+                        times[i - 1] = Stopwatch.GetMicroseconds() - start;
+                        if (size <= 0 || (display.GetPixel(x + 10, 74) & 255) > 128 ||
+                            (display.GetPixel(x - 14, 74) & 255) < 200) { Environment.Exit(1); }
+                        bytes += size;
+                    }
+                    // Drop a change in the short final strip. A second dirty strip
+                    // must trigger a full refresh including the undelivered change.
+                    input.FillRect(1872, 1056, 48, 24, 0xFF103050);
+                    if (CodecBenchmark.ChangedStrip(input, confirmed) != 1056 ||
+                        CodecBenchmark.ApplyStrip(input, confirmed, display, true) != 0 ||
+                        (display.GetPixel(1900, 1070) & 255) < 200 ||
+                        CodecBenchmark.ChangedStrip(input, confirmed) != 1056) { Environment.Exit(1); }
+                    input.FillRect(280, 64, 20, 20, 0xFF103050);
+                    if (CodecBenchmark.ChangedStrip(input, confirmed) != -2 ||
+                        CodecBenchmark.ApplyStrip(input, confirmed, display, false) <= 0 ||
+                        (display.GetPixel(1900, 1070) & 255) > 128 || (display.GetPixel(290, 74) & 255) > 128 ||
+                        CodecBenchmark.ChangedStrip(input, confirmed) != -1) { Environment.Exit(1); }
+                    Console.WriteLine("scene=local-strip output=1920x1080 frames=60 stripHeight=32 serialP95Us=" +
+                        Convert.ToString(CodecBenchmark.P95(times)) + " meanBytes=" + Convert.ToString(bytes / times.Length) +
+                        " droppedStripFullRefresh=PASS");
                 }
             }
+        }
+    }
+
+    private static void Measure(int mode) {
+        using (ImageBuffer input = new ImageBuffer(1920, 1080)) {
+            CodecBenchmark.Office(input, 0);
             long encoding = 0;
             long decoding = 0;
             long bytes = 0;
@@ -39,6 +184,9 @@ public class CodecBenchmark {
         }
     }
     public static void Main() {
+        long[] ranks = new long[60];
+        for (int i = 0; i < ranks.Length; i++) { ranks[i] = 60 - i; }
+        if (CodecBenchmark.P95(ranks) != 57) { Environment.Exit(1); }
         using (ImageBuffer still = new ImageBuffer(1920, 1080)) {
             still.Clear(0xFF103050);
             Frames encoder = new Frames();
@@ -49,5 +197,8 @@ public class CodecBenchmark {
             Console.WriteLine("static1080p cache hits=120 totalMs=" + Convert.ToString(Stopwatch.GetMilliseconds() - start));
         }
         for (int mode = 0; mode <= 3; mode++) { CodecBenchmark.Measure(mode); }
+        CodecBenchmark.Motion(false);
+        CodecBenchmark.Motion(true);
+        CodecBenchmark.StripTrial();
     }
 }

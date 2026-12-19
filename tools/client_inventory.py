@@ -131,6 +131,10 @@ def validate(deps, files, lock, source=None):
             if (not source or entry.get('payload') != client_payload.evidence(
                     name, binary, data, source, policy, policy['linuxXvfbStartup'])):
                 raise ValueError('client payload inventory mismatch for ' + name)
+            if name in policy.get('runtimeResourceChecks', []):
+                expected = client_payload.resource_hashes(entry['payload']['embedded'], policy['publishedCssSHA256'])
+                if entry.get('runtimeResourceSHA256') != expected:
+                    raise ValueError('runtime resource inventory mismatch for ' + name)
 
 
 def validate_links(name, evidence, expected):

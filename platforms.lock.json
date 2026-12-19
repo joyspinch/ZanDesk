@@ -19,6 +19,22 @@
   },
   "clientInventory": {
     "payload": {
+      "runtimeResourceChecks": ["ZanDesk.exe", "ZanDesk"],
+      "publishedCssSHA256": {
+        "skins/base.css": "cb457f4d794f2694a391dba494e5b7dfde962a11b6ef75ada1ceca254be2a7d5",
+        "skins/frosted/skin.css": "4131cf769b561536d1e6a9f2a8d27624232d60d94c05ee9a9366f0958335b3d1",
+        "skins/jilan/skin.css": "75faaa5125e35567acf9692501d0feb280f02038699e525740222d20e48df16f",
+        "skins/liquid/skin.css": "08c1cd102e32d89927f46f9abc89e5c119ab7a3b0790f3709480607b730186b5",
+        "skins/obsidian/skin.css": "553f576332c4f2cbacd4f9dce4410587f55c508c3632962e3259a5920ebb376e",
+        "skins/porcelain/skin.css": "01b99c93938633c58acb7d0c20108d7fe380a4777fefa5542bcf4aea1b3b5f58",
+        "skins/qijin/skin.css": "46861f5fe552b07566692a50858f8fc1a105e88d442651efd59c4688fbcb9876",
+        "skins/shanmo/skin.css": "5379051ad05dc0d85bf1b260240812a1b32631ade0be7ea7014a941cd0eac115",
+        "skins/slate/skin.css": "5aa4211ad920509931f0ccf0886685d00e5f9c0abc72255727facf37234613f0",
+        "skins/songyan/skin.css": "f5ea593587dd7988b6b8aaaa2d4292ca032cd066170b965b571d42f8ecf65703",
+        "skins/xingwu/skin.css": "3aa02fda51dce24a88f41eda48b9340eca380487d25c5200ea1c83a8d3714e97",
+        "skins/yueteng/skin.css": "843361f6d0dd154ea97f1406df977894def9bb769030a8b00fb15558a5215cdb",
+        "skins/zhusha/skin.css": "33c39573eeeffd1064a5365b01e346ae7da077678df7b71aa50cb109c989b8d2"
+      },
       "guiSources": {
         "icons/tabler.json": "9125342370d28f786736d768a247528e8abc4905068ac25f87b8a0bc38285ff8",
         "skins/base.css": "fee23c66aa2b728c9b2f6892a6fb668f9dedc157e5cca99c0e976bbe6d0a491d",

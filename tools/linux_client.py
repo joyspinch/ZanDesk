@@ -182,6 +182,9 @@ def link(build):
         dynamic = subprocess.check_output(['readelf', '-d', 'ZanDesk'], cwd=base, env=env)
         if b'[libc.so.6]' not in dynamic or b'RPATH' in dynamic or b'RUNPATH' in dynamic:
             raise ValueError('expected dynamically linked system libc')
+        resources = subprocess.run(['./ZanDesk'], cwd=base, env=dict(env, ZANDESK_CHECK_RESOURCES='1'),
+                                   check=True, timeout=15, stdout=subprocess.PIPE)
+        (build / 'linux-resources.txt').write_bytes(resources.stdout)
         startup = isolated_startup(base, env)
         if startup != platforms['clientInventory']['payload']['linuxXvfbStartup']:
             raise ValueError('Linux startup libraries or notices changed')

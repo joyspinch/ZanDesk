@@ -82,6 +82,26 @@ class ClientReleaseTests(unittest.TestCase):
                 with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, 'arguments'):
                     payload.check_embed_arguments(change)
 
+    def test_runtime_resource_bytes_and_names(self):
+        records = {'a': dict(sourceSHA256='a' * 64), 'other/b': dict(sourceSHA256='b' * 64)}
+        a, b = b'a' * 64 + b'  a', b'b' * 64 + b'  other/b'
+        expected = {'a': 'a' * 64, 'other/b': 'b' * 64}
+        self.assertEqual(payload.verify_runtime_resources(b + b'\r\n' + a + b'\r\n', records, {}), expected)
+        self.assertEqual(payload.verify_runtime_resources(a + b'\n' + b + b'\n', records, {}), expected)
+        for invalid in (b'', a, a + b'\n' + b + b'\n' + a, a + b'\n' + b + b'\nunknown',
+                        a + b'\n' + b.replace(b'other/b', b'../b'), a + b'\n' + b.replace(b'bb', b'aa'),
+                        a + b'\n' + b + b'\xff'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                payload.verify_runtime_resources(invalid, records, {})
+
+    def test_published_css_only(self):
+        records = {'a.css': dict(sourceSHA256='a' * 64), 'b.svg': dict(sourceSHA256='b' * 64)}
+        css = {'a.css': 'c' * 64}
+        self.assertEqual(payload.resource_hashes(records, css), {'a.css': 'c' * 64, 'b.svg': 'b' * 64})
+        for invalid in ({}, {**css, 'b.svg': 'd' * 64}, {'a.css': 'unknown'}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'CSS'):
+                payload.resource_hashes(records, invalid)
+
     def test_payload_sources_aliases_and_startup(self):
         source = {path: path.encode() for path in payload.EMBEDS.values()}
         source['build.sh'] = ' '.join(f'--embed {p}={n}' for n, p in payload.EMBEDS.items()).encode()
@@ -109,6 +129,18 @@ class ClientReleaseTests(unittest.TestCase):
         deps = dict(reader={}, buildOutputs={'ZanDesk': entry}, availablePackages=[dict(name='Gui')])
         policy = dict(reader={}, neededLibraries={'linux': []}, payload=lock)
         inventory.validate(deps, {'ZanDesk': binary}, policy, source)
+        lock['runtimeResourceChecks'] = ['ZanDesk']
+        lock['publishedCssSHA256'] = {'skins/base.css': 'c' * 64}
+        with self.assertRaisesRegex(ValueError, 'runtime resource'):
+            inventory.validate(deps, {'ZanDesk': binary}, policy, source)
+        hashes = payload.resource_hashes(result['embedded'], lock['publishedCssSHA256'])
+        entry['runtimeResourceSHA256'] = hashes
+        inventory.validate(deps, {'ZanDesk': binary}, policy, source)
+        for altered in ({**hashes, 'desk-window.html': '0' * 64}, {**hashes, 'unknown': '0' * 64}, {}):
+            entry['runtimeResourceSHA256'] = altered
+            with self.assertRaisesRegex(ValueError, 'runtime resource'):
+                inventory.validate(deps, {'ZanDesk': binary}, policy, source)
+        entry['runtimeResourceSHA256'] = hashes
         with self.assertRaisesRegex(ValueError, 'payload'):
             inventory.validate(deps, {'ZanDesk': binary}, policy, {**source, 'VERSION': b'changed'})
         result['embedded']['icons/tabler.json']['licenseReview'] = 'approved'
@@ -248,6 +280,7 @@ class ClientReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'empty'):
             release_client.notices(self.sdk, self.lock, self.root, '1' * 40)
         with patch.dict('os.environ', {'ZAN_RUNTIME_OBJ': 'unlocked', 'ZANC': 'unlocked',
+                                       'ZANDESK_CHECK_RESOURCES': 'unlocked',
                                        'LLD_REPRODUCE': 'unlocked', 'LLD_IN_TEST': 'unlocked',
                                        'ZANDESK_DEPS_FILE': 'unlocked', 'ZANDESK_VERBOSE': 'unlocked',
                                        'LLVM_ROOT': 'unlocked', 'ZAN_RUNTIME_CACHE_DIR': 'unlocked'}):

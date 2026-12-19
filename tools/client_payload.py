@@ -89,6 +89,24 @@ def embedded(binary, source, gui):
     return records
 
 
+def resource_hashes(records, css):
+    # Zan 0.2.22 minifies CSS on publish. Keep the source hashes independently
+    # pinned, and do not allow a CSS override for any other type of resource.
+    if (set(css) != {name for name in records if name.endswith('.css')} or
+            any(not re.fullmatch('[0-9a-f]{64}', value) for value in css.values())):
+        raise ValueError('invalid published CSS inventory')
+    return {alias: css.get(alias, record['sourceSHA256']) for alias, record in records.items()}
+
+
+def verify_runtime_resources(output, records, css):
+    """Compare the exact set of runtime reads, including multiplicity, with locked inputs."""
+    expected = resource_hashes(records, css)
+    lines = output.decode('ascii').splitlines()
+    if not lines or sorted(lines) != sorted(f'{checksum}  {name}' for name, checksum in expected.items()):
+        raise ValueError('runtime resource content mismatch')
+    return expected
+
+
 def windows_icons(binary, ico):
     if len(ico) < 6:
         raise ValueError('short ICO')

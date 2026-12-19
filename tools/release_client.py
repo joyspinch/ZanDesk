@@ -45,6 +45,7 @@ def snapshot(dest, revision):
 def environment(sdk, temp):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('ZAN_', 'LLVM_', 'LLD_'))
            and k.upper() not in ('ZANDESK_DEPS_FILE', 'ZANDESK_VERBOSE', 'LIB', 'LINK', '_LINK_')}
+    env.pop('ZANDESK_CHECK_RESOURCES', None)
     env.update(ZANC=(sdk / 'build/zanc2.exe').as_posix(), PYTHON=Path(sys.executable).as_posix(),
                ZAN_RUNTIME_SRC=str(sdk / 'src/runtime'), ZAN_ACCEL_SRC=str(sdk / 'src/accel'),
                ZAN_STDLIB_DIR=str(sdk / 'stdlib'), ZAN_TOOLCHAIN_DIR=str(sdk / 'toolchain'),
@@ -83,6 +84,15 @@ def windows_client(data):
     if end != len(data) or end == headers:
         raise ValueError('unexpected PE payload size')
     return data[:pe+8] + bytes(4) + data[pe+12:]
+
+
+def windows_resources(exe, temp, env):
+    # Only run a freshly compiled, verified local build. Offline packaging never executes inputs.
+    with TemporaryDirectory(dir=temp) as folder:
+        private = dict(env, ZANDESK_CHECK_RESOURCES='1', LOCALAPPDATA=folder, APPDATA=folder,
+                       USERPROFILE=folder, HOME=folder, TMP=folder, TEMP=folder)
+        return subprocess.run([exe], cwd=folder, env=private, stdout=subprocess.PIPE, check=True,
+                              timeout=15, creationflags=subprocess.CREATE_NO_WINDOW).stdout
 
 
 def notices(sdk, lock, stage, revision, *, reader=None, outputs=None):
@@ -239,6 +249,12 @@ def run(out, sdk, target):
                 startup = json.loads((build / 'linux-startup.json').read_bytes()) if name == 'ZanDesk' else None
                 outputs[name]['payload'] = client_payload.evidence(
                     name, client_inventory.native(name, data), data, resources, policy, startup)
+                if name in policy['runtimeResourceChecks']:
+                    report['step'] = 'runtime-resources-' + step
+                    output = (windows_resources(stage / name, temp, env) if step == 'desktop'
+                              else (build / 'linux-resources.txt').read_bytes())
+                    outputs[name]['runtimeResourceSHA256'] = client_payload.verify_runtime_resources(
+                        output, outputs[name]['payload']['embedded'], policy['publishedCssSHA256'])
             report['step'] = 'notices'
             metadata = notices(sdk, lock, stage, revision, reader=inventory['reader'], outputs=outputs)
             client_inventory.validate(metadata, {name: (stage / name).read_bytes() for name in outputs},

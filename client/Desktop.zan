@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text;
+using Zan.Security.Cryptography;
 using Zan.Net;
 using Zan.Drawing;
 using Zan.Drawing.Imaging;
@@ -149,6 +150,19 @@ public partial class DeskDesktop : AppLoopParticipant {
 
 #if !ZANDESK_TAB_TEST
     public static void Main() {
+#if WINDOWS || (LINUX && !ANDROID)
+        // Release check runs before creating a window, profile or session.
+        if (Environment.GetEnvironmentVariable("ZANDESK_CHECK_RESOURCES") == "1") {
+            try {
+                foreach (string name in File.EmbeddedNames("")) {
+                    if (!File.EmbedExists(name)) { Environment.Exit(1); return; }
+                    byte[] bytes = File.ReadAllBytes(name);
+                    Console.WriteLine(Convert.ToHexString(Sha256.Hash(bytes)).ToLower() + "  " + name);
+                }
+            } catch (Exception) { Environment.Exit(1); }
+            return;
+        }
+#endif
 #if ANDROID
         // Select before App creates the renderer. Continuous GL frames stalled touch dispatch on Android.
         Environment.SetEnvironmentVariable("ZAN_GUI_BACKEND", "cpu");

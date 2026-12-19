@@ -179,6 +179,12 @@ def run(out, sdk, target):
                 report['step'] = 'android-toolchain'
                 repo = Path(os.getenv('ZANDESK_ZAN_REPO', ROOT.parent / 'zan-lang'))
                 android_client.prepare(temp, mobile_env, platforms['android'], lock['sourceRevision'], repo)
+
+                def android_inputs():
+                    project = {key: (source / key).read_bytes() for key in android_client.PROJECT}
+                    return android_client.input_record(platforms['android'], lock['sourceRevision'], project)
+
+                report['androidInputs'] = android_inputs()
             for step in steps:
                 report['step'] = step
                 step_env = (mobile_env if step in ANDROID else env).copy()
@@ -224,6 +230,9 @@ def run(out, sdk, target):
                 report['step'] = 'check-android'
                 android_client.check_apks(build, mobile_env, platforms['android'],
                                           (source / 'VERSION').read_text().strip())
+                android_client.recheck_toolchain(temp / 'toolchain', platforms['android']['toolchainSHA256'])
+                if android_inputs() != report['androidInputs']:
+                    raise ValueError('Android project files changed during build')
             if 'android' in steps or 'linux-objects' in steps:
                 (stage / 'platforms.lock.json').write_bytes(encoded(
                     {k: v for k, v in platforms.items() if target in (k, 'all') or k == 'clientInventory'}))

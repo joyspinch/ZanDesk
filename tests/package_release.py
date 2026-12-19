@@ -128,6 +128,35 @@ class OfflineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'one commit'):
                 bundle.assemble(self.matrix)
 
+    def test_android_build_inputs_match_same_revision(self):
+        lock = {'buildTools': '36.1.0', 'platform': 'android-35', 'versions': {},
+                'toolchainSHA256': {'apk-shell/classes.dex': 'a' * 64}}
+        self.source['platforms.lock.json'] = self.clients['platforms.lock.json'] = bundle.encode({'android': lock})
+        for name in bundle.android_client.PROJECT:
+            self.source.setdefault(name, b'fixture')
+        sdk = dict(version='test', sourceRevision='f' * 40)
+        self.source['zan-sdk.lock.json'] = bundle.encode(sdk)
+        self.clients[bundle.DEPS] = bundle.encode(dict(json.loads(self.clients[bundle.DEPS]), sdk=sdk))
+        write_inputs(self.inputs, self.clients)
+        path = self.matrix / 'client/status.json'
+        status = dict(json.loads(path.read_bytes()), sdkSHA256=bundle.digest(bundle.encode(sdk)))
+        path.write_bytes(bundle.encode(status))
+        with self.assertRaisesRegex(ValueError, 'Android build inputs'):
+            bundle.assemble(self.matrix)
+        status['androidInputs'] = bundle.android_client.input_record(lock, sdk['sourceRevision'], self.source)
+        path.write_bytes(bundle.encode(status))
+        data = bundle.assemble(self.matrix)
+        bundle.verify(data, bundle.digest(data))
+        for key in ('client/DeskAndroidEditor.java', 'tools/AndroidManifest.xml.in', 'tools/android_shell.py'):
+            self.source[key] = b'changed'
+            with self.assertRaisesRegex(ValueError, 'Android build inputs'):
+                bundle.assemble(self.matrix)
+            self.source[key] = b'fixture'
+        status['androidInputs']['sdkRevision'] = 'e' * 40
+        path.write_bytes(bundle.encode(status))
+        with self.assertRaisesRegex(ValueError, 'Android build inputs'):
+            bundle.assemble(self.matrix)
+
     def test_wrong_architecture_and_unexpected_files(self):
         self.clients['ZanDesk'] = LINUX[:18] + b'\xb7\x00' + ASSETS
         write_inputs(self.inputs, self.clients)

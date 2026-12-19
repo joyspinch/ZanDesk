@@ -14,6 +14,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED, ZIP_STORED
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import android_client
 import client_inventory
 import client_payload
 import lld_trace
@@ -87,14 +88,22 @@ def checked_zip(data, names, *, executable=None):
         return {name: z.read(name) for name in names}
 
 
-def source_files(revision):
+def git_files(revision, names):
     require(re.fullmatch('[0-9a-f]{40}', revision), 'expected full Git revision')
-    names = {'config/app.json', 'config/server.json', 'README.md', 'VERSION', '.go-version',
-             'zan-sdk.lock.json', 'platforms.lock.json', 'accounts/go.sum', *client_payload.SOURCE_FILES}
     data = subprocess.check_output(['git', '-c', 'core.autocrlf=false', 'archive', '--format=zip',
                                     revision, '--', *sorted(names)], cwd=ROOT)
     with ZipFile(BytesIO(data)) as z:
         return {name: z.read(name) for name in names}
+
+
+def source_files(revision):
+    names = {'config/app.json', 'config/server.json', 'README.md', 'VERSION', '.go-version',
+             'zan-sdk.lock.json', 'platforms.lock.json', 'accounts/go.sum', *client_payload.SOURCE_FILES}
+    source = git_files(revision, names)
+    platforms = json.loads(source['platforms.lock.json'])
+    if 'toolchainSHA256' in platforms.get('android', {}):
+        source.update(git_files(revision, set(android_client.PROJECT) - names))
+    return source
 
 
 def check_config(client, server):
@@ -204,6 +213,9 @@ def assemble(matrix):
             and deps['noticesSHA256'] == digest(files[NOTICES])
             and json.loads(files['platforms.lock.json']) == platforms,
             'build metadata or toolchain mismatch')
+    if 'toolchainSHA256' in platforms.get('android', {}):
+        expected = android_client.input_record(platforms['android'], sdk['sourceRevision'], source)
+        require(client.get('androidInputs') == expected, 'Android build inputs mismatch')
     # Preserve reassembly of older builds that predate the inventory lock.
     if 'clientInventory' in platforms:
         inventory = platforms['clientInventory']

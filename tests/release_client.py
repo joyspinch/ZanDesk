@@ -708,15 +708,67 @@ class ClientReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 android_client.check_manifest(*args)
 
+    def test_android_version_metadata(self):
+        lock = json.loads((release_client.ROOT / 'platforms.lock.json').read_bytes())['android']
+        tools, platform, jdk = (self.root / name for name in ('tools', 'platform', 'jdk'))
+        for folder in (tools, platform, jdk):
+            folder.mkdir()
+        metadata = [(tools / 'source.properties', '#Pkg.Revision=rc\nPkg.Revision=' + lock['buildTools']),
+                    (platform / 'source.properties',
+                     '\n'.join(f'{k}={v}' for k, v in lock['versions']['platform'].items())),
+                    (jdk / 'release', '\n'.join(f'{k}="{v}"' for k, v in lock['versions']['jdk'].items()))]
+        for path, text in metadata:
+            path.write_text(text)
+        android_client.check_versions(tools, platform, jdk, lock)
+        for path, text in metadata:
+            for bad in ('', text + '-changed', text + '\n' + text):
+                path.write_text(bad)
+                with self.assertRaisesRegex(ValueError, 'version'):
+                    android_client.check_versions(tools, platform, jdk, lock)
+            path.write_text(text)
+        with self.assertRaisesRegex(ValueError, 'version lock'):
+            android_client.check_versions(tools, platform, jdk, dict(lock, platform='android-34'))
+
+    def test_android_toolchain_before_and_after_build(self):
+        inputs = {'apk-shell/classes.dex': b'dex', 'android-arm64/app.o': b'arm', 'android-x64/app.o': b'x64'}
+        expected = {k: sha256(v).hexdigest() for k, v in inputs.items()}
+
+        def archive(items):
+            stream = BytesIO()
+            with ZipFile(stream, 'w') as z:
+                for k, v in items:
+                    z.writestr('toolchain/' + k, v)
+            return stream.getvalue()
+
+        root = self.root / 'extracted'
+        for bad in ({}, {'apk-shell/classes.dex': b'dex'}, {**inputs, 'extra': b'file'},
+                    {**inputs, 'android-arm64/app.o': b'x64'}, {**inputs, 'apk-shell/classes.dex': b''}):
+            with self.assertRaisesRegex(ValueError, 'toolchain'):
+                android_client.extract_toolchain(archive(bad.items()), root, expected)
+            self.assertFalse(root.exists())
+        with self.assertWarns(UserWarning):
+            duplicate = archive([*inputs.items(), ('apk-shell/classes.dex', b'dex')])
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            android_client.extract_toolchain(duplicate, root, expected)
+        for name in ('apk-shell/../outside', 'android-x64/./app.o', 'apk-shell/a\\b'):
+            with self.assertRaisesRegex(ValueError, 'invalid'):
+                android_client.extract_toolchain(archive([(name, b'dex')]), root,
+                                                 {name: sha256(b'dex').hexdigest()})
+        android_client.extract_toolchain(archive(inputs.items()), root, expected)
+        android_client.recheck_toolchain(root, expected)
+        (root / 'apk-shell/classes.dex').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'during build'):
+            android_client.recheck_toolchain(root, expected)
+
     def test_android_ephemeral_identity(self):
         with patch.dict('os.environ', {'ZAN_ANDROID_SIGNING_KEY': 'external',
                                        'ZAN_ANDROID_KEYSTORE': 'external', 'JAVA_HOME': str(self.root),
                                        'ANDROID_HOME': str(self.root), 'JAVA_TOOL_OPTIONS': 'external'}):
             env = release_client.environment(self.sdk, self.root)
-        with patch.object(android_client, 'check_tools'), patch.object(android_client, 'ZipFile'), \
+        with patch.object(android_client, 'check_tools'), patch.object(android_client, 'extract_toolchain'), \
                 patch.object(android_client.subprocess, 'check_output', return_value=b''):
-            android_client.prepare(self.root, env, {'buildTools': '36.1.0', 'platform': 'android-35'},
-                                   '1' * 40, self.root)
+            lock = {'buildTools': '36.1.0', 'platform': 'android-35', 'toolchainSHA256': {}}
+            android_client.prepare(self.root, env, lock, '1' * 40, self.root)
         self.assertNotIn('external', env.values())
         self.assertEqual(Path(env['ZAN_ANDROID_SIGNING_KEY']).parent, self.root)
         self.assertNotIn('ZAN_ANDROID_KEYSTORE', env)

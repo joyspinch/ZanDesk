@@ -6,8 +6,49 @@ import re
 import subprocess
 from zipfile import ZipFile
 
+from zan_sdk import encoded, files
+
 
 ARCHES = {'ZanDesk': ('arm64-v8a', 183), 'ZanDesk-x64': ('x86_64', 62)}
+PROJECT = ('VERSION', 'build.sh', 'icons/ZanDesk.png', 'client/DeskAndroidEditor.java',
+           'client/DeskAndroidInput.zan', 'tools/AndroidManifest.xml.in', 'tools/android_shell.py')
+TOOL_FILES = {
+    'jdk': {'bin/java.exe', 'bin/javac.exe', 'bin/java.dll', 'bin/jli.dll', 'bin/zip.dll',
+            'bin/server/jvm.dll', 'lib/ct.sym', 'lib/modules', 'release'},
+    'sdk': {'aapt.exe', 'lib/apksigner.jar', 'lib/d8.jar', 'source.properties', 'NOTICE.txt'},
+    'platformFiles': {'android.jar', 'source.properties', 'data/NOTICE.txt', 'skins/NOTICE.txt',
+                      'templates/NOTICE.txt'},
+}
+
+
+def input_record(lock, revision, source):
+    """Comparable with the build Git snapshot, even without a local Android SDK."""
+    return dict(sdkRevision=revision, lockSHA256=sha256(encoded(lock)).hexdigest(),
+                buildTools=lock['buildTools'], platform=lock['platform'], versions=lock['versions'],
+                toolchainFiles=len(lock['toolchainSHA256']),
+                templateDexSHA256=lock['toolchainSHA256']['apk-shell/classes.dex'],
+                projectSHA256={name: sha256(source[name]).hexdigest() for name in PROJECT})
+
+
+def check_versions(tools, platform, jdk, lock):
+    versions = lock['versions']
+    if (set(versions['jdk']) != {'IMPLEMENTOR', 'JAVA_VERSION', 'JAVA_RUNTIME_VERSION', 'OS_ARCH', 'OS_NAME'}
+            or set(versions['platform']) != {'AndroidVersion.ApiLevel', 'AndroidVersion.ExtensionLevel',
+                                            'Platform.Version', 'Pkg.Revision'}
+            or 'android-' + versions['platform']['AndroidVersion.ApiLevel'] != lock['platform']):
+        raise ValueError('inconsistent Android version lock')
+    for path, expected in ((tools / 'source.properties', {'Pkg.Revision': lock['buildTools']}),
+                           (platform / 'source.properties', versions['platform']),
+                           (jdk / 'release', versions['jdk'])):
+        found = {}
+        for line in path.read_text(encoding='utf8').splitlines():
+            key, sep, value = line.partition('=')
+            if sep and key in expected:
+                if key in found:
+                    raise ValueError('duplicate Android version field: ' + key)
+                found[key] = value[1:-1] if value.startswith('"') and value.endswith('"') else value
+        if found != expected:
+            raise ValueError('Android version mismatch: ' + path.name)
 
 
 def check_tools(env, lock):
@@ -16,12 +57,44 @@ def check_tools(env, lock):
         raise ValueError('Pillow version drift')
     sdk, jdk = Path(env['ANDROID_HOME']), Path(env['JAVA_HOME'])
     tools = sdk / 'build-tools' / lock['buildTools']
-    for base, entries in ((tools, lock['sdk']), (jdk, lock['jdk']),
-                          (sdk / 'platforms' / lock['platform'], {'android.jar': lock['android.jar']})):
-        for name, digest in entries.items():
+    platform = sdk / 'platforms' / lock['platform']
+    for group, base in (('sdk', tools), ('jdk', jdk), ('platformFiles', platform)):
+        if set(lock[group]) != TOOL_FILES[group]:
+            raise ValueError('unexpected Android tool lock: ' + group)
+        for name, digest in lock[group].items():
             if sha256((base / name).read_bytes()).hexdigest() != digest:
                 raise ValueError('Android input mismatch: ' + name)
+    check_versions(tools, platform, jdk, lock)
     return tools, jdk / 'bin/java.exe'
+
+
+def extract_toolchain(archive, root, expected):
+    # Git's Windows archives use zero mode bits. Materialize only pinned regular files.
+    for key in expected:
+        if not re.fullmatch(r'(?:android-arm64|android-x64|apk-shell)(?:/[\w+_-][\w+.-]*)+', key):
+            raise ValueError('invalid Android toolchain path: ' + key)
+    with ZipFile(BytesIO(archive)) as z:
+        entries = [item for item in z.infolist() if not item.is_dir()]
+        if (not expected or sorted(i.filename for i in entries) != sorted('toolchain/' + k for k in expected)
+                or len({k.casefold() for k in expected}) != len(expected)):
+            raise ValueError('unexpected or duplicate Android toolchain files')
+        for item in entries:
+            key = item.filename.removeprefix('toolchain/')
+            if (item.orig_filename != item.filename or (item.external_attr >> 16 & 0o170000) not in (0, 0o100000)
+                    or not item.file_size or sha256(z.read(item)).hexdigest() != expected[key]):
+                raise ValueError('invalid Android toolchain file: ' + key)
+        root.mkdir()
+        for key in expected:
+            path = root / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('xb') as output:
+                output.write(z.read('toolchain/' + key))
+
+
+def recheck_toolchain(root, expected):
+    actual = {p.relative_to(root).as_posix(): sha256(p.read_bytes()).hexdigest() for p in files(root)}
+    if actual != expected:
+        raise ValueError('Android toolchain changed during build')
 
 
 def prepare(temp, env, lock, revision, repo):
@@ -35,9 +108,8 @@ def prepare(temp, env, lock, revision, repo):
     archive = subprocess.check_output(['git', '-c', 'core.autocrlf=false', 'archive', '--format=zip',
                                        revision, '--', 'toolchain/android-arm64', 'toolchain/android-x64',
                                        'toolchain/apk-shell'], cwd=repo)
-    with ZipFile(BytesIO(archive)) as z:
-        z.extractall(temp)
     toolchain = temp / 'toolchain'
+    extract_toolchain(archive, toolchain, lock['toolchainSHA256'])
     env.update(ZAN_TOOLCHAIN_DIR=str(toolchain), ZAN_APK_SHELL=str(toolchain / 'apk-shell'),
                ZAN_ANDROID_SIGNING_KEY=str(temp / 'preview-only.pem'))
 

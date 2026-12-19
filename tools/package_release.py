@@ -311,6 +311,10 @@ def verify(data, expected):
     platforms = json.loads(files['platforms.lock.json'])
     policy = platforms.get('clientInventory', {}).get('payload', {})
     records = deps.get('buildOutputs', {})
+    linux = platforms.get('clientInventory', {}).get('linkEvidence', {}).get('linux', {})
+    if 'tools' in linux:
+        require(records.get('ZanDesk', {}).get('linkEvidence', {}).get('tools') == linux['tools'],
+                'restored Linux tool inventory mismatch')
     common = {key: files[key] for key in ('VERSION', 'README.md')}
     configs = set()
     for target, binary in DESKTOP.items():

@@ -256,7 +256,7 @@ def run(out, sdk, target):
             build = source / 'build'
             if 'linux-objects' in steps:
                 report['step'] = 'link-linux'
-                subprocess.run(['wsl.exe', '-d', 'Ubuntu', '--exec', 'python3', '-I',
+                subprocess.run(['wsl.exe', '-d', 'Ubuntu', '--exec', '/usr/bin/python3', '-I',
                                 'tools/linux_client.py', 'link'], cwd=source, check=True, timeout=300)
                 shutil.copyfile(build / 'rtlinux/zan-runtime.sha256', stage / 'zan-runtime.sha256')
                 report['step'] = 'link-evidence-linux'

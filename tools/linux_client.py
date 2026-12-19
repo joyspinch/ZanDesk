@@ -15,13 +15,85 @@ OBJECTS = ('zanc2_zanrt_core.o', 'zanrt_mem.o', 'zanrt_file.o', 'zanrt_decimal.o
            'zanrt_io_mt.o', 'zanrt_sync.o', 'zan_inflate.o', 'libzancrash.a',
            'libzantimer.a', 'libzancrypto.a')
 LIBRARIES = ('-lpthread', '-lm', '-ldl')
+TOOL_ENV = dict(PATH='/usr/bin:/bin', LANG='C.UTF-8')
+PROGRAMS = ('g++-13', 'ld', 'strip', 'readelf', 'python3', 'dpkg-query',
+            'xvfb-run', 'Xvfb', 'xauth', 'xwininfo', 'sh')
+GCC_HELPERS = ('collect2', 'lto-wrapper', 'liblto_plugin.so')
+VERSION_FLAGS = {'g++-13': '-dumpfullversion', 'ld': '--version', 'strip': '--version',
+                 'readelf': '--version', 'python3': '--version', 'dpkg-query': '--version',
+                 'xauth': '-V', 'xwininfo': '-version'}
+
+
+def query_tool(*args):
+    return subprocess.check_output(args, env=TOOL_ENV, encoding='utf-8', timeout=15).splitlines()
 
 
 def toolchain():
-    versions = subprocess.check_output(
-        ['dpkg-query', '-W', '-f=${Package}=${Version}\n', 'g++-13', 'binutils',
-         'libc6-dev', 'libstdc++-13-dev', 'libgcc-13-dev'], encoding='ascii')
-    return dict(line.split('=', 1) for line in versions.splitlines())
+    versions = query_tool('/usr/bin/dpkg-query', '-W', '-f=${Package}=${Version}\n', 'g++-13', 'binutils',
+                          'libc6-dev', 'libstdc++-13-dev', 'libgcc-13-dev')
+    return dict(line.split('=', 1) for line in versions)
+
+
+def tool_file(path, expected, root=Path('/usr')):
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        raise ValueError('unexpected Ubuntu tool path: ' + path.name)
+    record = dict(file=resolved.relative_to(root).as_posix(), sha256=sha256(resolved.read_bytes()).hexdigest())
+    if record != expected:
+        raise ValueError('Ubuntu tool path or checksum changed: ' + path.name)
+    return record
+
+
+def tool_packages(paths):
+    owners = {}
+    for line in query_tool('/usr/bin/dpkg-query', '-S', *sorted(paths)):
+        package, _, path = line.partition(': ')
+        if path not in paths or path in owners or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*', package):
+            raise ValueError('unexpected Ubuntu tool ownership')
+        owners[path] = package
+    if set(owners) != set(paths):
+        raise ValueError('missing Ubuntu tool ownership')
+    versions = {}
+    for line in query_tool('/usr/bin/dpkg-query', '-W', '-f=${Package}=${db:Status-Status}=${Version}\n',
+                           *sorted(set(owners.values()))):
+        package, state, version = line.split('=')
+        if state != 'installed' or not version or package in versions:
+            raise ValueError('invalid Ubuntu tool package status')
+        versions[package] = version
+    if set(versions) != set(owners.values()):
+        raise ValueError('missing Ubuntu tool package version')
+    return {name: owners[path] for path, name in paths.items()}, versions
+
+
+def verify_tools(expected):
+    """Verify program bytes before version probes and check the driver's own helper selection."""
+    files = expected['files']
+    if set(files) != set(PROGRAMS + GCC_HELPERS):
+        raise ValueError('incomplete Ubuntu tool lock')
+    actual = {}
+    for name in PROGRAMS:
+        path = Path('/bin/sh') if name == 'sh' else Path('/usr/bin') / name
+        actual[name] = tool_file(path, files[name])
+    if Path(sys.executable).resolve(strict=True) != Path('/usr') / actual['python3']['file']:
+        raise ValueError('unexpected Ubuntu Python interpreter')
+    for name in (*GCC_HELPERS, 'ld'):
+        flag = '-print-file-name=' if name.endswith('.so') else '-print-prog-name='
+        selection, = query_tool('/usr/bin/g++-13', flag + name)
+        if name == 'ld' and selection == 'ld':
+            selection = '/usr/bin/ld'
+        if not Path(selection).is_absolute():
+            raise ValueError('unexpected GCC helper selection: ' + name)
+        actual[name] = tool_file(Path(selection), files[name])
+    paths = {'/usr/' + item['file']: name for name, item in actual.items()}
+    if len(paths) != len(actual):
+        raise ValueError('duplicate Ubuntu tool file')
+    owners, packages = tool_packages(paths)
+    versions = {name: query_tool('/usr/bin/' + name, flag)[0] for name, flag in VERSION_FLAGS.items()}
+    versions['target'], = query_tool('/usr/bin/g++-13', '-dumpmachine')
+    result = dict(files=actual, owners=owners, packages=packages, versions=versions)
+    if result != expected:
+        raise ValueError('Ubuntu tool version or ownership drift')
+    return result
 
 
 def verify_runtime(runtime):
@@ -230,6 +302,8 @@ def smoke():
 
 def link(build):
     platforms = json.loads(Path('platforms.lock.json').read_bytes())
+    policy = platforms['clientInventory']['linkEvidence']['linux']
+    tools = verify_tools(policy['tools'])
     if toolchain() != platforms['linux']:
         raise ValueError('Ubuntu linker or development package drift')
     with TemporaryDirectory() as work:
@@ -239,7 +313,7 @@ def link(build):
             shutil.copyfile(runtime / name, base / name)
         verify_runtime(base)
         shutil.copyfile(build / 'gui.o', base / 'gui.o')
-        env = dict(PATH='/usr/bin:/bin', HOME=work, TMPDIR=work, LANG='C.UTF-8',
+        env = dict(TOOL_ENV, HOME=work, TMPDIR=work,
                    ZAN_GUI_BACKEND='cpu', XDG_CONFIG_HOME=work, XDG_DATA_HOME=work,
                    XDG_CACHE_HOME=work, XDG_RUNTIME_DIR=work)
         trace = subprocess.check_output(
@@ -248,7 +322,7 @@ def link(build):
              'gui.o', *OBJECTS, *LIBRARIES, '-o', 'ZanDesk.symbols'],
             cwd=base, env=env, encoding='utf-8')
         actual = link_trace(trace)
-        if actual != platforms['clientInventory']['linkEvidence']['linux']['trace']:
+        if actual != policy['trace']:
             raise ValueError('Linux system libraries or extracted archive members changed')
         subprocess.run(['strip', '-o', 'ZanDesk', 'ZanDesk.symbols'], cwd=base, env=env, check=True)
         dynamic = subprocess.check_output(['readelf', '-d', 'ZanDesk'], cwd=base, env=env)
@@ -260,6 +334,10 @@ def link(build):
         startup = isolated_startup(base, env)
         if startup != platforms['clientInventory']['payload']['linuxXvfbStartup']:
             raise ValueError('Linux startup libraries or notices changed')
+        verify_tools(tools)
+        if toolchain() != platforms['linux']:
+            raise ValueError('Ubuntu development packages changed during link')
+        (build / 'linux-tools.json').write_text(json.dumps(tools, sort_keys=True), encoding='utf-8')
         shutil.copyfile(base / 'startup.json', build / 'linux-startup.json')
         (build / 'linux-link.json').write_text(json.dumps(actual, sort_keys=True), encoding='utf-8')
         shutil.copyfile(base / 'ZanDesk', build / 'ZanDesk')
@@ -281,7 +359,10 @@ if __name__ == '__main__':
         link(Path('build'))
     elif sys.argv[1:] == ['versions']:
         print(json.dumps(toolchain()))
+    elif sys.argv[1:] == ['verify-tools']:
+        lock = json.loads(Path('platforms.lock.json').read_bytes())
+        print(json.dumps(verify_tools(lock['clientInventory']['linkEvidence']['linux']['tools']), sort_keys=True))
     elif len(sys.argv) == 3 and sys.argv[1] == 'review-notices':
         review_notices(Path(sys.argv[2]).absolute())
     else:
-        raise SystemExit('expected link, versions or review-notices OUTPUT')
+        raise SystemExit('expected link, versions, verify-tools or review-notices OUTPUT')

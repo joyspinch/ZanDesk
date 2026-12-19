@@ -446,6 +446,104 @@
           "runtime/zanrt_mem.o", "runtime/zanrt_sync.o", "source/gui.o"
         ],
         "flags": ["-ldl", "-lm", "-lpthread"],
+        "tools": {
+          "files": {
+            "Xvfb": {
+              "file": "bin/Xvfb",
+              "sha256": "2c7f5a9534410fed5092d782a69ca7ffd9fce80e98b81ffe4944d703dd11d3b1"
+            },
+            "collect2": {
+              "file": "libexec/gcc/x86_64-linux-gnu/13/collect2",
+              "sha256": "4d1f341ae5b763b513258ee2812422a45e063c30a2f1924a0cf63d3699f3a158"
+            },
+            "dpkg-query": {
+              "file": "bin/dpkg-query",
+              "sha256": "cc2a19017c37132e4ad46c1fbddea6472262d0a62a0b8585c383706c20005ea1"
+            },
+            "g++-13": {
+              "file": "bin/x86_64-linux-gnu-g++-13",
+              "sha256": "1353e9bdd29a7295c7226bf6c63abccce056d8cac31f112e5cdbecc3f28c2769"
+            },
+            "ld": {
+              "file": "bin/x86_64-linux-gnu-ld.bfd",
+              "sha256": "53573e462af34c7f18048f8f497cc1c8ce586ce398148f40e222d33b58459abb"
+            },
+            "liblto_plugin.so": {
+              "file": "libexec/gcc/x86_64-linux-gnu/13/liblto_plugin.so",
+              "sha256": "14469ff8498fca3871c29dbf678c2330123207fffb8308151314a08395309ddf"
+            },
+            "lto-wrapper": {
+              "file": "libexec/gcc/x86_64-linux-gnu/13/lto-wrapper",
+              "sha256": "f6d39bcfb1c2798c704e275a4ed2c1fe6374ebfb6aa0c5f3f3b6c669e1ff2e13"
+            },
+            "python3": {
+              "file": "bin/python3.12",
+              "sha256": "6aadb2fdb67d93edade833a074619e6be6b060d25ef47b0cebb6f0aa952bd410"
+            },
+            "readelf": {
+              "file": "bin/x86_64-linux-gnu-readelf",
+              "sha256": "b48f244581a13e9dc20f2a4760a3e4236e9752e251553b6b33e566809fd469c9"
+            },
+            "sh": {
+              "file": "bin/bash",
+              "sha256": "bc5945feb8bd26203ebfafea5ce1878bb2e32cb8fb50ab7ae395cfb1e1aaaef1"
+            },
+            "strip": {
+              "file": "bin/x86_64-linux-gnu-strip",
+              "sha256": "aca52b90d6de6a8798cb1a1e5bca9b09d0f49746400597d5936dca4bb5aa7e84"
+            },
+            "xauth": {
+              "file": "bin/xauth",
+              "sha256": "ffcb5f569bf9fce94cbf37f5d61790d463508c6122511a5f4c6e280d3633086e"
+            },
+            "xvfb-run": {
+              "file": "bin/xvfb-run",
+              "sha256": "48ee444c30fdaaede4cc311644b30e554162e956f949b206858e37eb8ba1ae05"
+            },
+            "xwininfo": {
+              "file": "bin/xwininfo",
+              "sha256": "4b3a8b4c4f95942d579f667f52d192372303312265346fbde604b51b673404d2"
+            }
+          },
+          "owners": {
+            "Xvfb": "xvfb",
+            "collect2": "gcc-13-x86-64-linux-gnu",
+            "dpkg-query": "dpkg",
+            "g++-13": "g++-13-x86-64-linux-gnu",
+            "ld": "binutils-x86-64-linux-gnu",
+            "liblto_plugin.so": "gcc-13-x86-64-linux-gnu",
+            "lto-wrapper": "gcc-13-x86-64-linux-gnu",
+            "python3": "python3.12-minimal",
+            "readelf": "binutils-x86-64-linux-gnu",
+            "sh": "bash",
+            "strip": "binutils-x86-64-linux-gnu",
+            "xauth": "xauth",
+            "xvfb-run": "xvfb",
+            "xwininfo": "x11-utils"
+          },
+          "packages": {
+            "bash": "5.2.21-2ubuntu4",
+            "binutils-x86-64-linux-gnu": "2.42-4ubuntu2.11",
+            "dpkg": "1.22.6ubuntu6.6",
+            "g++-13-x86-64-linux-gnu": "13.3.0-6ubuntu2~24.04.1",
+            "gcc-13-x86-64-linux-gnu": "13.3.0-6ubuntu2~24.04.1",
+            "python3.12-minimal": "3.12.3-1ubuntu0.18",
+            "x11-utils": "7.7+6build2",
+            "xauth": "1:1.1.2-1build1",
+            "xvfb": "2:21.1.12-1ubuntu1.6"
+          },
+          "versions": {
+            "dpkg-query": "Debian dpkg-query package management program query tool version 1.22.6 (amd64).",
+            "g++-13": "13.3.0",
+            "ld": "GNU ld (GNU Binutils for Ubuntu) 2.42",
+            "python3": "Python 3.12.3",
+            "readelf": "GNU readelf (GNU Binutils for Ubuntu) 2.42",
+            "strip": "GNU strip (GNU Binutils for Ubuntu) 2.42",
+            "target": "x86_64-linux-gnu",
+            "xauth": "1.1.2",
+            "xwininfo": "xwininfo 1.1.6"
+          }
+        },
         "trace": {
           "extractedMembers": {
             "runtime/libzancrash.a": [],

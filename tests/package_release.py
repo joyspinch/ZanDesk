@@ -250,6 +250,20 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'incomplete client'):
             assemble()
 
+    def test_restore_rechecks_linux_tool_versions_without_running_tools(self):
+        files = unpack(bundle.assemble(self.matrix))
+        files.pop('SHA256SUMS')
+        tools = dict(versions={'ld': '2.42'})
+        lock = dict(clientInventory=dict(linkEvidence=dict(linux=dict(tools=tools))))
+        files['platforms.lock.json'] = bundle.encode(lock)
+        deps = json.loads(files[bundle.DEPS])
+        for evidence in ({}, {'tools': dict(versions={'ld': 'other'})}):
+            deps['buildOutputs'] = {'ZanDesk': dict(linkEvidence=evidence)}
+            files[bundle.DEPS] = bundle.encode(deps)
+            data = bundle.archive({**files, 'SHA256SUMS': bundle.sums(files)})
+            with self.assertRaisesRegex(ValueError, 'restored Linux tool inventory'):
+                bundle.verify(data, bundle.digest(data))
+
     def test_restore_rejects_corruption_and_extra_entries(self):
         data = bundle.assemble(self.matrix)
         good = bundle.digest(data)

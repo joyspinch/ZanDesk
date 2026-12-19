@@ -170,6 +170,8 @@ def validate_links(name, evidence, expected):
     if (not isinstance(evidence, dict) or not isinstance(evidence.get('inputs'), list)
             or not evidence['inputs'] or evidence.get('flags') != expected['flags']):
         raise ValueError('missing or changed client link evidence for ' + name)
+    if 'tools' in expected and evidence.get('tools') != expected['tools']:
+        raise ValueError('client link tool drift for ' + name)
     locations = []
     for item in evidence['inputs']:
         location = item.get('location', '')
@@ -264,4 +266,5 @@ def linux_evidence(build, sdk):
                for name in sorted(linux_client.OBJECTS)]
     records.append(_link_input(build / 'gui.o', 'source/gui.o', sdk))
     return dict(inputs=records, flags=sorted(linux_client.LIBRARIES),
+                tools=json.loads((build / 'linux-tools.json').read_bytes()),
                 trace=json.loads((build / 'linux-link.json').read_bytes()))

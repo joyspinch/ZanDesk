@@ -946,6 +946,46 @@ Interop.Load("d" + suffix);
             with self.assertRaisesRegex(ValueError, 'input drift'):
                 inventory.validate_links(wrong, evidence, expected)
 
+    def test_linux_tool_path_and_content_are_both_pinned(self):
+        tool = self.sdk / 'ld'
+        tool.write_bytes(b'fixture')
+        expected = dict(file='ld', sha256=sha256(b'fixture').hexdigest())
+        self.assertEqual(linux_client.tool_file(tool, expected, self.sdk), expected)
+        for change in (dict(file='other'), dict(sha256='f' * 64)):
+            with self.assertRaisesRegex(ValueError, 'path or checksum'):
+                linux_client.tool_file(tool, {**expected, **change}, self.sdk)
+        with self.assertRaisesRegex(ValueError, 'unexpected Ubuntu tool path'):
+            linux_client.tool_file(tool, expected, self.sdk / 'build')
+        tool.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'path or checksum'):
+            linux_client.tool_file(tool, expected, self.sdk)
+
+    def test_linux_tool_package_ownership_and_installation(self):
+        paths = {'/usr/bin/ld': 'ld', '/usr/bin/strip': 'strip'}
+        files = ['binutils: ' + path for path in paths]
+        versions = ['binutils=installed=2.42']
+        with patch.object(linux_client, 'query_tool', side_effect=[files, versions]):
+            self.assertEqual(linux_client.tool_packages(paths),
+                             ({'ld': 'binutils', 'strip': 'binutils'}, {'binutils': '2.42'}))
+        for bad in (files[:-1], files * 2, files + ['other: /tmp/ld'], ['a, b: /usr/bin/ld']):
+            with patch.object(linux_client, 'query_tool', side_effect=[bad]), self.assertRaises(ValueError):
+                linux_client.tool_packages(paths)
+        for bad in ([], versions * 2, ['other=installed=2.42'], ['binutils=unpacked=2.42'],
+                    ['binutils=installed=']):
+            with patch.object(linux_client, 'query_tool', side_effect=[files, bad]), self.assertRaises(ValueError):
+                linux_client.tool_packages(paths)
+
+    def test_linux_tool_check_requires_complete_lock_before_probes(self):
+        tools = {name: {} for name in linux_client.PROGRAMS + linux_client.GCC_HELPERS}
+        with patch.object(linux_client, 'query_tool') as probe:
+            for key in tools:
+                with self.assertRaisesRegex(ValueError, 'incomplete Ubuntu tool lock'):
+                    linux_client.verify_tools({'files': {k: v for k, v in tools.items() if k != key}})
+            with patch.object(linux_client, 'tool_file', side_effect=ValueError('drift')), \
+                    self.assertRaisesRegex(ValueError, 'drift'):
+                linux_client.verify_tools({'files': tools})
+            probe.assert_not_called()
+
     def test_linux_link_trace(self):
         root = self.root / 'lib'
         root.mkdir()
@@ -974,6 +1014,12 @@ Interop.Load("d" + suffix);
                 inventory.validate_links('ZanDesk', dict(evidence, trace=bad), expected)
         evidence['trace'] = trace
         inventory.validate_links('ZanDesk', evidence, expected)
+        tools = {'versions': {'ld': '2.42'}}
+        locked = dict(expected, tools=tools)
+        inventory.validate_links('ZanDesk', dict(evidence, tools=tools), locked)
+        for bad in (evidence, dict(evidence, tools={'versions': {'ld': '2.41'}})):
+            with self.assertRaisesRegex(ValueError, 'tool drift'):
+                inventory.validate_links('ZanDesk', bad, locked)
         record['members'] = ['unused.o']
         with self.assertRaisesRegex(ValueError, 'extracted member'):
             inventory.validate_links('ZanDesk', evidence, expected)

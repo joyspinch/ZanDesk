@@ -5,6 +5,78 @@ using System.IO;
 class DeviceTest {
     static void Check(bool ok, string label) { if (!ok) { throw new Exception(label); } }
 
+    static void Snapshots() {
+        string id = "0000123456789012";
+        string row = "{\"id\":\"" + id + "\",\"note\":\"初始设备\",\"presence\":\"online\"}";
+        string list = "{\"devices\":[" + row + "]}";
+        string duplicate = "{\"devices\":[" + row + "," + row + "]}";
+        DeviceRequest job = new DeviceRequest("list");
+        DeviceTest.Check(job.ResponseStatus(200, list) == 200 && job.devices.rows.Count == 1, "Valid snapshot");
+        string before = job.devices.Json();
+        List<string> invalid = new List<string>();
+        invalid.Add("{");
+        invalid.Add("{}");
+        invalid.Add("{\"devices\":{}}");
+        invalid.Add(duplicate);
+        invalid.Add("{\"devices\":[{\"id\":\"0000123400000000\"},null]}");
+        invalid.Add("{\"devices\":[{\"id\":1234567890123456}]}");
+        invalid.Add("{\"devices\":[{\"id\":\"" + id + "\",\"note\":99}]}");
+        invalid.Add("{\"devices\":[{\"id\":\"" + id + "\",\"note\":\"bad\\nline\"}]}");
+        invalid.Add("{\"devices\":[{\"id\":\"" + id + "\",\"presence\":\"unknown\"}]}");
+        invalid.Add("{\"devices\":[{\"id\":\"" + id + "\",\"presence\":true}]}");
+        string padding = " ";
+        for (int i = 0; i < 17; i++) { padding = padding + padding; }
+        invalid.Add(list + padding);
+        foreach (string text in invalid) {
+            DeviceTest.Check(job.ResponseStatus(200, text) == 0 && job.invalidResponse &&
+                job.devices.Json() == before && job.devices.rows[0].presence == "online", "Reject partial snapshot");
+        }
+        DeviceList full = new DeviceList();
+        for (int i = 0; i < DeviceList.Limit; i++) {
+            full.rows.Add(new AssistedDevice("0000123456789" + Convert.ToString(100 + i), ""));
+        }
+        DeviceTest.Check(job.ResponseStatus(200, full.Json()) == 200 && !job.invalidResponse &&
+            job.devices.rows.Count == DeviceList.Limit, "Replace with 100 rows");
+        full.rows.Add(new AssistedDevice(id, ""));
+        DeviceTest.Check(job.ResponseStatus(200, full.Json()) == 0 && job.devices.rows.Count == DeviceList.Limit,
+            "Reject 101 rows");
+        DeviceTest.Check(job.ResponseStatus(401, list) == 401 && !job.invalidResponse &&
+            job.devices.rows.Count == DeviceList.Limit, "Preserve HTTP failure");
+        DeviceTest.Check(job.ResponseStatus(200, "{\"devices\":[]}") == 200 && job.devices.rows.Count == 0,
+            "Empty snapshot replaces old rows");
+        string valid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        DeviceRequest login = new DeviceRequest("login");
+        DeviceTest.Check(login.ResponseStatus(200, list) == 0 && login.devices.rows.Count == 0, "Missing login field");
+        string suffix = "\",\"devices\":[" + row + "]}";
+        DeviceTest.Check(login.ResponseStatus(200, "{\"token\":\"" + valid.Substring(0, 63) + "z" + suffix) == 0 &&
+            login.token == "" && login.devices.rows.Count == 0, "Invalid login field");
+        DeviceTest.Check(login.ResponseStatus(200, "{\"token\":\"" + valid + "\",\"devices\":[null]}") == 0 &&
+            login.token == "" && login.devices.rows.Count == 0, "Invalid login list");
+        DeviceTest.Check(login.ResponseStatus(200, "{\"token\":\"" + valid + suffix) == 200 &&
+            login.token == valid && login.devices.rows.Count == 1, "Commit full login result");
+        Console.WriteLine("PASS atomic device responses, login validation, size and row limits");
+
+        Directory.CreateDirectory("damaged");
+        File.WriteAllText("damaged/history.json", duplicate);
+        DeviceStore damaged = new DeviceStore("damaged", false);
+        DeviceTest.Check(damaged.warning != "" && damaged.local.rows.Count == 0, "Damaged history rejected");
+        damaged.local.Seen(id);
+        damaged.Save();
+        DeviceTest.Check(File.ReadAllText("damaged/history.json") == duplicate, "Preserve damaged history");
+        DeviceStore pending = new DeviceStore("queue-test", false);
+        List<string> ids = pending.LoadPending();
+        ids.Add(id);
+        DeviceTest.Check(pending.SavePending(ids), "Write pending fixture");
+        string path = Directory.GetFiles("queue-test", "pending-*.json")[0];
+        File.WriteAllText(path, duplicate);
+        DeviceTest.Check(pending.LoadPending().Count == 0 && pending.queueWarning != "" &&
+            !pending.SavePending(ids) && File.ReadAllText(path) == duplicate, "Preserve damaged queue");
+        File.WriteAllText(path, list);
+        DeviceTest.Check(pending.LoadPending().Count == 1 && pending.queueWarning == "" &&
+            pending.SavePending(ids), "Recover after queue repair");
+        Console.WriteLine("PASS damaged history and queue preservation, queue recovery");
+    }
+
     static DeviceRequest Call(string action, string token, string id, string note, int expected) {
         DeviceRequest job = new DeviceRequest(action);
         string prefix = id == "expired" ? "expired/" : "";
@@ -26,6 +98,15 @@ class DeviceTest {
     }
 
     static void Main() {
+        try { DeviceTest.Run(); }
+        catch (Exception error) {
+            Console.WriteLine("FAIL device test: " + error.Message);
+            Environment.Exit(1);
+        }
+    }
+
+    static void Run() {
+        DeviceTest.Snapshots();
         string id = "0000123456789012";
         string note = "家里的电脑 \"A\"";
         DeviceStore store = new DeviceStore("profile", true);

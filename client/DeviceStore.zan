@@ -51,22 +51,33 @@ public class DeviceList {
         return true;
     }
 
-    public void Read(JsonDoc doc) {
+    // Publish a snapshot only after every row has passed validation.
+    public bool TryRead(JsonDoc doc) {
         int array = doc.Get(0, "devices");
+        if (doc.KindAt(array) != 4) { return false; }
         int count = doc.Count(array);
-        if (doc.KindAt(array) != 4 || count > DeviceList.Limit) { throw new IOException("Invalid device list"); }
+        if (count > DeviceList.Limit) { return false; }
+        DeviceList next = new DeviceList();
         int item = doc.FirstChild(array);
         for (int i = 0; i < count; i++) {
-            string id = doc.Str(item, "id", "");
-            string note = doc.Str(item, "note", "");
-            if (!Pairing.Digits(id, 16) || !DeviceList.ValidNote(note) || this.Find(id) >= 0) {
-                throw new IOException("Invalid device");
-            }
+            if (doc.KindAt(item) != 5) { return false; }
+            int key = doc.Get(item, "id");
+            int label = doc.Get(item, "note");
+            int state = doc.Get(item, "presence");
+            // StrAt also converts numbers. Device IDs and optional text must be strings.
+            if (doc.KindAt(key) != 3 || (label >= 0 && doc.KindAt(label) != 3) ||
+                (state >= 0 && doc.KindAt(state) != 3)) { return false; }
+            string id = doc.StrAt(key, "");
+            string note = doc.StrAt(label, "");
+            if (!Pairing.Digits(id, 16) || !DeviceList.ValidNote(note) || next.Find(id) >= 0) { return false; }
             AssistedDevice row = new AssistedDevice(id, note);
-            row.presence = doc.Str(item, "presence", "");
-            rows.Add(row);
+            row.presence = doc.StrAt(state, "");
+            if (row.presence != "" && row.presence != "online" && row.presence != "offline") { return false; }
+            next.rows.Add(row);
             item = doc.NextSibling(item);
         }
+        rows = next.rows;
+        return true;
     }
 
     public string Json() {
@@ -108,7 +119,10 @@ public class DeviceStore {
             string history = Path.Combine(folder, "history.json");
             if (File.Exists(history)) {
                 DeviceList saved = new DeviceList();
-                JsonDoc.ParseScoped(File.ReadAllText(history), saved.Read);
+                if (!JsonDoc.ParseScoped<bool>(File.ReadAllText(history), saved.TryRead)) {
+                    warning = "本机记录格式有误，原文件已保留。新记录仅在本次运行有效。";
+                    return;
+                }
                 local = saved;
             }
             writable = true;
@@ -169,7 +183,10 @@ public class DeviceStore {
             string path = Path.Combine(folder, "pending-" + scope + ".json");
             if (File.Exists(path)) {
                 DeviceList data = new DeviceList();
-                JsonDoc.ParseScoped(File.ReadAllText(path), data.Read);
+                if (!JsonDoc.ParseScoped<bool>(File.ReadAllText(path), data.TryRead)) {
+                    queueWarning = "待同步记录格式有误，原文件已保留。请检查本机存储。";
+                    return ids;
+                }
                 foreach (AssistedDevice row in data.rows) { ids.Add(row.id); }
             }
             pendingScope = scope;

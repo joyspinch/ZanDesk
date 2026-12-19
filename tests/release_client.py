@@ -305,6 +305,16 @@ class ClientReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'notice changed'):
             linux_client.collect_notices(report, docs, common)
 
+    def test_compiler_warning_summary_omits_host_and_message(self):
+        log = self.root / 'client.log'
+        log.write_bytes(b'C:/private/folder/file.zan:1:2: warning: [W2216] details\r\n'
+                        b'file.zan:4:5: warning: [W2216] more details\n'
+                        b'warning: [K0004] fixture\nwarning: 3 warnings emitted\n'
+                        b'error: [E1001] ignored\nPASS [W2111]\xff')
+        self.assertEqual(release_client.compiler_warnings(log), {'W2216': 2, 'K0004': 1})
+        log.write_bytes(b'PASS DeviceTest')
+        self.assertEqual(release_client.compiler_warnings(log), {})
+
     def test_sdk_native_tool_versions(self):
         expected = {'ld.lld.exe': '20.1.8', 'llvm-ar.exe': '20.1.8'}
         args = self.sdk, self.lock, expected

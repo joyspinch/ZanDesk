@@ -19,6 +19,7 @@ public class DeviceRequest {
     public string pin = "";
     public string body = "{}";
     public int status;
+    public bool invalidResponse;
     public DeviceList devices = new DeviceList();
     private bool done;
 
@@ -49,10 +50,11 @@ public class DeviceRequest {
                 if (reply.Length >= 3) {
                     int code = 0;
                     int.TryParse(reply.Substring(0, 3), out code);
-                    if (code == 200) { JsonDoc.ParseScoped(reply.Substring(3), this.Parse); }
-                    status = code;
+                    status = this.ResponseStatus(code, reply.Substring(3));
                 }
             } catch (Exception) { status = 0; }
+            ticket = 0;
+            lock (this) { done = true; }
             return true;
         }
 #endif
@@ -121,17 +123,35 @@ public class DeviceRequest {
         body = w.WriteStartObject().WriteProperty("id", device).WriteProperty("proof", proof).WriteEndObject().ToJson();
     }
 
-    private void Parse(JsonDoc doc) {
-        devices.Read(doc);
-        if (op == "register" || op == "login") {
-            string value = doc.Str(0, "token", "");
-            if (value.Length != 64) { throw new ArgumentException("Invalid login response"); }
+    private bool TryParse(JsonDoc doc) {
+        bool auth = op == "register" || op == "login";
+        string value = "";
+        if (auth) {
+            int field = doc.Get(0, "token");
+            if (doc.KindAt(field) != 3) { return false; }
+            value = doc.StrAt(field, "");
+            if (value.Length != 64) { return false; }
             for (int i = 0; i < value.Length; i++) {
                 int ch = value[i];
-                if ((ch < 'a' || ch > 'f') && (ch < '0' || ch > '9')) { throw new ArgumentException("Invalid token"); }
+                if ((ch < 'a' || ch > 'f') && (ch < '0' || ch > '9')) { return false; }
             }
-            token = value;
         }
+        if (!devices.TryRead(doc)) { return false; }
+        if (auth) { token = value; }
+        return true;
+    }
+
+    // Native HTTPS and Android use the same success criteria before the UI sees a result.
+    internal int ResponseStatus(int code, string text) {
+        invalidResponse = false;
+        if (code != 200) { return code; }
+        try {
+            if (text != null && text.Length <= 98304 && JsonDoc.ParseScoped<bool>(text, this.TryParse)) {
+                return 200;
+            }
+        } catch (Exception) { /* Malformed JSON is not a successful snapshot. */ }
+        invalidResponse = true;
+        return 0;
     }
 
     // An endpoint-bound SPKI pin can serve as the private trust anchor. The TLS
@@ -150,11 +170,7 @@ public class DeviceRequest {
                 client.SetHeader("Content-Type", "application/json");
                 if (token != "") { client.SetBearerToken(token); }
                 using (HttpResponse reply = await client.SendAsync("POST", "/v1/" + op, body)) {
-                    if (reply.statusCode == 200) {
-                        if (reply.body == null || reply.body.Length > 98304) { throw new ArgumentException("Invalid list"); }
-                        JsonDoc.ParseScoped(reply.body, this.Parse);
-                    }
-                    status = reply.statusCode;
+                    status = this.ResponseStatus(reply.statusCode, reply.body);
                 }
             }
         } catch (Exception) { status = 0; }

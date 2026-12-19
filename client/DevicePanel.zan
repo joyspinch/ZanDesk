@@ -443,7 +443,10 @@ public class DevicePanel {
                 retryDelay = Math.Min(retryDelay * 2, 60000);
             }
             stale = true;
-            if (result.status == 409 && (action == "bind" || action == "heartbeat")) {
+            if (result.invalidResponse) {
+                message = "服务器返回的设备数据无效，已保留原有记录。请稍后重试。";
+            }
+            else if (result.status == 409 && (action == "bind" || action == "heartbeat")) {
                 proof = "";
                 store.ForgetBinding();
                 message = "绑定已失效或存在冲突，请同步后在本机重新确认。";

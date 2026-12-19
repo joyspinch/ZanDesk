@@ -1,5 +1,6 @@
 """Build the client matrix from a Git snapshot and a verified Zan SDK on Windows."""
 import argparse
+from collections import Counter
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -84,6 +85,12 @@ def windows_client(data):
     if end != len(data) or end == headers:
         raise ValueError('unexpected PE payload size')
     return data[:pe+8] + bytes(4) + data[pe+12:]
+
+
+def compiler_warnings(log):
+    """Keep only Zan diagnostic codes and counts, never local paths or log contents."""
+    codes = re.findall(rb'\bwarning:\s*\[([A-Z][0-9]{4})\]', log.read_bytes())
+    return dict(Counter(code.decode('ascii') for code in codes))
 
 
 def windows_resources(exe, temp, env):
@@ -200,9 +207,13 @@ def run(out, sdk, target):
                         capture.parent.mkdir()
                         step_env['LLD_REPRODUCE'] = capture.as_posix()
                 log = temp / (step + '.log')
-                with log.open('w', encoding='utf-8') as output:
-                    subprocess.run([bash, 'build.sh', step], cwd=source, env=step_env,
-                                   stdout=output, stderr=subprocess.STDOUT, check=True)
+                try:
+                    with log.open('w', encoding='utf-8') as output:
+                        subprocess.run([bash, 'build.sh', step], cwd=source, env=step_env,
+                                       stdout=output, stderr=subprocess.STDOUT, check=True)
+                finally:
+                    if log.is_file():
+                        report.setdefault('zanWarnings', {})[step] = compiler_warnings(log)
                 if step == 'test':
                     report['windowsOffscreenTabs'] = json.loads((source / 'build/test/tab-modules.json').read_bytes())
                 if step in OUTPUTS:

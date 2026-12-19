@@ -19,6 +19,20 @@
   },
   "clientInventory": {
     "payload": {
+      "archiveFilesSHA256": {
+        "apk": {
+          "AndroidManifest.xml": "5c39e008dbcc57a3ca00a2352e6fb4d55325bf63175a14e684b50a5ab6e31da5",
+          "classes.dex": "1a5869f4c4eff5ffeaa13660f10242ce83b5f82db245b72f8ab9f4bda5b409b3",
+          "resources.arsc": "d863af9cc5bec5c84c9fd68b79766968628f9756e7e1f3ee36bc6cc60f73c678"
+        },
+        "ipa": {
+          "Payload/ZanDesk.app/Info.plist": "3c343e08a1ad36e7cc4dcc50923b8d74061d54dfc082b0dbb2374a36b0dcef93",
+          "Payload/ZanDesk.app/PkgInfo": "82502191c9484b04d685374f9879a0066069c49b8acae7a04b01d38d07e8eca0"
+        },
+        "zip": {
+          "ZanDesk.app/Contents/Info.plist": "44d5dc9e5aa91f57391e3530b994c0b8b08c9800feb52c4d56e33c01de91b5a7"
+        }
+      },
       "runtimeResourceChecks": ["ZanDesk.exe", "ZanDesk"],
       "publishedCssSHA256": {
         "skins/base.css": "cb457f4d794f2694a391dba494e5b7dfde962a11b6ef75ada1ceca254be2a7d5",

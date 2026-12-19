@@ -129,7 +129,7 @@ def validate(deps, files, lock, source=None):
         if 'payload' in lock:
             policy = lock['payload']
             if (not source or entry.get('payload') != client_payload.evidence(
-                    name, binary, data, source, policy, policy['linuxXvfbStartup'])):
+                    name, binary, data, source, policy, policy['linuxXvfbStartup'], member=member)):
                 raise ValueError('client payload inventory mismatch for ' + name)
             if name in policy.get('runtimeResourceChecks', []):
                 expected = client_payload.resource_hashes(entry['payload']['embedded'], policy['publishedCssSHA256'])

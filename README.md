@@ -207,7 +207,8 @@ python -I tools/release_client.py --target android --out build/android-run-01
 - Linux 在生成程序的同一次链接中向 GNU ld 传递两次 `--trace`。`trace.systemFiles` 记录打开的系统文件及摘要，路径以 `system/` 代替解析符号链接后的 `/usr/lib/`。`trace.extractedMembers` 记录从每份归档提取的成员，空数组表示没有提取成员。发布构建和离线合包都按平台锁复核。链接器仍可能裁剪已提取成员中的未用代码。运行时直接依赖另见 `native`。
 - `payload.libraryLiterals` 从原生程序中提取具有 Zan 0.2.22 字符串标记的完整库名和系统框架路径。这些候选可能与直接导入重叠，可能来自未执行的分支，也可能漏掉动态拼接的路径。不能用它推断某个库已经加载。
 - `payload.linuxXvfbStartup` 在独立的 Linux Xvfb 窗口出现约半秒后，读取当前测试子进程的可执行文件映射，核对设备号和 inode。记录 `/usr/lib` 下的系统库摘要、Ubuntu 包版本及 `/usr/share/doc` 下版权声明的相对路径与摘要。只覆盖 CPU 后端开窗时刻，包含间接依赖，无法覆盖所有运行阶段或其他平台。
-- `payload.embedded` 核对原生程序中带标记的资源名与数量。5 个应用输入来自 Git 快照和 `build.sh`，另有 Zan.Gui 的样式和图标库。`sourceSHA256` 对应编译前的源文件。编译器可筛选图标或压缩资源，未校验每个解包后的内容。`payload.icons` 记录 Windows ICO 内各幅图像及 Apple、Android 归档内图标的摘要。Linux 复用内嵌的 PNG。
+- `payload.embedded` 核对原生程序中带标记的资源名与数量。5 个应用输入来自 Git 快照和 `build.sh`，另有 Zan.Gui 的样式和图标库。`sourceSHA256` 对应编译前的源文件。Windows 和 Linux 新构建的客户端还会用 SDK 读取 19 项内嵌资源并记录 `runtimeResourceSHA256`，其他平台仍待验证运行时读取内容。`payload.icons` 记录 Windows ICO 内各幅图像及 Apple、Android 归档内图标的摘要。Linux 复用内嵌的 PNG。
+- 新构建的 `payload.archiveFilesSHA256` 记录 Apple 的 `Info.plist`、IPA 的 `PkgInfo` 和 Android 的 `AndroidManifest.xml`、`classes.dex`、`resources.arsc`。构建和离线合包会核对完整文件列表、这些文件的内容摘要及 Apple 文件权限。更改版本号、权限声明、Android 编辑器或打包模板时需复核文件差异并更新 `platforms.lock.json`。合包旧快照时仍使用对应提交的校验规则。
 - 这些检查使用 `platforms.lock.json` 的 `clientInventory.payload`。客户端构建和合包使用 Python 3.11.9、zlib 1.3.1，生成移动图标使用 Pillow 12.1.0。更新依赖或图标时需复核各目标的输入与产物，再同步锁文件。仅按可信摘要恢复完整包时无需安装这些特定版本。
 - `THIRD-PARTY-NOTICES.txt` 随清单提供 SDK 和包许可，`additionalNotices` 索引快照内检测到的额外许可及声明文件。`licenseReview` 为 `pending` 的资源仍需核实来源和授权，包括 `icons/tabler.json`。还需单独核实源文件内的声明、链接组件及各平台实际分发义务。
 

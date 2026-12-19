@@ -163,6 +163,8 @@ def run(out, sdk, target):
             inventory = platforms['clientInventory']
             report['step'] = 'verify-payload-inputs'
             policy = inventory['payload']
+            if set(policy['archiveFilesSHA256']) != {'zip', 'ipa', 'apk'}:
+                raise ValueError('missing archive file policy')
             client_payload.check_tools(policy, 'ios' in steps or 'android' in steps)
             if client_payload.gui_sources(sdk) != policy['guiSources']:
                 raise ValueError('Zan.Gui embedded resources changed')
@@ -248,7 +250,8 @@ def run(out, sdk, target):
                 report['step'] = 'payload-' + step
                 startup = json.loads((build / 'linux-startup.json').read_bytes()) if name == 'ZanDesk' else None
                 outputs[name]['payload'] = client_payload.evidence(
-                    name, client_inventory.native(name, data), data, resources, policy, startup)
+                    name, client_inventory.native(name, data), data, resources, policy, startup,
+                    member=outputs[name]['native']['member'])
                 if name in policy['runtimeResourceChecks']:
                     report['step'] = 'runtime-resources-' + step
                     output = (windows_resources(stage / name, temp, env) if step == 'desktop'

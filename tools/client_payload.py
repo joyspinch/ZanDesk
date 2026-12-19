@@ -153,7 +153,32 @@ def icons(name, data, source):
     return dict(source=path, sourceSHA256=digest(source[path]), imagesSHA256=images, licenseReview='pending')
 
 
-def evidence(name, binary, data, source, lock, startup=None):
+def archive_files(kind, data, member, images, expected):
+    """Account for every file alongside the separately checked native image and icons."""
+    required = {
+        'apk': {'AndroidManifest.xml', 'classes.dex', 'resources.arsc'},
+        'ipa': {'Payload/ZanDesk.app/Info.plist', 'Payload/ZanDesk.app/PkgInfo'},
+        'zip': {'ZanDesk.app/Contents/Info.plist'},
+    }[kind]
+    if not member or set(expected) != required:
+        raise ValueError('incomplete archive file lock')
+    with ZipFile(BytesIO(data)) as archive:
+        if sorted(archive.namelist()) != sorted([member, *images, *required]):
+            raise ValueError('unexpected or duplicate packaged files')
+        for entry in archive.infolist():
+            if kind != 'apk':
+                mode = 0o100755 if entry.filename == member else 0o100644
+                if entry.create_system != 3 or entry.external_attr >> 16 != mode:
+                    raise ValueError('unexpected Apple file mode')
+            if entry.filename in required and entry.file_size > 16 * 1024 * 1024:
+                raise ValueError('oversized packaged file')
+        actual = {path: digest(archive.read(path)) for path in sorted(required)}
+        if actual != expected:
+            raise ValueError('packaged file content mismatch')
+        return actual
+
+
+def evidence(name, binary, data, source, lock, startup=None, *, member=''):
     candidates = library_literals(binary)
     if candidates != lock['libraryLiterals'][name]:
         raise ValueError('client library literal drift for ' + name)
@@ -163,6 +188,10 @@ def evidence(name, binary, data, source, lock, startup=None):
         kind = name.rsplit('.', 1)[-1]
         if lld_trace.digest(result['icons']) != lock['iconSHA256'][kind]:
             raise ValueError('client icon drift for ' + name)
+        # Earlier release snapshots only locked the native program and images.
+        if kind != 'exe' and 'archiveFilesSHA256' in lock:
+            result['archiveFilesSHA256'] = archive_files(
+                kind, data, member, result['icons']['imagesSHA256'], lock['archiveFilesSHA256'][kind])
     if name == 'ZanDesk':
         if not startup or startup != lock['linuxXvfbStartup']:
             raise ValueError('Linux startup evidence mismatch')

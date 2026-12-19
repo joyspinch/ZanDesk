@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -166,6 +166,41 @@ class ClientReleaseTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         payload.icons('ZanDesk.apk', buf.getvalue(), {})
+
+    def test_archive_inventory_and_file_modes(self):
+        for kind, paths in {
+            'apk': ['AndroidManifest.xml', 'classes.dex', 'resources.arsc'],
+            'zip': ['ZanDesk.app/Contents/Info.plist'],
+            'ipa': ['Payload/ZanDesk.app/Info.plist', 'Payload/ZanDesk.app/PkgInfo'],
+        }.items():
+            files = {name: name.encode() for name in paths}
+            expected = {name: payload.digest(data) for name, data in files.items()}
+
+            def check(values, mode=0o100755, lock=expected):
+                buf = BytesIO()
+                with ZipFile(buf, 'w') as archive:
+                    for name, data in dict(values, native=b'app', icon=b'png').items():
+                        entry = ZipInfo(name)
+                        entry.create_system = 3
+                        entry.external_attr = (mode if name == 'native' else 0o100644) << 16
+                        archive.writestr(entry, data)
+                return payload.archive_files(kind, buf.getvalue(), 'native', ['icon'], lock)
+
+            with self.subTest(kind=kind):
+                self.assertEqual(check(files), expected)
+                for path in paths:
+                    with self.assertRaisesRegex(ValueError, 'content mismatch'):
+                        check({**files, path: b'changed'})
+                    with self.assertRaisesRegex(ValueError, 'unexpected'):
+                        check({key: data for key, data in files.items() if key != path})
+                with self.assertRaisesRegex(ValueError, 'unexpected'):
+                    check(dict(files, extra=b'unknown'))
+                with self.assertRaisesRegex(ValueError, 'incomplete'):
+                    check({}, lock={})
+                if kind != 'apk':
+                    for mode in (0o100644, 0o120755):
+                        with self.assertRaisesRegex(ValueError, 'mode'):
+                            check(files, mode)
 
     def test_linux_mapped_files_must_match_child_and_system(self):
         root = self.root.resolve()

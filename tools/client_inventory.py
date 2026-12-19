@@ -83,7 +83,7 @@ def inspect(program, name, data, lock):
     return dict(member=member, format=fmt, sha256=sha256(binary).hexdigest(), neededLibraries=libraries)
 
 
-def compiler_inputs(manifest, source, sdk):
+def compiler_inputs(manifest, source, sdk, *, paths=None):
     """Hash normalized source lists without exposing host paths or shipping SDK files."""
     source, sdk = source.resolve(), sdk.resolve()
     groups, packages, seen = {}, {}, set()
@@ -109,6 +109,11 @@ def compiler_inputs(manifest, source, sdk):
         else:
             raise ValueError('compiler input outside approved roots')
         dest.setdefault(key, []).append(relative.as_posix())
+        if paths is not None:
+            if key == 'application' and dest is groups:
+                paths['source/' + relative.as_posix()] = path
+            else:
+                paths['sdk/' + path.relative_to(sdk).as_posix()] = path
     expected = {'client/Desktop.zan', 'client/DeskSession.zan', 'helper/MouseOutput.zan'}
     if not packages or 'stdlib' not in groups or not expected.issubset(groups.get('application', [])):
         raise ValueError('incomplete compiler input list')

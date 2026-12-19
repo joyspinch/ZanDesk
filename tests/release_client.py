@@ -21,6 +21,7 @@ import android_notices
 import apple_client
 import linux_client
 import lld_trace
+import loader_sources
 import package_windows
 import tab_modules
 import client_inventory as inventory
@@ -515,6 +516,53 @@ class ClientReleaseTests(unittest.TestCase):
                     paths + ['../outside.zan'], paths + [source / 'client/missing.zan']):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 check(bad)
+
+    def test_loader_source_review_resolves_constants_literals_and_reviewed_buffers(self):
+        paths = {}
+        files = {
+            'source/client/Frames.Mac.zan': (
+                'private const string Quartz = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";\n'
+                'nint a = Interop.Load(Frames.Quartz);\n'
+                'nint b = Interop.Load("libGL.dylib");\n'
+                '// Interop.Load("ignored.dylib")\n'),
+            'sdk/src/runtime/io/rt_io_addr.zan': (
+                '[DllImport("kernel32", EntryPoint = "LoadLibraryW")]\n'
+                'private static extern nint WinLoadLibraryW(nint name);\n'
+                'nint a = WinLoadLibraryW(lnp);\n'),
+            'sdk/stdlib/System/Interop/Interop.zan': (
+                'public static nint Load(string name) { return Pal.Library.LoadLibrary(name); }\n'
+                'public static string Map(string name) { return Pal.Library.MapLibraryName(name); }\n'),
+        }
+        for relative, text in files.items():
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding='utf8')
+            paths[relative] = path
+        result = loader_sources.review(
+            paths,
+            ['/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics', 'libGL.dylib',
+             'crypt32.dll'],
+            {'src/runtime/io/rt_io_addr.zan': dict(sha256='a' * 64, candidates=['crypt32.dll'])})
+        self.assertEqual(result['unmatched'], [])
+        self.assertEqual(result['unresolvedCount'], 0)
+        self.assertEqual(result['inactiveCount'], 0)
+        self.assertEqual(result['matched'], [
+            '/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics', 'crypt32.dll', 'libGL.dylib'])
+        self.assertNotIn(str(self.root), json.dumps(result))
+        source_calls = result['sources']['source/client/Frames.Mac.zan']['calls']
+        self.assertEqual([call['kind'] for call in source_calls], ['constant', 'literal'])
+        buffer_calls = result['sources']['sdk/src/runtime/io/rt_io_addr.zan']['calls']
+        self.assertEqual(buffer_calls[0]['kind'], 'reviewedBuffer')
+
+    def test_loader_source_review_keeps_unresolved_dynamic_arguments_visible(self):
+        path = self.root / 'source/Frames.zan'
+        path.parent.mkdir(parents=True)
+        path.write_text('nint lib = Interop.Load(name + suffix);\n', encoding='utf8')
+        result = loader_sources.review({'source/Frames.zan': path}, [])
+        self.assertEqual(result['unresolvedCount'], 1)
+        self.assertEqual(result['sources']['source/Frames.zan']['calls'][0]['kind'], 'unresolved')
+        self.assertEqual(loader_sources.review(
+            {'source/Frames.zan': path}, [], target='linux')['unresolvedCount'], 1)
 
     def test_reader_pin_and_dependency_drift(self):
         path = self.root / 'llvm-readobj.exe'

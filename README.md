@@ -214,6 +214,7 @@ python -I tools/release_client.py --target android --out build/android-run-01
 - `trace.resolvedLibraries` 记录按库名匹配到的唯一文件及摘要，`archiveSHA256` 和 `extractedMembers` 分别记录归档摘要及重放时提取的成员。构建和合包按目标复核 `traceSHA256`。更新 SDK、链接参数或代码导致清单变化时，需核对实际差异后再更新锁文件。
 - Linux 在生成程序的同一次链接中向 GNU ld 传递两次 `--trace`。`trace.systemFiles` 记录打开的系统文件及摘要，路径以 `system/` 代替解析符号链接后的 `/usr/lib/`。`trace.extractedMembers` 记录从每份归档提取的成员，空数组表示没有提取成员。发布构建和离线合包都按平台锁复核。链接器仍可能裁剪已提取成员中的未用代码。运行时直接依赖另见 `native`。
 - `payload.libraryLiterals` 从原生程序中提取具有 Zan 0.2.22 字符串标记的完整库名和系统框架路径。这些候选可能与直接导入重叠，可能来自未执行的分支，也可能漏掉动态拼接的路径。不能用它推断某个库已经加载。
+- `tools/loader_sources.py` 在同一份 `--emit-deps` 输入上复查动态加载调用点，区分字面量、常量、已审查缓冲区、转发调用、条件分支和未解析动态参数。报告只保留相对路径、源码摘要和库名，不保留主机路径。七个发布目标的 977 至 1,031 个输入均完成复核，程序内的候选库名全部找到来源。该检查属于源码证据，不能替代真实设备上的运行时加载记录。
 - Windows 可以单独运行 `bash build.sh test-tabs`。离屏标签测试只查询自身进程，在窗口就绪、等待同意、观看合成画面、两台分别授权、切换标签、关窗后，逐项核查直接导入、库名字面量和运行库在缓冲区内构造的候选名称。已加载的候选须来自系统目录。结果写入 `build/test/tab-modules.json`。该测试使用 CPU 后端和模拟适配器，无法覆盖采样间隔内的短暂加载、候选集以外的模块或真实桌面采集。
 - 构建 Windows 或全平台客户端时，`status.json` 的 `windowsOffscreenTabs` 记录上述观察，`windowsRuntimeSources` 单列已复查的源码与候选名。`rt_mem_slab.zan` 构造 `msvcrt.dll` 和 `ucrtbase.dll`，`rt_io_addr.zan` 将 `crypt32.dll` 转成宽字符。发布脚本核对桌面编译输入与 `platforms.lock.json` 中的文件摘要。升级 SDK 时若这些文件变化，需重新检查缓冲区内容及调用位置，同步更新 `tools/tab_modules.py` 和锁文件。
 - `payload.linuxXvfbStartup` 在独立的 Linux Xvfb 窗口出现约半秒后，读取当前测试子进程的可执行文件映射，核对设备号和 inode。记录 `/usr/lib` 下的系统库摘要、Ubuntu 包版本及 `/usr/share/doc` 下版权声明的相对路径与摘要。只覆盖 CPU 后端开窗时刻，包含间接依赖，无法覆盖所有运行阶段或其他平台。

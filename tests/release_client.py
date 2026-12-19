@@ -612,6 +612,23 @@ Interop.MapLibraryName("mapped");
                 sites = result['sources']['source/Loader.zan']['calls']
                 self.assertEqual([s['candidate'] for s in sites if 'candidate' in s], [name])
 
+    def test_loader_sources_scope_driver_define_to_reviewed_runtime_file(self):
+        relative = 'sdk/src/runtime/io/rt_io_sched_worker.zan'
+        path = self.root / 'worker.zan'
+        data = b'#if ZAN_CO_DRIVER\n#if WINDOWS\nWinLoadLibraryA((nint)"winmm.dll");\n#endif\n#endif\n'
+        path.write_bytes(data)
+        key = relative, sha256(data).hexdigest()
+        with patch.dict(loader_sources.FILE_DEFINES, {key: {'ZAN_CO_DRIVER'}}):
+            def review(target, name=relative):
+                return loader_sources.review({name: path}, ['winmm.dll'], target=target)
+
+            self.assertEqual(review('desktop')['matched'], ['winmm.dll'])
+            self.assertEqual(review('android')['inactiveCount'], 1)
+            self.assertEqual(review('desktop', 'source/worker.zan')['unresolvedCount'], 1)
+            path.write_bytes(data + b'\n')
+            self.assertEqual(review('desktop')['unresolvedCount'], 1)
+            self.assertEqual(review('desktop')['matched'], [])
+
     def test_loader_sources_keep_unknown_branches_open_for_review(self):
         path = self.root / 'Loader.zan'
         for expr in ('NEW_FEATURE', 'LINUX == 1', '(ANDROID', ''):

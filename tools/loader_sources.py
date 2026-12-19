@@ -37,6 +37,12 @@ TARGETS = {
 COMMON = {'ZAN', 'PTR64'}
 KNOWN = COMMON.union(*TARGETS.values(), {'OHOS', 'WASM32', 'ZANDESK_INPUT_TEST',
                                        'ZAN_FRAME_TRACE', 'ZAN_GUI_D3D12_ONLY', 'ZAN_GUI_CPU_ONLY'})
+# RuntimeLocator.CollectRuntimeSources passes a file-local define to the IO
+# scheduler. Keep it unknown for other files and for unreviewed SDK revisions.
+FILE_DEFINES = {
+    ('sdk/src/runtime/io/rt_io_sched_worker.zan',
+     'cf4363ac33efb287ddd27abe7606ad03f5c56c8e51a1741367e6d422359c9d8e'): {'ZAN_CO_DRIVER'},
+}
 
 
 def condition(expression, defines):
@@ -60,7 +66,7 @@ def condition(expression, defines):
             if not take(')'):
                 raise ValueError
             return value
-        if cursor >= len(tokens) or tokens[cursor] not in KNOWN:
+        if cursor >= len(tokens) or (tokens[cursor] not in KNOWN and tokens[cursor] not in defines):
             raise ValueError
         cursor += 1
         return tokens[cursor - 1] in defines
@@ -84,12 +90,12 @@ def condition(expression, defines):
         return None
 
 
-def branch_tokens(text, target):
+def branch_tokens(text, target, file_defines):
     # Keep the enclosing state and whether an earlier sibling left this branch open.
     # None means uncertain. An inactive parent stays inactive even for unknown tests.
     active, stack = True, []
     target = {'windows': 'desktop', 'linux': 'linux-objects'}.get(target, target)
-    defines = TARGETS[target] | COMMON if target else None
+    defines = TARGETS[target] | COMMON | file_defines if target else None
     for token in TOKEN.finditer(text):
         if not token.lastgroup:
             continue
@@ -121,8 +127,8 @@ def branch_tokens(text, target):
         raise ValueError('unterminated Zan conditional')
 
 
-def calls(relative, text, reviewed, target):
-    tokens = list(branch_tokens(text, target))
+def calls(relative, text, reviewed, target, file_defines):
+    tokens = list(branch_tokens(text, target, file_defines))
     quartz = [m['quartz'][1:-1] for m, active in tokens if active and m['quartz']]
     for token, active in tokens:
         api = token['api']
@@ -172,7 +178,9 @@ def review(paths, literals, windows_sources=None, *, target=None):
         if not any(tag in data for tag in (b'Interop.', b'Pal.Library.', b'WinLoadLibrary', b'PosixDlopen')):
             continue
         sites = []
-        for site, names in calls(relative, data.decode('utf-8-sig'), reviewed, target):
+        digest = sha256(data).hexdigest()
+        file_defines = FILE_DEFINES.get((relative, digest), set())
+        for site, names in calls(relative, data.decode('utf-8-sig'), reviewed, target, file_defines):
             if site['kind'] == 'inactiveBranch':
                 inactive += 1
             if site['kind'] in ('unresolved', 'unknownBranch'):
@@ -182,6 +190,6 @@ def review(paths, literals, windows_sources=None, *, target=None):
                 matched.add(names[0])
             sites.append(site)
         if sites:
-            files[relative] = dict(sha256=sha256(data).hexdigest(), calls=sites)
+            files[relative] = dict(sha256=digest, calls=sites)
     return dict(inputCount=len(paths), matched=sorted(matched), unmatched=sorted(known - matched),
                 unresolvedCount=unresolved, inactiveCount=inactive, sources=files)

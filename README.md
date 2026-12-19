@@ -241,7 +241,9 @@ python -I tools/package_release.py build/offline/run-01/packages/ZanDesk-full.zi
 
 在已提交的干净工作区，按前文准备 Go、模块缓存及客户端快照，安装 Git for Windows、Python 3.11、Pillow、cryptography 和 Windows SDK。运行 `pwsh -NoProfile -File tools/release_windows.ps1` 可生成带版本号和提交号的预览包，输出在 `build/windows`。脚本使用上述离线构建生成服务端和依赖清单，运行数据库、账号和会话回归，检查可执行文件版本、压缩包内容、MSIX 及校验清单。相同版本和提交重复构建时输出到独立目录。开发时直接运行 `build.sh` 仍使用 `ZANC`，不执行快照校验。
 
-为复核 Windows 预览包，可在同一工具链下连续执行两次发布命令，对比各目录的 `client-build/artifacts/ZanDesk.exe` 和两个便携 ZIP 的 SHA-256。客户端快照构建在添加版本资源、签名及计算摘要前，将新编译的未签名 x64 客户端 COFF 时间戳置零。发现证书目录、非零校验和或异常布局时停止。便携 ZIP 使用同一提交的说明、配置和版本文件，固定条目顺序、时间及权限。MSIX 和带签名产物需单独验收。
+可先运行 `python -I tools/package_msix.py --check-tools`。Windows 发布在编译前和打包时检查 `platforms.lock.json`，要求 Python 3.11.9、Pillow 12.1.0、zlib 1.3.1，以及默认安装目录下的 Windows SDK `10.0.26100.0/x64`。MakeAppx 和三个配套 DLL 的文件版本须为 `10.0.26100.8249`，同时核对这四个文件及三份程序集清单的 SHA-256。更新 SDK 后需复核工具版本、摘要及重复打包结果，再更新锁文件。
+
+为复核 Windows 预览包，可在同一工具链下连续执行两次发布命令，对比各目录的 `client-build/artifacts/ZanDesk.exe`、两个便携 ZIP 和未签名 MSIX 的 SHA-256。客户端快照构建在添加版本资源、签名及计算摘要前，将新编译的未签名 x64 客户端 COFF 时间戳置零。发现证书目录、非零校验和或异常布局时停止。便携 ZIP 使用同一提交的说明、配置和版本文件，固定条目顺序、时间及权限。MSIX 在签名前固定归档时间、逐文件核对、用 MakeAppx 解包，并与便携 ZIP 比对程序、配置、依赖和许可。`*.msix.tools.json` 记录工具版本、工具摘要、解包文件名及签名前的 MSIX 摘要。`SHA256SUMS` 覆盖该记录及最终交付文件。签名与安装需单独验收。
 
 正式构建需令 `signtool` 在 PATH 中可用，传入 `-SigningThumbprint` 和 `-TimestampServer`。额外提供 `-UpdateUrl` 指定可信 HTTPS 目录时生成 `ZanDesk.appinstaller`。用户需从该描述文件安装才能启用 Windows App Installer 启动时检查更新。发布前递增 `VERSION`，验证发布者一致性和升级路径。脚本不上传产物。预览包与正式包的应用标识隔离。
 

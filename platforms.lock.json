@@ -404,5 +404,18 @@
     "libc6-dev": "2.39-0ubuntu8.12",
     "libgcc-13-dev": "13.3.0-6ubuntu2~24.04.1",
     "libstdc++-13-dev": "13.3.0-6ubuntu2~24.04.1"
+  },
+  "windowsPackaging": {
+    "sdk": "10.0.26100.0",
+    "fileVersion": "10.0.26100.8249",
+    "sha256": {
+      "makeappx.exe": "408273fecacd211b9e9001f79f33ff38dfb8203d516ff4afb3685c7bab26d122",
+      "appxpackaging.dll": "917c0825302fc447a5be4b66ba67282ac991bfbd6ca30041dc2d074474e9c0d5",
+      "appxsip.dll": "38b83b96ec747b7b1d66b9cfa1b087b4cc9c1dec7584b1ab447ddc6452e5bea3",
+      "opcservices.dll": "1e4bf6c60874279c7f3311f85062bc4a8356adb6d171e9f046eefcf30e132ccf",
+      "Microsoft.Windows.Build.Appx.AppxPackaging.dll.manifest": "b50d228857d9cd6509854feacdc153a78804be4312bf699298dbf6a5bd846ddd",
+      "Microsoft.Windows.Build.Appx.AppxSip.dll.manifest": "bf9dadc2a05e46f479f8bdc4ebda515682449cfe04794afb9b8a9cf12edf7f4e",
+      "Microsoft.Windows.Build.Appx.OpcServices.dll.manifest": "7babce6a576b434c71b93797ac6968963a9c23feea56d8d45faeeaa8175907ec"
+    }
   }
 }

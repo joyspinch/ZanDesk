@@ -21,13 +21,14 @@ LIBRARY = re.compile(rb'(?:/System/Library/Frameworks/(\w+)\.framework/\1|'
                      rb'(?:/usr/lib/)?[\w][\w.+-]*\.(?:dll|dylib|so(?:\.\d+)*))', re.I)
 
 
-def check_tools(lock, mobile):
+def check_tools(lock, with_pillow):
     versions = dict(python=sys.version.split()[0], zlib=zlib.ZLIB_RUNTIME_VERSION)
-    if mobile:
+    if with_pillow:
         from PIL import __version__ as pillow
         versions['pillow'] = pillow
     if any(lock['tools'][key] != value for key, value in versions.items()):
         raise ValueError('client packaging tool version drift')
+    return versions
 
 
 def digest(data):

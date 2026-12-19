@@ -11,6 +11,7 @@ $revision = git rev-parse --verify HEAD
 if (!$revision -or (git status --porcelain)) { throw 'Build from a clean commit' }
 $rev = $revision.Substring(0,12)
 if ($UpdateUrl -and !$SigningThumbprint) { throw 'Automatic updates require a signing certificate' }
+Invoke-Checked python @('-I', 'tools/package_msix.py', '--check-tools')
 $channel = 'preview'
 if ($SigningThumbprint) {
     if ($TimestampServer -notmatch '^https?://') { throw 'Timestamp server required' }
@@ -42,17 +43,19 @@ foreach ($name in 'ZanDesk','ZanDeskServer') {
     Invoke-Checked python @('-I','tools/package_windows.py',$exe,$revision,"$out/$file")
     $packages += $file
 }
-Invoke-Checked python @('-I','tests/windows_release.py',$out,$packages[0],$packages[1])
 $msix = "ZanDesk-$version-$rev-$channel-win-x64.msix"
 $msixParams = @('-I', 'tools/package_msix.py', "$out/ZanDesk.exe", "$out/$msix", '--notices', "$out/client-build/artifacts")
 if ($SigningThumbprint) { $msixParams += @('--publisher', $cert.Subject) }
 if ($UpdateUrl) { $msixParams += @('--update-url', $UpdateUrl) }
 Invoke-Checked python $msixParams
+Invoke-Checked python @('-I','tests/windows_release.py',$out,$packages[0],$packages[1],$msix)
 if ($SigningThumbprint) {
     Invoke-Checked signtool @('sign','/sha1',$SigningThumbprint,'/fd','SHA256','/tr',$TimestampServer,'/td','SHA256',"$out/$msix")
     Invoke-Checked signtool @('verify','/pa',"$out/$msix")
 }
 $packages += $msix
+$packages += "$msix.tools.json"
 if ($UpdateUrl) { $packages += 'ZanDesk.appinstaller' }
+if ((git status --porcelain) -or (git rev-parse HEAD) -ne $revision) { throw 'Source changed during packaging' }
 $packages | ForEach-Object { (Get-FileHash "$out/$_").Hash.ToLower() + '  ' + $_ } | Set-Content "$out/SHA256SUMS" -Encoding ascii
 Write-Output "Verified $out"

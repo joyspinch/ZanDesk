@@ -62,10 +62,14 @@ def library_literals(binary):
                    if LIBRARY.fullmatch(value)})
 
 
-def embedded(binary, source, gui):
-    specs = re.findall(r'--embed\s+(\S+)', source['build.sh'].decode())
+def check_embed_arguments(script):
+    specs = re.findall(r'--embed\s+(\S+)', script.decode())
     if sorted(specs) != sorted(f'{path}={alias}' for alias, path in EMBEDS.items()):
         raise ValueError('changed client embed arguments')
+
+
+def embedded(binary, source, gui):
+    check_embed_arguments(source['build.sh'])
     records = {alias: dict(source=path, sourceSHA256=digest(source[path]), licenseReview='pending')
                for alias, path in EMBEDS.items()}
     for alias, checksum in gui.items():

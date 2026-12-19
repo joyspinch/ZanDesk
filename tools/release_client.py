@@ -157,6 +157,7 @@ def run(out, sdk, target):
             if client_payload.gui_sources(sdk) != policy['guiSources']:
                 raise ValueError('Zan.Gui embedded resources changed')
             resources = {key: (source / key).read_bytes() for key in client_payload.SOURCE_FILES}
+            client_payload.check_embed_arguments(resources['build.sh'])
             report['step'] = 'verify-reader'
             reader = client_inventory.reader(inventory['reader'])
             report['reader'] = inventory['reader']

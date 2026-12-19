@@ -73,6 +73,15 @@ class ClientReleaseTests(unittest.TestCase):
         binary += tagged('truncated.dll', b'SNA\xda')[:-1]
         self.assertEqual(payload.library_literals(binary), sorted(names))
 
+    def test_build_script_declares_each_embedded_resource_once(self):
+        script = (Path(__file__).resolve().parents[1] / 'build.sh').read_bytes()
+        payload.check_embed_arguments(script)
+        for alias, path in payload.EMBEDS.items():
+            argument = f'--embed {path}={alias}'.encode()
+            for change in (script.replace(argument, b''), script + b'\n' + argument):
+                with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, 'arguments'):
+                    payload.check_embed_arguments(change)
+
     def test_payload_sources_aliases_and_startup(self):
         source = {path: path.encode() for path in payload.EMBEDS.values()}
         source['build.sh'] = ' '.join(f'--embed {p}={n}' for n, p in payload.EMBEDS.items()).encode()

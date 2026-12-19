@@ -8,6 +8,7 @@ import re
 STRING = r'"(?:\\.|[^"\\\n])*"'
 TOKEN = re.compile(
     r'//[^\n]*|/\*[\s\S]*?\*/|@"(?:[^"]|"")*"|' + STRING + r"|'(?:\\.|[^'\\\n])*'|"
+    r'(?m:^[ \t]*#[ \t]*(?P<directive>if|elif|else|endif)\b)|'
     r'\b(?P<api>Interop\.(?:Load|Entry|PosixLoad|WinLoad|LoadLibrarySafe|MapLibraryName)'
     r'|Pal\.Library\.(?:LoadLibrary|MapLibraryName)|WinLoadLibrary[AW]|PosixDlopen)\s*\('
     r'|\bprivate\s+const\s+string\s+Quartz\s*=\s*(?P<quartz>' + STRING + r')\s*;')
@@ -21,10 +22,109 @@ FORWARDS = {
 }
 
 
-def calls(relative, text, reviewed):
-    tokens = [m for m in TOKEN.finditer(text) if m.lastgroup]
-    quartz = [m['quartz'][1:-1] for m in tokens if m.lastgroup == 'quartz']
-    for token in tokens:
+# TargetSpec.DefaultDefines for the release steps in build.sh (no test defines).
+X64 = {'X86_64', 'ARCH_X86_64'}
+ARM = {'ARM64', 'ARCH_ARM64'}
+TARGETS = {
+    'desktop': {'WINDOWS'} | X64,
+    'linux-objects': {'LINUX', 'UNIX'} | X64,
+    'macos-arm64': {'MACOS', 'APPLE', 'UNIX'} | ARM,
+    'macos-x64': {'MACOS', 'APPLE', 'UNIX'} | X64,
+    'ios': {'IOS', 'APPLE', 'UNIX'} | ARM,
+    'android': {'ANDROID', 'LINUX', 'UNIX'} | ARM,
+    'android-x64': {'ANDROID', 'LINUX', 'UNIX'} | X64,
+}
+COMMON = {'ZAN', 'PTR64'}
+KNOWN = COMMON.union(*TARGETS.values(), {'OHOS', 'WASM32', 'ZANDESK_INPUT_TEST',
+                                       'ZAN_FRAME_TRACE', 'ZAN_GUI_D3D12_ONLY', 'ZAN_GUI_CPU_ONLY'})
+
+
+def condition(expression, defines):
+    """Return None if this expression cannot be verified for the release target."""
+    tokens = re.findall(r'\w+|&&|\|\||\S', expression.partition('//')[0])
+    cursor = 0
+
+    def take(value):
+        nonlocal cursor
+        if cursor < len(tokens) and tokens[cursor] == value:
+            cursor += 1
+            return True
+        return False
+
+    def atom():
+        nonlocal cursor
+        if take('!'):
+            return not atom()
+        if take('('):
+            value = disjunction()
+            if not take(')'):
+                raise ValueError
+            return value
+        if cursor >= len(tokens) or tokens[cursor] not in KNOWN:
+            raise ValueError
+        cursor += 1
+        return tokens[cursor - 1] in defines
+
+    def conjunction():
+        value = atom()
+        while take('&&'):
+            value &= atom()
+        return value
+
+    def disjunction():
+        value = conjunction()
+        while take('||'):
+            value |= conjunction()
+        return value
+
+    try:
+        value = disjunction()
+        return value if cursor == len(tokens) else None
+    except ValueError:
+        return None
+
+
+def branch_tokens(text, target):
+    # Keep the enclosing state and whether an earlier sibling left this branch open.
+    # None means uncertain. An inactive parent stays inactive even for unknown tests.
+    active, stack = True, []
+    target = {'windows': 'desktop', 'linux': 'linux-objects'}.get(target, target)
+    defines = TARGETS[target] | COMMON if target else None
+    for token in TOKEN.finditer(text):
+        if not token.lastgroup:
+            continue
+        op = token['directive']
+        if not op:
+            yield token, active
+            continue
+        if op == 'if':
+            parent = remaining = active
+        else:
+            parent, remaining = stack.pop()
+        if op == 'endif':
+            active = parent
+        elif op == 'else':
+            active = remaining
+            stack.append((parent, False))
+        else:
+            end = text.find('\n', token.end())
+            expr = text[token.end():end if end != -1 else len(text)]
+            test = condition(expr, defines) if defines else None
+            if test is True:
+                active, remaining = remaining, False
+            elif test is False or remaining is False:
+                active = False
+            else:
+                active = remaining = None
+            stack.append((parent, remaining))
+    if stack:
+        raise ValueError('unterminated Zan conditional')
+
+
+def calls(relative, text, reviewed, target):
+    tokens = list(branch_tokens(text, target))
+    quartz = [m['quartz'][1:-1] for m, active in tokens if active and m['quartz']]
+    for token, active in tokens:
         api = token['api']
         if not api:
             continue
@@ -35,7 +135,11 @@ def calls(relative, text, reviewed):
         match = ARGUMENT.match(text, start)
         arg = match[1] if match else None
         kind, names = 'unresolved', []
-        if arg and arg.startswith('"'):
+        if active is False:
+            kind = 'inactiveBranch'
+        elif active is None:
+            kind = 'unknownBranch'
+        elif arg and arg.startswith('"'):
             parts = re.findall(PART, arg)
             kind = 'literal' if len(parts) == 1 else 'joinedLiterals'
             names = [''.join(part[1:-1] for part in parts)]
@@ -68,12 +172,10 @@ def review(paths, literals, windows_sources=None, *, target=None):
         if not any(tag in data for tag in (b'Interop.', b'Pal.Library.', b'WinLoadLibrary', b'PosixDlopen')):
             continue
         sites = []
-        for site, names in calls(relative, data.decode('utf-8-sig'), reviewed):
-            if ((site['api'].startswith('Win') and target not in (None, 'windows')) or
-                    (site['api'] == 'PosixDlopen' and target == 'windows')):
-                site['kind'] = 'inactiveBranch'
+        for site, names in calls(relative, data.decode('utf-8-sig'), reviewed, target):
+            if site['kind'] == 'inactiveBranch':
                 inactive += 1
-            if site['kind'] == 'unresolved':
+            if site['kind'] in ('unresolved', 'unknownBranch'):
                 unresolved += 1
             if names and names[0] in known and not site['api'].endswith('MapLibraryName'):
                 site['candidate'] = names[0]

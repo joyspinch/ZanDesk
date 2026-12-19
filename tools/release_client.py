@@ -238,7 +238,7 @@ def run(out, sdk, target):
                     report.setdefault('loaderSources', {})[OUTPUTS[step]] = loader_sources.review(
                         paths, policy['libraryLiterals'][OUTPUTS[step]],
                         report['windowsRuntimeSources'] if step == 'desktop' else None,
-                        target=client_inventory.BINARIES[OUTPUTS[step]][0])
+                        target=step)
                     outputs[OUTPUTS[step]] = dict(compilerInputs=inputs)
                     if step != 'linux-objects':
                         report['step'] = 'link-evidence-' + step

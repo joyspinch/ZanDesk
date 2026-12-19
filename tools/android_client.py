@@ -129,6 +129,14 @@ def check_manifest(badging, permissions, xml, abi, version):
             raise ValueError('missing disabled Android setting: ' + field)
 
 
+def check_controller_binary(data):
+    # Android also defines LINUX. Catch desktop backends in the packaged native code.
+    for marker in (b'libxcb.so', b'libxcb-randr.so', b'xcb_connect', b'xcb_randr_',
+                   b'xcb_get_image', b'libXtst.so', b'libX11.so'):
+        if marker in data:
+            raise ValueError('unexpected X11 backend in Android controller: ' + marker.decode())
+
+
 def check_apks(build, env, lock, version):
     tools, java = check_tools(env, lock)
     for name, (abi, machine) in ARCHES.items():
@@ -141,6 +149,7 @@ def check_apks(build, env, lock, version):
             if sorted(z.namelist()) != sorted(expected) or z.testzip():
                 raise ValueError('unexpected APK contents')
             data = z.read(library)
+            check_controller_binary(data)
             # zanc2 removes the intermediate .so after packaging. Check the signed payload.
             dex = z.read('classes.dex')
             shell = build / ('apk-shell-arm64' if abi == 'arm64-v8a' else 'apk-shell-x64')

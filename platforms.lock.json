@@ -233,9 +233,7 @@
           "libGLESv2.so",
           "libGLESv2.so.2",
           "libGLESv3.so",
-          "libandroid.so",
-          "libxcb-randr.so.0",
-          "libxcb.so.1"
+          "libandroid.so"
         ],
         "ZanDesk.apk": [
           "libEGL.so",
@@ -243,9 +241,7 @@
           "libGLESv2.so",
           "libGLESv2.so.2",
           "libGLESv3.so",
-          "libandroid.so",
-          "libxcb-randr.so.0",
-          "libxcb.so.1"
+          "libandroid.so"
         ],
         "ZanDesk.exe": [
           "Shcore.dll",

@@ -24,8 +24,9 @@ public class FramesTest {
         FramesTest.Check(Frames.Encode(null) == null, "null image");
         ImageBuffer empty = new ImageBuffer(0, 0);
         FramesTest.Check(Frames.Encode(empty) == null, "empty image");
-        #if !WINDOWS && !LINUX && !MACOS
+        #if !WINDOWS && !MACOS && (!LINUX || ANDROID || OHOS)
         FramesTest.Check(!Frames.Supported(), "unsupported backend reports false");
+        FramesTest.Check(encoder.Capture() == null, "unsupported backend returns no frame");
         #endif
         Console.WriteLine("FramesTest PASS (synthetic images only)");
     }

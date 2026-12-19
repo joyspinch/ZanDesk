@@ -517,6 +517,13 @@ class ClientReleaseTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 check(bad)
 
+    def test_android_controller_excludes_desktop_backends(self):
+        android_client.check_controller_binary(b'libandroid.so\0libEGL.so\0DISPLAY')
+        for name in (b'libxcb.so.1', b'libxcb-randr.so.0', b'xcb_connect', b'xcb_get_image_reply',
+                     b'xcb_randr_get_monitors', b'libXtst.so.6', b'libX11.so.6'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'X11 backend'):
+                android_client.check_controller_binary(b'\0' + name + b'\0')
+
     def test_loader_source_review_resolves_constants_literals_and_reviewed_buffers(self):
         paths = {}
         files = {
@@ -563,6 +570,66 @@ class ClientReleaseTests(unittest.TestCase):
         self.assertEqual(result['sources']['source/Frames.zan']['calls'][0]['kind'], 'unresolved')
         self.assertEqual(loader_sources.review(
             {'source/Frames.zan': path}, [], target='linux')['unresolvedCount'], 1)
+
+    def test_loader_sources_follow_release_platform_and_architecture(self):
+        path = self.root / 'Loader.zan'
+        path.write_text('''
+/* #if WINDOWS
+#endif
+*/
+string example = "Interop.Load(\\"ignored\\")";
+#if LINUX && !ANDROID && !OHOS
+    Interop.Load("libxcb.so.1");
+#elif ANDROID && LINUX // both defined
+    #if ARM64
+        Interop.Load("arm" + ".so");
+    #else
+        Interop.Load("x64.so");
+    #endif
+#elif (MACOS || IOS) && ARM64
+    #if IOS
+        Interop.Load("ios");
+    #else
+        Interop.Load("mac-arm");
+    #endif
+#elif APPLE && X86_64
+    Interop.Load("mac-x64");
+#else
+    WinLoadLibraryW("win.dll");
+#endif
+Interop.MapLibraryName("mapped");
+''', encoding='utf8')
+        expected = {'desktop': 'win.dll', 'linux-objects': 'libxcb.so.1', 'android': 'arm.so',
+                    'android-x64': 'x64.so', 'macos-arm64': 'mac-arm', 'macos-x64': 'mac-x64',
+                    'ios': 'ios'}
+        for target, name in expected.items():
+            with self.subTest(target=target):
+                result = loader_sources.review({'source/Loader.zan': path},
+                                               [*expected.values(), 'mapped', 'ignored'], target=target)
+                self.assertEqual(result['matched'], [name])
+                self.assertEqual(result['inactiveCount'], 6)
+                self.assertEqual(result['unresolvedCount'], 0)
+                sites = result['sources']['source/Loader.zan']['calls']
+                self.assertEqual([s['candidate'] for s in sites if 'candidate' in s], [name])
+
+    def test_loader_sources_keep_unknown_branches_open_for_review(self):
+        path = self.root / 'Loader.zan'
+        for expr in ('NEW_FEATURE', 'LINUX == 1', '(ANDROID', ''):
+            path.write_text(f'''#if {expr}
+Interop.Load("a");
+#elif WINDOWS
+Interop.Load("b");
+#else
+Interop.Load("c");
+#endif
+Interop.Load("d" + suffix);
+''', encoding='utf8')
+            result = loader_sources.review({'source/Loader.zan': path}, list('abcd'), target='android')
+            self.assertEqual(result['matched'], [])
+            self.assertEqual(result['inactiveCount'], 1)
+            self.assertEqual(result['unresolvedCount'], 3)
+            self.assertEqual([s['kind'] for s in result['sources']['source/Loader.zan']['calls']],
+                             ['unknownBranch', 'inactiveBranch', 'unknownBranch', 'unresolved'])
 
     def test_reader_pin_and_dependency_drift(self):
         path = self.root / 'llvm-readobj.exe'

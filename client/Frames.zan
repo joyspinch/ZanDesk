@@ -24,7 +24,7 @@ public partial class Frames {
         return Frames.PrimaryWidth() > 0 && Frames.PrimaryHeight() > 0;
         #elif MACOS
         return true;
-        #elif LINUX
+        #elif LINUX && !ANDROID && !OHOS
         ImageBuffer? unused = null;
         return Frames.TryX11(false, 0, 0, out unused);
         #else
@@ -77,7 +77,7 @@ public partial class Frames {
             image = Frames.CapturePrimary(maxWidth, maxHeight);
             #elif MACOS
             image = Frames.CaptureMac(maxWidth, maxHeight);
-            #elif LINUX
+            #elif LINUX && !ANDROID && !OHOS
             Frames.TryX11(true, maxWidth, maxHeight, out image);
             #endif
             if (image == null) return null;

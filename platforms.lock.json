@@ -18,6 +18,37 @@
     }
   },
   "clientInventory": {
+    "linkEvidence": {
+      "android": {
+        "inputs": [
+          "generated/libzancrypto.a", "toolchain/android_native_app_glue.o", "toolchain/crtbegin_so.o",
+          "toolchain/crtend_so.o", "toolchain/libEGL.so", "toolchain/libGLESv2.so", "toolchain/libaaudio.so",
+          "toolchain/libandroid.so", "toolchain/libc++abi.a", "toolchain/libc.so", "toolchain/libclang_rt.builtins.a",
+          "toolchain/libdl.so", "toolchain/liblog.so", "toolchain/libm.so", "toolchain/libunwind.a"
+        ],
+        "flags": ["-landroid"]
+      },
+      "apple": {
+        "inputs": ["generated/libzancrypto.a"],
+        "flags": []
+      },
+      "linux": {
+        "inputs": [
+          "runtime/libzancrash.a", "runtime/libzancrypto.a", "runtime/libzantimer.a", "runtime/zan_inflate.o",
+          "runtime/zanc2_zanrt_core.o", "runtime/zanrt_decimal.o", "runtime/zanrt_file.o", "runtime/zanrt_io_mt.o",
+          "runtime/zanrt_mem.o", "runtime/zanrt_sync.o", "source/gui.o"
+        ],
+        "flags": ["-ldl", "-lm", "-lpthread"]
+      },
+      "windows": {
+        "inputs": ["generated/libzancrypto.a", "sdk/build/mingw/lib/crt2.o", "sdk/build/mingw/lib/crtbegin.o", "sdk/build/mingw/lib/crtend.o"],
+        "flags": [
+          "-ladvapi32", "-lbcrypt", "-ldwmapi", "-lgcc", "-lgcc_eh", "-lgdi32", "-limm32", "-liphlpapi",
+          "-lkernel32", "-lmingw32", "-lmingwex", "-lmoldname", "-lmsvcrt", "-lole32", "-loleaut32",
+          "-lshell32", "-lsupc++", "-luser32", "-lwinmm", "-lwinpthread", "-lws2_32"
+        ]
+      }
+    },
     "reader": {
       "version": "19.1.5",
       "sha256": "6fc5e20ec6b23fbb98f757b6e61224f96bcebd0f544efae423def6e27ecfc426"

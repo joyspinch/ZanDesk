@@ -13,6 +13,7 @@ import time
 OBJECTS = ('zanc2_zanrt_core.o', 'zanrt_mem.o', 'zanrt_file.o', 'zanrt_decimal.o',
            'zanrt_io_mt.o', 'zanrt_sync.o', 'zan_inflate.o', 'libzancrash.a',
            'libzantimer.a', 'libzancrypto.a')
+LIBRARIES = ('-lpthread', '-lm', '-ldl')
 
 
 def toolchain():
@@ -73,7 +74,7 @@ def link(build):
                    XDG_CACHE_HOME=work, XDG_RUNTIME_DIR=work)
         subprocess.run(['g++-13', '-no-pie', '-Wl,--gc-sections',
                         '-Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc',
-                        'gui.o', *OBJECTS, '-lpthread', '-lm', '-ldl', '-o', 'ZanDesk.symbols'],
+                        'gui.o', *OBJECTS, *LIBRARIES, '-o', 'ZanDesk.symbols'],
                        cwd=base, env=env, check=True)
         subprocess.run(['strip', '-o', 'ZanDesk', 'ZanDesk.symbols'], cwd=base, env=env, check=True)
         dynamic = subprocess.check_output(['readelf', '-d', 'ZanDesk'], cwd=base, env=env)

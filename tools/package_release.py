@@ -199,6 +199,8 @@ def assemble(matrix):
         inventory = platforms['clientInventory']
         require(client.get('reader') == inventory['reader'], 'client reader mismatch')
         client_inventory.validate(deps, {name: files[name] for name in client_inventory.BINARIES}, inventory)
+        if 'linkEvidence' in inventory:
+            require(client.get('inventorySHA256') == digest(files[DEPS]), 'client inventory checksum mismatch')
     meta['inputSHA256'] = {k: digest(v) for k, v in {**files, **servers}.items()}
     result = {**common, 'RELEASE.json': encode(meta), **{k: files[k] for k in SIDE | MOBILE_MAC}}
     for name in MOBILE_MAC:

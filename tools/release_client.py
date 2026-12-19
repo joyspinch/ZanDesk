@@ -41,7 +41,8 @@ def snapshot(dest, revision):
 
 
 def environment(sdk, temp):
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('ZAN_', 'LLVM_'))}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('ZAN_', 'LLVM_'))
+           and k.upper() not in ('ZANDESK_DEPS_FILE', 'ZANDESK_VERBOSE')}
     env.update(ZANC=(sdk / 'build/zanc2.exe').as_posix(), PYTHON=Path(sys.executable).as_posix(),
                ZAN_RUNTIME_SRC=str(sdk / 'src/runtime'), ZAN_ACCEL_SRC=str(sdk / 'src/accel'),
                ZAN_STDLIB_DIR=str(sdk / 'stdlib'), ZAN_TOOLCHAIN_DIR=str(sdk / 'toolchain'),
@@ -172,14 +173,20 @@ def run(out, sdk, target):
                     inputs = client_inventory.compiler_inputs(source / step_env['ZANDESK_DEPS_FILE'], source, sdk)
                     outputs[OUTPUTS[step]] = dict(compilerInputs=inputs)
                     if step != 'linux-objects':
-                        outputs[OUTPUTS[step]]['linkEvidence'] = client_inventory.link_evidence(log, source, sdk)
+                        report['step'] = 'link-evidence-' + step
+                        name = OUTPUTS[step]
+                        evidence = client_inventory.link_evidence(log, source, sdk)
+                        system = client_inventory.BINARIES[name][0]
+                        client_inventory.validate_links(name, evidence, inventory['linkEvidence'][system])
+                        outputs[name]['linkEvidence'] = evidence
             build = source / 'build'
             if 'linux-objects' in steps:
                 report['step'] = 'link-linux'
                 subprocess.run(['wsl.exe', '-d', 'Ubuntu', '--exec', 'python3', '-I',
                                 'tools/linux_client.py', 'link'], cwd=source, check=True, timeout=300)
                 shutil.copyfile(build / 'rtlinux/zan-runtime.sha256', stage / 'zan-runtime.sha256')
-                outputs['ZanDesk']['linkEvidence'] = client_inventory.linux_evidence(build)
+                report['step'] = 'link-evidence-linux'
+                outputs['ZanDesk']['linkEvidence'] = client_inventory.linux_evidence(build, sdk)
             if 'android' in steps:
                 report['step'] = 'check-android'
                 android_client.check_apks(build, mobile_env, platforms['android'],
@@ -211,6 +218,7 @@ def run(out, sdk, target):
             report['step'] = 'notices'
             metadata = notices(sdk, lock, stage, revision, reader=inventory['reader'], outputs=outputs)
             client_inventory.validate(metadata, {name: (stage / name).read_bytes() for name in outputs}, inventory)
+            report['inventorySHA256'] = sha256((stage / 'DEPENDENCIES.json').read_bytes()).hexdigest()
             report['step'] = 'recheck-sdk'
             if client_inventory.reader(inventory['reader']) != reader:
                 raise ValueError('llvm-readobj changed during build')

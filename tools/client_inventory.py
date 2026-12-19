@@ -7,6 +7,8 @@ import shutil
 import subprocess
 from zipfile import ZipFile
 
+import linux_client
+
 
 # The reader examines only the native payload. Never load or run a library to inspect it.
 MAC = 'ZanDesk.app/Contents/MacOS/ZanDesk'
@@ -117,67 +119,90 @@ def validate(deps, files, lock):
                 if (type(record['files']) is not int or record['files'] <= 0
                         or not re.fullmatch('[0-9a-f]{64}', record['pathsSHA256'])):
                     raise ValueError('invalid compiler input record')
-        evidence = entry.get('linkEvidence')
-        if not evidence or not evidence.get('inputs') or not isinstance(evidence.get('flags'), list):
-            raise ValueError('missing client link evidence')
-        seen = set()
-        for item in evidence['inputs']:
-            location = item.get('location', '')
-            if (not re.fullmatch(r'(?:sdk|source|generated|runtime)/[\w./-]+', location)
-                    or location in seen or not re.fullmatch('[0-9a-f]{64}', item.get('sha256', ''))):
-                raise ValueError('invalid client link evidence')
-            seen.add(location)
+        # Older snapshots lack the link policy. Only the Git lock selects this mode.
+        if 'linkEvidence' in lock:
+            validate_links(name, entry.get('linkEvidence'), lock['linkEvidence'][system])
 
 
-def _digest_file(path):
-    return sha256(path.read_bytes()).hexdigest()
+def validate_links(name, evidence, expected):
+    if (not isinstance(evidence, dict) or not isinstance(evidence.get('inputs'), list)
+            or not evidence['inputs'] or evidence.get('flags') != expected['flags']):
+        raise ValueError('missing or changed client link evidence for ' + name)
+    locations = []
+    for item in evidence['inputs']:
+        location = item.get('location', '')
+        if (not re.fullmatch(r'(?:sdk|source|generated|runtime|toolchain)/(?:[\w+-][\w.+-]*/)*[\w+-][\w.+-]*', location)
+                or not re.fullmatch('[0-9a-f]{64}', item.get('sha256', ''))):
+            raise ValueError('invalid client link evidence for ' + name)
+        if location.lower().endswith(('.a', '.lib')):
+            members = item.get('members')
+            if (not isinstance(members, list) or not members
+                    or any(not re.fullmatch(r'[\w+-][\w.+-]*', member) for member in members)):
+                raise ValueError('invalid archive members for ' + name)
+        locations.append(location)
+    if locations != sorted(set(locations)) or locations != expected['inputs']:
+        raise ValueError('client link input drift for ' + name)
+
+
+def _link_input(path, location, sdk):
+    record = dict(location=location, sha256=sha256(path.read_bytes()).hexdigest())
+    if path.suffix.lower() in ('.a', '.lib'):
+        # List in archive order, preserving duplicate member names. This is a list
+        # of candidates, not proof that each member survived dead stripping.
+        result = subprocess.run([sdk / 'build/llvm-ar.exe', 't', path], check=True,
+                                capture_output=True, encoding='utf-8', timeout=30)
+        if result.stderr:
+            raise ValueError('archive reader diagnostics for ' + location)
+        record['members'] = result.stdout.splitlines()
+    return record
 
 
 def link_evidence(log, source, sdk):
     """Extract static inputs and explicit linker libraries from verbose output."""
     source, sdk = source.resolve(), sdk.resolve()
-    records, flags = [], set()
+    records, flags = {}, set()
+    toolchain, runtime = source.parent / 'toolchain', source.parent / 'rt'
     for line in log.read_text(encoding='utf-8', errors='replace').splitlines():
-        if '[link]' not in line:
+        if not line.startswith('[link] '):
             continue
-        for token in re.findall(r'"([^"]+)"|(\S+)', line):
-            token = next(part for part in token if part)
-            token = token.rstrip(',;')
+        tokens = iter(re.findall(r'"[^"]*"|\S+', line))
+        for word in tokens:
+            token = word.strip('"')
+            if token in ('-o', '-soname'):
+                next(tokens, None)
+                continue
             if token.startswith(('-l', '-framework', '-Wl,')):
                 flags.add(token)
                 continue
-            path = Path(token)
+            path = source / token
             if path.suffix.lower() not in ('.a', '.lib', '.o', '.obj', '.dylib', '.so', '.dll'):
                 continue
-            try:
-                path = path.resolve(strict=True)
-            except FileNotFoundError:
+            # zanc2 removes its own intermediate object before returning.
+            if not path.exists() and path.suffix in ('.o', '.obj') and path.is_relative_to(source / 'build'):
                 continue
+            path = path.resolve(strict=True)
             if path.is_relative_to(sdk):
                 location = 'sdk/' + path.relative_to(sdk).as_posix()
             elif path.is_relative_to(source):
                 location = 'source/' + path.relative_to(source).as_posix()
-            else:
+            elif path.is_relative_to(toolchain):
+                location = 'toolchain/' + path.name
+            elif path.is_relative_to(runtime):
                 location = 'generated/' + path.name
-            record = dict(location=location, sha256=_digest_file(path))
-            if record not in records:
-                records.append(record)
-    if not records and not flags:
+            else:
+                raise ValueError('link input outside approved roots')
+            if location in records and records[location] != path:
+                raise ValueError('ambiguous link input location')
+            records[location] = path
+    if not records:
         raise ValueError('missing verbose linker evidence')
-    return dict(inputs=sorted(records, key=lambda item: (item['location'], item['sha256'])),
+    return dict(inputs=[_link_input(path, key, sdk) for key, path in sorted(records.items())],
                 flags=sorted(flags))
 
 
-def linux_evidence(build):
+def linux_evidence(build, sdk):
     runtime = build / 'rtlinux'
-    names = ('zanc2_zanrt_core.o', 'zanrt_mem.o', 'zanrt_file.o', 'zanrt_decimal.o',
-             'zanrt_io_mt.o', 'zanrt_sync.o', 'zan_inflate.o', 'libzancrash.a',
-             'libzantimer.a', 'libzancrypto.a')
-    records = []
-    for name in ('gui.o', *names):
-        path = build / name if name == 'gui.o' else runtime / name
-        if not path.is_file():
-            raise ValueError('missing Linux static link input: ' + name)
-        records.append(dict(location='runtime/' + name if name != 'gui.o' else 'source/gui.o',
-                            sha256=_digest_file(path)))
-    return dict(inputs=records, flags=['-lpthread', '-lm', '-ldl', 'g++-13'])
+    records = [_link_input(runtime / name, 'runtime/' + name, sdk)
+               for name in sorted(linux_client.OBJECTS)]
+    records.append(_link_input(build / 'gui.o', 'source/gui.o', sdk))
+    return dict(inputs=records, flags=sorted(linux_client.LIBRARIES))

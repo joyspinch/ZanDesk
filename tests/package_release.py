@@ -153,8 +153,9 @@ class OfflineTests(unittest.TestCase):
     def test_native_and_compiler_inventory_bound_to_outputs(self):
         reader = {'version': 'fixture', 'sha256': 'a' * 64}
         libs = {system: ['test'] for system in ('apple', 'windows', 'android', 'linux')}
+        links = {system: dict(inputs=['sdk/build/lib.a'], flags=[]) for system in libs}
         self.source['platforms.lock.json'] = self.clients['platforms.lock.json'] = bundle.encode(
-            dict(clientInventory=dict(reader=reader, neededLibraries=libs)))
+            dict(clientInventory=dict(reader=reader, neededLibraries=libs, linkEvidence=links)))
         status = self.matrix / 'client/status.json'
         status.write_bytes(bundle.encode(dict(json.loads(status.read_bytes()), reader=reader)))
         deps = json.loads(self.clients[bundle.DEPS])
@@ -166,7 +167,9 @@ class OfflineTests(unittest.TestCase):
                 native=dict(member=member, format=fmt, sha256=bundle.digest(binary), neededLibraries=['test']),
                 compilerInputs=dict(groups=dict(application=group, stdlib=group), packages=dict(Example=group)))
             deps['buildOutputs'][name]['linkEvidence'] = dict(
-                inputs=[dict(location='sdk/build/lib.a', sha256='f' * 64)], flags=[])
+                inputs=[dict(location='sdk/build/lib.a', sha256='f' * 64, members=['lib.o'])], flags=[])
+        status.write_bytes(bundle.encode(dict(json.loads(status.read_bytes()),
+                                             inventorySHA256=bundle.digest(bundle.encode(deps)))))
 
         def assemble():
             self.clients[bundle.DEPS] = bundle.encode(deps)
@@ -175,6 +178,14 @@ class OfflineTests(unittest.TestCase):
 
         self.assertTrue(assemble())
         record = deps['buildOutputs']['ZanDesk.apk']
+        evidence = record.pop('linkEvidence')
+        with self.assertRaisesRegex(ValueError, 'link evidence'):
+            assemble()
+        record['linkEvidence'] = evidence
+        evidence['inputs'][0]['members'] = ['different.o']
+        with self.assertRaisesRegex(ValueError, 'inventory checksum'):
+            assemble()
+        evidence['inputs'][0]['members'] = ['lib.o']
         record['native']['neededLibraries'] = ['changed']
         with self.assertRaisesRegex(ValueError, 'native inventory'):
             assemble()

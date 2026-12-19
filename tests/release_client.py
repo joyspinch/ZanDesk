@@ -141,6 +141,7 @@ class ClientReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'empty'):
             release_client.notices(self.sdk, self.lock, self.root, '1' * 40)
         with patch.dict('os.environ', {'ZAN_RUNTIME_OBJ': 'unlocked', 'ZANC': 'unlocked',
+                                       'ZANDESK_DEPS_FILE': 'unlocked', 'ZANDESK_VERBOSE': 'unlocked',
                                        'LLVM_ROOT': 'unlocked', 'ZAN_RUNTIME_CACHE_DIR': 'unlocked'}):
             env = release_client.environment(self.sdk, self.root)
         self.assertNotIn('unlocked', env.values())
@@ -233,20 +234,61 @@ class ClientReleaseTests(unittest.TestCase):
         log = self.root / 'link.log'
         sdk = self.root / 'sdk'
         source = self.root / 'source'
-        for path in (sdk / 'build/lib.a', source / 'build.o', self.root / 'generated.a'):
+        for path in (sdk / 'build/lib.a', source / 'build.o', self.root / 'rt/generated.a'):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(path.name.encode())
         log.write_text('[link] clang -o app '
-                       f'{sdk}/build/lib.a {source}/build.o {self.root}/generated.a '
+                       f'"{sdk}/build/lib.a" build.o "{self.root}/rt/generated.a" '
                        '-lSystem -Wl,-dead_strip\n', encoding='utf8')
-        record = inventory.link_evidence(log, source, sdk)
+        with patch.object(inventory.subprocess, 'run') as run:
+            run.return_value.stdout = 'module.o\nmodule.o\n'
+            run.return_value.stderr = ''
+            record = inventory.link_evidence(log, source, sdk)
+            self.assertEqual(run.call_count, 2)
+        self.assertEqual(record['inputs'][0]['members'], ['module.o', 'module.o'])
+        self.assertEqual(record['inputs'][2]['sha256'], sha256(b'build.o').hexdigest())
         self.assertEqual([item['location'] for item in record['inputs']],
                          ['generated/generated.a', 'sdk/build/lib.a', 'source/build.o'])
         self.assertEqual(record['flags'], ['-Wl,-dead_strip', '-lSystem'])
         bad = self.root / 'bad.log'
         bad.write_text('[link] clang -o app missing.a\n', encoding='utf8')
+        with self.assertRaises(FileNotFoundError):
+            inventory.link_evidence(bad, source, sdk)
+        bad.write_text('[link] clang -o app -lSystem\n', encoding='utf8')
         with self.assertRaisesRegex(ValueError, 'missing verbose'):
             inventory.link_evidence(bad, source, sdk)
+
+    def test_android_archive_and_link_boundaries(self):
+        source = self.root / 'src'
+        (source / 'build').mkdir(parents=True)
+        (source / 'build/output.so').write_bytes(b'output')
+        (source / 'libmain.so').write_bytes(b'soname')
+        archive = self.root / 'toolchain/android-arm64/libc++abi.a'
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b'archive')
+        log = self.root / 'android.log'
+        log.write_text('[link] ld.lld -soname libmain.so -o build/output.so build/output.so.o '
+                       f'"{archive}" -landroid\n', encoding='utf8')
+        with patch.object(inventory.subprocess, 'run') as run:
+            run.return_value.stdout = 'cxa_guard.cpp.o\n'
+            run.return_value.stderr = ''
+            record = inventory.link_evidence(log, source, self.sdk)
+            self.assertEqual(run.call_args.args[0], [self.sdk / 'build/llvm-ar.exe', 't', archive])
+        expected = dict(inputs=['toolchain/libc++abi.a'], flags=['-landroid'])
+        inventory.validate_links('ZanDesk.apk', record, expected)
+        for changes in (dict(flags=[]), dict(inputs=record['inputs'] * 2), dict(inputs=[])):
+            with self.assertRaises(ValueError):
+                inventory.validate_links('ZanDesk.apk', {**record, **changes}, expected)
+        item = record['inputs'][0]
+        for changes in (dict(location='sdk/../lib.a'), dict(location='toolchain//lib.a'),
+                        dict(members=[]), dict(members=['../file.o']), dict(sha256='invalid')):
+            with self.assertRaisesRegex(ValueError, 'invalid'):
+                inventory.validate_links('ZanDesk.apk', dict(record, inputs=[{**item, **changes}]), expected)
+        other = self.root / 'unrelated.o'
+        other.write_bytes(b'other')
+        log.write_text(f'[link] ld.lld "{other}"\n', encoding='utf8')
+        with self.assertRaisesRegex(ValueError, 'outside approved'):
+            inventory.link_evidence(log, source, self.sdk)
 
     def test_link_evidence_validation(self):
         name = 'ZanDesk.exe'
@@ -258,9 +300,11 @@ class ClientReleaseTests(unittest.TestCase):
                     'compilerInputs': {'groups': {'application': {'files': 1, 'pathsSHA256': 'c' * 64},
                                                   'stdlib': {'files': 1, 'pathsSHA256': 'd' * 64}},
                                        'packages': {'Example': {'files': 1, 'pathsSHA256': 'e' * 64}}},
-                    'linkEvidence': {'inputs': [{'location': 'sdk/build/lib.a', 'sha256': 'f' * 64}],
+                    'linkEvidence': {'inputs': [{'location': 'sdk/build/lib.a', 'sha256': 'f' * 64,
+                                                 'members': ['a.o']}],
                                      'flags': []}}}}
         lock = {'reader': deps['reader'],
+                'linkEvidence': {'windows': dict(inputs=['sdk/build/lib.a'], flags=[])},
                 'neededLibraries': {'windows': ['x']}}
         with patch.object(inventory, 'native', return_value=b'native'):
             deps['buildOutputs'][name]['native']['sha256'] = sha256(b'native').hexdigest()

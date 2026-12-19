@@ -202,6 +202,8 @@ python -I tools/release_client.py --target android --out build/android-run-01
 - `compilerInputs` 来自同次编译的 `--emit-deps`。记录编译器载入的 Zan 包、标准库等各组文件数和相对路径清单的 SHA-256。绝对路径和原始清单仅存于临时目录。编译器及链接器可能裁剪未用代码。
 - `native` 来自 `llvm-readobj --needed-libs`。它记录原生程序的格式、SHA-256 和直接导入的动态库。Mac、iOS 和 Android 检查归档内的程序或 `libmain.so`，Windows 记录加版本和签名前的原始程序，便携包另复查最终 EXE 导入表。
 - `linkEvidence` 记录可复核的对象、归档、动态库和 Apple `.tbd` 接口文件的相对位置与 SHA-256。`members` 由锁定 SDK 的 `llvm-ar t` 按归档顺序列出，保留同名成员。`flags` 单列库参数。
+- 新构建先按 `zan-sdk.lock.json` 核对 `ld.lld.exe` 和 `llvm-ar.exe` 的文件摘要，再检查两个工具报告的版本。两者当前均为 20.1.8，结果保存到 `status.json` 的 `nativeTools`。合包时按构建提交核对该记录。独立读取原生导入表的 `llvm-readobj` 使用单独的版本锁。
+- Apple 的 `payload.appleBuild` 来自归档内可执行文件的 Mach-O 加载指令。构建、合包和离线恢复会核对目标架构、系统、最低系统版本、链接时写入的 SDK 与 LLD 版本、加载器路径，以及直接链接库的路径和版本。程序声明的最低系统版本还须与 `Info.plist` 一致。当前仅接受已复核的加载指令。新增搜索路径、弱链接或转发库时需重新复核。链接时声明的 SDK 版本不能证明已通过对应系统的安装和运行测试。
 - Windows、Apple 和 Android 使用 `LLD_REPRODUCE` 在临时目录收集原始链接输入。脚本将文件名和参数规范化，对照 `lldReplay` 中的 `commandSHA256` 后，用 SDK 内的 LLD 分别带 `/verbose`、`-why_load` 和 `--trace` 重新链接。重放程序须与出包的原生程序逐字节相同，Windows 两者各自归零 COFF 时间戳后再比较。临时对象、响应文件和重放程序均不随包分发。
 - `trace.resolvedLibraries` 记录按库名匹配到的唯一文件及摘要，`archiveSHA256` 和 `extractedMembers` 分别记录归档摘要及重放时提取的成员。构建和合包按目标复核 `traceSHA256`。更新 SDK、链接参数或代码导致清单变化时，需核对实际差异后再更新锁文件。
 - Linux 在生成程序的同一次链接中向 GNU ld 传递两次 `--trace`。`trace.systemFiles` 记录打开的系统文件及摘要，路径以 `system/` 代替解析符号链接后的 `/usr/lib/`。`trace.extractedMembers` 记录从每份归档提取的成员，空数组表示没有提取成员。发布构建和离线合包都按平台锁复核。链接器仍可能裁剪已提取成员中的未用代码。运行时直接依赖另见 `native`。

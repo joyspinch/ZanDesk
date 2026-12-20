@@ -936,6 +936,9 @@ Interop.Load("d" + suffix);
             expected = dict(inputs=['generated/lib.a'], flags=explicit['flags'],
                             lldReplay={name: dict(traceSHA256=lld_trace.digest(trace))})
             inventory.validate_links(name, dict(explicit, trace=trace), expected)
+            with patch.dict(explicit['inputs'][0], sha256='0' * 64), \
+                    self.assertRaisesRegex(ValueError, 'archive checksum'):
+                inventory.validate_links(name, dict(explicit, trace=trace), expected)
             with self.assertRaisesRegex(ValueError, 'trace drift'):
                 inventory.validate_links(name, explicit, expected)
             with self.assertRaisesRegex(ValueError, 'differs from native'):
@@ -1071,6 +1074,11 @@ Interop.Load("d" + suffix);
                 inventory.validate_links('ZanDesk', dict(evidence, trace=bad), expected)
         evidence['trace'] = trace
         inventory.validate_links('ZanDesk', evidence, expected)
+        with patch.dict(trace['extractedMembers'], {archive: ['first.o', 'first.o']}):
+            with self.assertRaisesRegex(ValueError, 'extracted member'):
+                inventory.validate_links('ZanDesk', evidence, expected)
+            with patch.dict(record, members=['first.o', 'first.o']):
+                inventory.validate_links('ZanDesk', evidence, expected)
         tools = {'versions': {'ld': '2.42'}}
         locked = dict(expected, tools=tools)
         inventory.validate_links('ZanDesk', dict(evidence, tools=tools), locked)

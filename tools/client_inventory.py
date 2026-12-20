@@ -1,4 +1,5 @@
 """Record compiler inputs separately from imports of the shipped native binaries."""
+from collections import Counter
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -125,45 +126,56 @@ def compiler_inputs(manifest, source, sdk, *, paths=None):
     return dict(groups=summary(groups), packages=summary(packages))
 
 
+def inventory_packages(deps, names, lock):
+    records = deps.get('buildOutputs', {})
+    if 'reader' not in lock or deps.get('reader') != lock['reader'] or set(records) != set(names):
+        raise ValueError('incomplete client inventory or reader mismatch')
+    return {pkg['name'] for pkg in deps['availablePackages']}
+
+
+def validate_output(name, checksum, entry, known, lock):
+    """Compare compiler and linker records with a native image, without Git or LLVM."""
+    system, fmt, member = BINARIES[name]
+    expected = dict(member=member, format=fmt, sha256=checksum, neededLibraries=lock['neededLibraries'][system])
+    if entry.get('native') != expected:
+        raise ValueError('client native inventory mismatch for ' + name)
+    inputs = entry.get('compilerInputs', {})
+    if (not inputs.get('packages') or not inputs.get('groups') or not set(inputs['packages']) <= known
+            or not {'application', 'stdlib'} <= set(inputs['groups'])
+            or not set(inputs['groups']) <= {'application', 'stdlib', 'runtime', 'accel'}):
+        raise ValueError('unknown client compiler inputs')
+    for group in (inputs['packages'], inputs['groups']):
+        for record in group.values():
+            if (type(record['files']) is not int or record['files'] <= 0
+                    or not re.fullmatch('[0-9a-f]{64}', record['pathsSHA256'])):
+                raise ValueError('invalid compiler input record')
+    # Some earlier releases predate the link policy.
+    if 'linkEvidence' in lock:
+        validate_links(name, entry.get('linkEvidence'), lock['linkEvidence'][system])
+
+
 def validate(deps, files, lock, source=None):
     """Recheck the per-output evidence during packaging, without requiring LLVM."""
-    records = deps.get('buildOutputs', {})
-    if deps.get('reader') != lock['reader'] or set(records) != set(files):
-        raise ValueError('incomplete client inventory or reader mismatch')
-    known = {pkg['name'] for pkg in deps['availablePackages']}
+    known = inventory_packages(deps, files, lock)
     for name, data in files.items():
-        system, fmt, member = BINARIES[name]
-        entry = records[name]
+        system, _, member = BINARIES[name]
+        entry = deps['buildOutputs'][name]
         binary = native(name, data)
-        if entry['native'] != dict(member=member, format=fmt, sha256=sha256(binary).hexdigest(),
-                                   neededLibraries=lock['neededLibraries'][system]):
-            raise ValueError('client native inventory mismatch for ' + name)
-        inputs = entry['compilerInputs']
-        if (not inputs['packages'] or not set(inputs['packages']) <= known
-                or not {'application', 'stdlib'} <= set(inputs['groups'])
-                or not set(inputs['groups']) <= {'application', 'stdlib', 'runtime', 'accel'}):
-            raise ValueError('unknown client compiler inputs')
-        for group in (inputs['packages'], inputs['groups']):
-            for record in group.values():
-                if (type(record['files']) is not int or record['files'] <= 0
-                        or not re.fullmatch('[0-9a-f]{64}', record['pathsSHA256'])):
-                    raise ValueError('invalid compiler input record')
-        # Older snapshots lack the link policy. Only the Git lock selects this mode.
-        if 'linkEvidence' in lock:
-            validate_links(name, entry.get('linkEvidence'), lock['linkEvidence'][system])
-        if 'payload' in lock:
-            policy = lock['payload']
-            if (system == 'android' and 'androidSelfLookup' in policy
-                    and entry.get('androidSelfLookup') != android_client.lookup_record(
-                        binary, policy['androidSelfLookup'])):
-                raise ValueError('Android self lookup mismatch for ' + name)
-            if (not source or entry.get('payload') != client_payload.evidence(
-                    name, binary, data, source, policy, policy['linuxXvfbStartup'], member=member)):
-                raise ValueError('client payload inventory mismatch for ' + name)
-            if name in policy.get('runtimeResourceChecks', []):
-                expected = client_payload.resource_hashes(entry['payload']['embedded'], policy['publishedCssSHA256'])
-                if entry.get('runtimeResourceSHA256') != expected:
-                    raise ValueError('runtime resource inventory mismatch for ' + name)
+        validate_output(name, sha256(binary).hexdigest(), entry, known, lock)
+        if 'payload' not in lock:
+            continue
+        policy = lock['payload']
+        if (system == 'android' and 'androidSelfLookup' in policy
+                and entry.get('androidSelfLookup') != android_client.lookup_record(
+                    binary, policy['androidSelfLookup'])):
+            raise ValueError('Android self lookup mismatch for ' + name)
+        if (not source or entry.get('payload') != client_payload.evidence(
+                name, binary, data, source, policy, policy['linuxXvfbStartup'], member=member)):
+            raise ValueError('client payload inventory mismatch for ' + name)
+        if name in policy.get('runtimeResourceChecks', []):
+            expected = client_payload.resource_hashes(entry['payload']['embedded'], policy['publishedCssSHA256'])
+            if entry.get('runtimeResourceSHA256') != expected:
+                raise ValueError('runtime resource inventory mismatch for ' + name)
 
 
 def validate_links(name, evidence, expected):
@@ -199,8 +211,12 @@ def validate_links(name, evidence, expected):
             raise ValueError('client link trace drift for ' + name)
         selected = trace['extractedMembers']
         for item in evidence['inputs']:
+            if 'members' not in item:
+                continue
             key = Path(item['location']).name if 'lldReplay' in expected else item['location']
-            if 'members' in item and not set(selected[key]).issubset(item['members']):
+            if 'lldReplay' in expected and trace['archiveSHA256'].get(key) != item['sha256']:
+                raise ValueError('LLD archive checksum mismatch for ' + name)
+            if key not in selected or Counter(selected[key]) - Counter(item['members']):
                 raise ValueError('extracted member missing from archive for ' + name)
 
 

@@ -260,13 +260,14 @@ def verify_packed_resources(binary, payload, policy):
 def verify_platform_files(name, data, version, policy, records):
     """Recompute the archive evidence without Git, platform SDKs or executing any payload."""
     entries = check_platform(name, data, version)
+    member = client_inventory.BINARIES[name][2]
+    checksum = digest(entries[member])
     if 'archiveFilesSHA256' not in policy:
         require('packedResources' not in policy, 'missing archive policy for packed resources')
-        return  # Pre-lock archives still undergo the original platform checks.
+        return checksum  # Older archives can still carry a native inventory.
     kind = name.rsplit('.', 1)[1]
-    member = client_inventory.BINARIES[name][2]
     record = records[name]
-    require(record['native']['member'] == member and record['native']['sha256'] == digest(entries[member]),
+    require(record['native']['member'] == member and record['native']['sha256'] == checksum,
             'restored native image mismatch for ' + name)
     if name in ANDROID and 'androidSelfLookup' in policy:
         require(record.get('androidSelfLookup') == android_client.lookup_record(
@@ -283,6 +284,7 @@ def verify_platform_files(name, data, version, policy, records):
         plist = next(path for path in actual if path.endswith('/Info.plist'))
         build = apple_client.evidence(name, entries[member], entries[plist], policy['appleBuild'])
         require(build == payload.get('appleBuild'), 'restored Apple build mismatch for ' + name)
+    return checksum
 
 
 def verify_desktop_resources(binary, client, policy, records):
@@ -319,12 +321,16 @@ def verify(data, expected):
             and deps['noticesSHA256'] == digest(files[NOTICES]), 'inconsistent offline metadata')
     inputs = {name: digest(files[name]) for name in SIDE | MOBILE_MAC}
     platforms = json.loads(files['platforms.lock.json'])
-    policy = platforms.get('clientInventory', {}).get('payload', {})
+    inventory = platforms.get('clientInventory', {})
+    policy = inventory.get('payload', {})
     records = deps.get('buildOutputs', {})
-    linux = platforms.get('clientInventory', {}).get('linkEvidence', {}).get('linux', {})
+    linux = inventory.get('linkEvidence', {}).get('linux', {})
     if 'tools' in linux:
         require(records.get('ZanDesk', {}).get('linkEvidence', {}).get('tools') == linux['tools'],
                 'restored Linux tool inventory mismatch')
+    known = None
+    if 'clientInventory' in platforms or 'buildOutputs' in deps:
+        known = client_inventory.inventory_packages(deps, client_inventory.BINARIES, inventory)
     common = {key: files[key] for key in ('VERSION', 'README.md')}
     configs = set()
     for target, binary in DESKTOP.items():
@@ -351,8 +357,12 @@ def verify(data, expected):
         configs.add((client['config/app.json'], server_config))
     require(len(configs) == 1, 'inconsistent cross-platform configurations')
     require(inputs == meta['inputSHA256'], 'release inputs do not match the bundled files')
+    native_hashes = {name: inputs[name] for name in DESKTOP.values()}
     for name in MOBILE_MAC:
-        verify_platform_files(name, files[name], meta['version'], policy, records)
+        native_hashes[name] = verify_platform_files(name, files[name], meta['version'], policy, records)
+    if known is not None:
+        for name, checksum in native_hashes.items():
+            client_inventory.validate_output(name, checksum, records[name], known, inventory)
     return files
 
 

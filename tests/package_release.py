@@ -199,7 +199,7 @@ class OfflineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'native tool mismatch'):
                 bundle.assemble(self.matrix)
 
-    def test_native_and_compiler_inventory_bound_to_outputs(self):
+    def inventory_fixture(self):
         reader = {'version': 'fixture', 'sha256': 'a' * 64}
         libs = {system: ['test'] for system in ('apple', 'windows', 'android', 'linux')}
         links = {system: dict(inputs=['sdk/build/lib.a'], flags=[]) for system in libs}
@@ -219,6 +219,11 @@ class OfflineTests(unittest.TestCase):
                 inputs=[dict(location='sdk/build/lib.a', sha256='f' * 64, members=['lib.o'])], flags=[])
         status.write_bytes(bundle.encode(dict(json.loads(status.read_bytes()),
                                              inventorySHA256=bundle.digest(bundle.encode(deps)))))
+        return deps
+
+    def test_native_and_compiler_inventory_bound_to_outputs(self):
+        deps = self.inventory_fixture()
+        group = deps['buildOutputs']['ZanDesk.apk']['compilerInputs']['groups']['application']
 
         def assemble():
             self.clients[bundle.DEPS] = bundle.encode(deps)
@@ -249,6 +254,45 @@ class OfflineTests(unittest.TestCase):
         del deps['buildOutputs']['ZanDesk.ipa']
         with self.assertRaisesRegex(ValueError, 'incomplete client'):
             assemble()
+
+    def test_restore_rechecks_all_native_and_link_records_without_git(self):
+        deps = self.inventory_fixture()
+        self.clients[bundle.DEPS] = bundle.encode(deps)
+        write_inputs(self.inputs, self.clients)
+        original = bundle.assemble(self.matrix)
+        files = unpack(original)
+        files.pop('SHA256SUMS')
+        meta = json.loads(files['RELEASE.json'])
+
+        def verify_changes():
+            # Keep both desktop copies, the input manifest and the outer checksum consistent.
+            files[bundle.DEPS] = bundle.encode(deps)
+            meta['inputSHA256'][bundle.DEPS] = bundle.digest(files[bundle.DEPS])
+            files['RELEASE.json'] = bundle.encode(meta)
+            for target, binary in bundle.DESKTOP.items():
+                name = f'ZanDesk-{target}.zip'
+                inner = unpack(files[name])
+                inner[bundle.DEPS] = files[bundle.DEPS]
+                files[name] = bundle.archive(inner, {binary, 'ZanDesk.sh'})
+            data = bundle.archive({**files, 'SHA256SUMS': bundle.sums(files)})
+            bundle.verify(data, bundle.digest(data))
+
+        with patch.object(bundle, 'source_files', side_effect=AssertionError('unexpected Git access')):
+            verify_changes()
+            for name, entry in deps['buildOutputs'].items():
+                for record, change, error in (
+                        (entry['native'], dict(sha256='0' * 64), 'native inventory'),
+                        (entry['native'], dict(neededLibraries=[]), 'native inventory'),
+                        (entry, dict(compilerInputs={}), 'unknown client'),
+                        (entry['linkEvidence'], dict(flags=['-lother']), 'link evidence')):
+                    with self.subTest(name=name, change=change), patch.dict(record, change), \
+                            self.assertRaisesRegex(ValueError, error):
+                        verify_changes()
+            with patch.dict(deps, reader={}), self.assertRaisesRegex(ValueError, 'reader mismatch'):
+                verify_changes()
+            del deps['buildOutputs']['ZanDesk.ipa']
+            with self.assertRaisesRegex(ValueError, 'incomplete client'):
+                verify_changes()
 
     def test_restore_rechecks_linux_tool_versions_without_running_tools(self):
         files = unpack(bundle.assemble(self.matrix))

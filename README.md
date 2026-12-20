@@ -197,7 +197,7 @@ python -I tools/release_client.py --target android --out build/android-run-01
 
 `tools/release_client.py` 从 ZanDesk 的 HEAD 提取源码，使用临时运行库缓存，编译前后校验 SDK。`--target apple` 交叉构建两个 macOS 架构和通用 iPhone/iPad 包，`--target windows` 运行本地回归并生成未加版本资源的 Windows 客户端。`--target all` 为默认选项，依次编译 Windows、Apple、Linux 和 Android 共七个目标。查看 `status.json` 定位失败阶段。全部所选目标通过后在 `artifacts` 生成文件和 `SHA256SUMS`。正式签名和真机验收需单独进行。
 
-`status.json` 中的 `zanWarnings` 按构建步骤统计 Zan 编译器警告编号和次数。`test-accounts` 与 `test` 是测试程序，`desktop`、`android`、`android-x64` 等是各发布目标。某一步的空对象表示该步骤未检测到带编号的 Zan 警告。该统计不包含 Java 等其他工具的提示，也不保存原始日志和本机路径。
+`status.json` 中的 `zanWarnings` 按构建步骤统计 Zan 编译器警告编号和次数。`test-accounts` 与 `test` 是测试程序，`desktop`、`android`、`android-x64` 等是各发布目标。某一步的空对象表示该步骤未检测到带编号的 Zan 警告。该统计不包含 Java 等其他工具的提示，也不保存原始日志和本机路径。Windows 测试命令异常退出时，`failedTestPhase` 记录最后启动的子步骤。若标记缺失或顺序异常，值为 `unknown`。请结合 `step` 和 `exitCode` 定位故障。
 
 `tools/release_client.py` 在 `test-accounts`、`test` 和 `desktop` 三个 Windows 步骤检查 K0004、S0203 和 W2216。任一编号再次出现都会停止该次构建，失败阶段和计数保存在 `status.json`。其他编号继续记录。单独运行 `bash build.sh test` 时可直接查看编译器输出。
 
@@ -257,6 +257,8 @@ python -I tools/package_release.py build/matrix/run-01 --out build/offline/run-0
 成功后从 `build/offline/run-01/packages` 取得 `ZanDesk-full.zip` 和分平台包。`RELEASE.json` 包含构建提交和原始输入的 SHA-256，`SHA256SUMS` 覆盖包内文件。完整 ZIP 的 SHA-256 另存于 `ZanDesk-full.zip.sha256`。请将验收通过的摘要独立保存在可信记录中。这些校验可发现文件损坏与误混版本，无法替代发布者签名。Windows 便携版使用矩阵构建的原始程序，带版本资源的 Windows ZIP 和 MSIX 由下节单独生成。
 
 需要取回先前验收的预览包时，请用对应的独立记录替换示例摘要。恢复只读入新版格式的完整 ZIP，在新目录中重建分平台包，无需 Git 和 SDK。恢复时会复核九个内层包的文件列表、目标架构、桌面端与服务端配置、文件权限和 Linux 启动脚本。带相应清单的包还会复核桌面资源读取记录、Apple 和 Android 归档内的程序、图标与配置文件摘要。恢复过程不会执行包内程序、安装软件、替换当前版本或变更数据库。合包及恢复均拒绝覆盖已有输出目录。若失败，可检查本次目录的 `status.json`。
+
+带 `clientInventory` 的预览包在恢复时重新计算七个原生程序的 SHA-256，对照 `DEPENDENCIES.json` 与随包平台锁核对目标、读取工具、直接导入库清单、编译输入分组和包名。带 `linkEvidence` 的版本还会检查链接输入、库参数和已有的跟踪记录。LLD 显式链接的静态库摘要须与重放记录一致，提取的同名成员数量不能超过归档内的记录数。离线恢复只核对随包信息，不会重新编译源码或重放链接。
 
 ```powershell
 python -I tools/package_release.py build/offline/run-01/packages/ZanDesk-full.zip --restore-sha256 '已记录的64位摘要' --out build/offline/restore-01

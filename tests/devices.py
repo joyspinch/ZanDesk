@@ -11,6 +11,10 @@ import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from loopback import service_address
+
 
 def manual_certificate(folder, expired, ip_cert):
     from cryptography import x509
@@ -37,9 +41,7 @@ def manual_certificate(folder, expired, ip_cert):
 def serve(folder, program, expired=False, ip_cert=False, managed=False):
     if not managed:
         manual_certificate(folder, expired, ip_cert)
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
+    port = service_address()[1]
     (folder / 'endpoint').write_text(f'localhost:{port}')
     config = json.loads((Path(__file__).resolve().parents[1] / 'config/server.json').read_text())
     config.update(host='127.0.0.1', port=port, tlsIP='127.0.0.1')

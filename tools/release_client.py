@@ -30,6 +30,11 @@ APPLE = ('macos-arm64', 'macos-x64', 'ios')
 ANDROID = ('android', 'android-x64')
 TARGETS = {'windows': ('test-accounts', 'test', 'desktop'), 'apple': APPLE,
            'linux': ('linux-objects',), 'android': ANDROID}
+TEST_PHASES = {
+    'test-accounts': ('build-server', 'go-tests', 'build-devices', 'devices'),
+    'test': ('build-server', 'go-tests', 'build-input', 'input', 'build-tabs', 'build-link',
+             'build-session', 'build-frames', 'frames', 'sessions', 'relay', 'startup'),
+}
 OUTPUTS = {'desktop': 'ZanDesk.exe', 'ios': 'ZanDesk.ipa',
            'linux-objects': 'ZanDesk', 'android': 'ZanDesk.apk', 'android-x64': 'ZanDesk-x64.apk',
            **{target: f'ZanDesk-{target}.zip' for target in APPLE[:2]}}
@@ -93,6 +98,16 @@ def compiler_warnings(log):
     """Keep only Zan diagnostic codes and counts, never local paths or log contents."""
     codes = re.findall(rb'\bwarning:\s*\[([A-Z][0-9]{4})\]', log.read_bytes())
     return dict(Counter(code.decode('ascii') for code in codes))
+
+
+def failed_test_phase(step, log):
+    """Only report a known prefix of the Windows run, never copy arbitrary log values."""
+    expected = TEST_PHASES.get(step, ())
+    markers = [line.split(b'=', 1)[1] for line in log.read_bytes().splitlines()
+               if line.startswith(b'ZANDESK_TEST_PHASE=')]
+    if markers and markers == [phase.encode() for phase in expected[:len(markers)]]:
+        return expected[len(markers) - 1]
+    return 'unknown'
 
 
 def check_windows_warnings(step, counts):
@@ -222,6 +237,10 @@ def run(out, sdk, target):
                     with log.open('w', encoding='utf-8') as output:
                         subprocess.run([bash, 'build.sh', step], cwd=source, env=step_env,
                                        stdout=output, stderr=subprocess.STDOUT, check=True)
+                except subprocess.CalledProcessError:
+                    if step in TEST_PHASES:
+                        report['failedTestPhase'] = failed_test_phase(step, log)
+                    raise
                 finally:
                     if log.is_file():
                         report.setdefault('zanWarnings', {})[step] = compiler_warnings(log)

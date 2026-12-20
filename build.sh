@@ -31,12 +31,19 @@ client() {
 server() {
     (cd accounts && go build -trimpath -ldflags="-s -w" -o "../$out/ZanDeskServer$suffix" .)
 }
+test_phase() {
+    printf 'ZANDESK_TEST_PHASE=%s\n' "$1"
+}
 case "${1:-desktop}" in
     server|accounts) server ;;
     test-accounts)
+        test_phase build-server
         server
+        test_phase go-tests
         (cd accounts && go test ./...)
+        test_phase build-devices
         compile client/Pairing.zan client/DeviceStore.zan client/DeviceRequest.zan tests/DeviceTest.zan -o "$out/DeviceTest$suffix"
+        test_phase devices
         "$python" -E tests/devices.py "$out/DeviceTest$suffix" "$out/ZanDeskServer$suffix" ;;
     desktop)
         if [[ -n "$suffix" ]]; then client --subsystem windows --icon icons/ZanDesk.ico -o "$out/ZanDesk.exe"
@@ -70,26 +77,41 @@ case "${1:-desktop}" in
             printf 'test-tabs requires Windows\n' >&2
             exit 2
         fi
+        test_phase build-server
         server
-        if [[ $1 == test ]]; then (cd accounts && go test ./...); fi
+        if [[ $1 == test ]]; then
+            test_phase go-tests
+            (cd accounts && go test ./...)
+        fi
         if [[ -n "$suffix" ]]; then
             if [[ $1 == test ]]; then
+                test_phase build-input
                 compile -D ZANDESK_INPUT_TEST helper/MouseOutput.zan tests/InputTest.zan -o "$out/InputTest$suffix"
+                test_phase input
                 "$out/InputTest$suffix"
             fi
+            test_phase build-tabs
             compile -D ZANDESK_LAN_TEST -D ZANDESK_TAB_TEST client/Pairing.zan client/PeerLink.zan client/AssistTools.zan client/DeskSession.zan client/DeskTabs.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan tests/SessionAdapters.zan tests/TabWindowTest.zan \
                 "${window_assets[@]}" -o "$out/TabWindowTest$suffix"
             if [[ $1 == test-tabs ]]; then
+                test_phase tabs
                 "$python" -I tests/run.py --tabs-only
                 exit 0
             fi
         fi
+        test_phase build-link
         compile client/Pairing.zan client/PeerLink.zan client/AssistTools.zan tests/LinkTest.zan -o "$out/LinkTest$suffix"
+        test_phase build-session
         compile -D ZANDESK_LAN_TEST client/Pairing.zan client/PeerLink.zan client/AssistTools.zan client/DeskSession.zan client/DeskTabs.zan client/FileTransfer.zan tests/SessionAdapters.zan tests/SessionTest.zan -o "$out/SessionTest$suffix"
+        test_phase build-frames
         compile client/Frames*.zan tests/FramesTest.zan -o "$out/FramesTest$suffix"
+        test_phase frames
         "$out/FramesTest$suffix"
+        test_phase sessions
         "$python" -I tests/run.py
+        test_phase relay
         "$python" -I tests/fallback.py "$out/ZanDeskServer$suffix" "$out/SessionTest$suffix"
+        test_phase startup
         "$python" -I tests/server_start.py "$out/ZanDeskServer$suffix" ;;
     *) printf 'Usage: bash build.sh [desktop|linux-objects|server|test-accounts|android|android-x64|ios|macos-arm64|macos-x64|benchmark|test|test-tabs]\n' >&2; exit 2 ;;
 esac

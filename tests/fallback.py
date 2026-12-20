@@ -10,6 +10,10 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / 'tests'))
+from loopback import service_address
+
 IP = '127.0.0.1'
 
 
@@ -30,8 +34,7 @@ def run_relay(server, folder, clients, blocked, proof_only=False):
         direct = [udp(), udp()]
         peers = [None, None]
         cfg = json.loads((ROOT / 'config/server.json').read_text())
-        with udp() as reserved:
-            address = reserved.getsockname()
+        address = service_address()
         cfg.update(host=IP, port=address[1], tlsIP='')
         (service / 'config/app.json').write_text(json.dumps(cfg))
         (folder / 'config/app.json').write_text(json.dumps({'host': IP, 'port': directory.getsockname()[1]}))

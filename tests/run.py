@@ -13,7 +13,9 @@ root = Path(__file__).resolve().parents[1]
 build = root / 'build' / 'test'
 ext = '.exe' if os.name == 'nt' else ''
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(root / 'tests'))
 sys.path.insert(0, str(root / 'tools'))
+from loopback import service_address
 import tab_modules
 
 
@@ -151,9 +153,7 @@ def check_link_failure(work):
 
 def run(work, tabs_only=False):
     cfg = json.loads((root / 'config/server.json').read_text())
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(('127.0.0.1', 0))
-        cfg.update(host='127.0.0.1', tlsIP='127.0.0.1', port=sock.getsockname()[1])
+    cfg.update(host='127.0.0.1', tlsIP='127.0.0.1', port=service_address()[1])
     (work / 'config').mkdir()
     (work / 'config/app.json').write_text(json.dumps(cfg))
     if tabs_only:

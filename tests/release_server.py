@@ -39,12 +39,30 @@ class ReleaseTests(unittest.TestCase):
         tcp, udp = MagicMock(), MagicMock()
         tcp.__enter__.return_value = tcp
         udp.__enter__.return_value = udp
-        tcp.getsockname.side_effect = [('127.0.0.1', 30001), ('127.0.0.1', 30002)]
+        tcp.getsockname.return_value = ('127.0.0.1', 30001)
+        udp.getsockname.return_value = ('127.0.0.1', 30002)
         udp.bind.side_effect = [OSError(errno.EADDRINUSE, 'busy'), None]
         with patch('loopback.socket.socket', side_effect=[tcp, udp, tcp, udp]):
             self.assertEqual(service_address(), ('127.0.0.1', 30002))
-        self.assertEqual(udp.bind.call_count, 2)
+        self.assertEqual(udp.bind.call_args_list[-1].args, (('127.0.0.1', 0),))
+        self.assertEqual(tcp.bind.call_args_list[-1].args, (('127.0.0.1', 30002),))
         self.assertEqual(udp.__exit__.call_count, 2)
+
+    def test_disjoint_port_ranges_stop_after_bounded_retries(self):
+        tcp, udp = MagicMock(), MagicMock()
+        for sock, port in ((tcp, 30001), (udp, 40001)):
+            sock.__enter__.return_value = sock
+            sock.getsockname.return_value = ('127.0.0.1', port)
+            def bind(address):
+                if address[1]:
+                    raise OSError(errno.EACCES, 'excluded')
+            sock.bind.side_effect = bind
+        with patch('loopback.socket.socket', side_effect=[tcp, udp] * 32):
+            with self.assertRaisesRegex(RuntimeError, 'no common loopback'):
+                service_address()
+        for sock in (tcp, udp):
+            self.assertEqual(sock.getsockname.call_count, 16)
+            self.assertEqual(sock.__exit__.call_count, 32)
 
     def test_nested_notices_follow_package_ancestors(self):
         module = self.root / 'module'

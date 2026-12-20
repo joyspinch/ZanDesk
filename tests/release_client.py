@@ -380,6 +380,25 @@ class ClientReleaseTests(unittest.TestCase):
         log.write_bytes(b'PASS DeviceTest')
         self.assertEqual(release_client.compiler_warnings(log), {})
 
+    def test_failure_phase_accepts_only_known_ordered_test_markers(self):
+        log = self.root / 'test.log'
+        script = (release_client.ROOT / 'build.sh').read_text(encoding='utf8')
+        for step, phases in release_client.TEST_PHASES.items():
+            section = script.split('    ' + step + ('|test-tabs' if step == 'test' else '') + ')\n')[1]
+            declared = [line.strip().split()[1] for line in section.split(';;')[0].splitlines()
+                        if line.strip().startswith('test_phase ') and line.strip() != 'test_phase tabs']
+            self.assertEqual(declared, list(phases))
+            data = b'private path and synthetic endpoint\r\n'
+            for phase in phases:
+                data += b'ZANDESK_TEST_PHASE=' + phase.encode() + b'\r\nother output\xff\n'
+                log.write_bytes(data)
+                self.assertEqual(release_client.failed_test_phase(step, log), phase)
+        for data in (b'', b'prefix ZANDESK_TEST_PHASE=build-server', b'ZANDESK_TEST_PHASE=devices',
+                     b'ZANDESK_TEST_PHASE=build-server\nZANDESK_TEST_PHASE=private/path',
+                     b'ZANDESK_TEST_PHASE=build-server\n' * 2, b'ZANDESK_TEST_PHASE=\xff'):
+            log.write_bytes(data)
+            self.assertEqual(release_client.failed_test_phase('test-accounts', log), 'unknown')
+
     def test_windows_warning_regressions_stop_only_affected_steps(self):
         for step in ('test-accounts', 'test', 'desktop'):
             release_client.check_windows_warnings(step, {})

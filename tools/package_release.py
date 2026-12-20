@@ -251,10 +251,17 @@ def assemble(matrix):
     return archive(result, compression=ZIP_STORED)
 
 
+def verify_packed_resources(binary, payload, policy):
+    if 'packedResources' in policy:
+        actual = client_payload.check_packed_resources(binary, payload['embedded'], policy)
+        require(actual == payload.get('packedResources'), 'restored packed resource inventory mismatch')
+
+
 def verify_platform_files(name, data, version, policy, records):
     """Recompute the archive evidence without Git, platform SDKs or executing any payload."""
     entries = check_platform(name, data, version)
     if 'archiveFilesSHA256' not in policy:
+        require('packedResources' not in policy, 'missing archive policy for packed resources')
         return  # Pre-lock archives still undergo the original platform checks.
     kind = name.rsplit('.', 1)[1]
     member = client_inventory.BINARIES[name][2]
@@ -265,6 +272,7 @@ def verify_platform_files(name, data, version, policy, records):
         require(record.get('androidSelfLookup') == android_client.lookup_record(
             entries[member], policy['androidSelfLookup']), 'restored Android self lookup mismatch for ' + name)
     payload = record['payload']
+    verify_packed_resources(entries[member], payload, policy)
     images = {path: digest(blob) for path, blob in entries.items() if path.endswith(('.png', '.icns'))}
     require(images == payload['icons']['imagesSHA256']
             and lld_trace.digest(payload['icons']) == policy['iconSHA256'][kind],
@@ -280,11 +288,13 @@ def verify_platform_files(name, data, version, policy, records):
 def verify_desktop_resources(binary, client, policy, records):
     """Compare recorded runtime reads with the portable files, never run a restored app."""
     if 'runtimeResourceChecks' not in policy:
+        require('packedResources' not in policy, 'missing desktop policy for packed resources')
         return
     require(sorted(policy['runtimeResourceChecks']) == sorted(DESKTOP.values()),
             'incomplete desktop runtime policy')
     record = records[binary]
     require(record['native']['sha256'] == digest(client[binary]), 'restored desktop image mismatch')
+    verify_packed_resources(client[binary], record['payload'], policy)
     embedded = record['payload']['embedded']
     require(set(embedded) == set(client_payload.EMBEDS) | set(policy['guiSources']),
             'incomplete desktop resource inventory')

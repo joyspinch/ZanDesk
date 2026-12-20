@@ -181,6 +181,8 @@ def run(out, sdk, target):
             report['nativeTools'] = client_inventory.native_tools(sdk, lock, inventory['nativeTools'])
             report['step'] = 'verify-payload-inputs'
             policy = inventory['payload']
+            if not policy.get('packedResources'):
+                raise ValueError('missing packed resource policy')
             if policy['appleBuild']['lld'] != report['nativeTools']['ld.lld.exe']:
                 raise ValueError('Apple linker version differs from SDK')
             if set(policy['archiveFilesSHA256']) != {'zip', 'ipa', 'apk'}:

@@ -145,6 +145,11 @@
         }
       },
       "runtimeResourceChecks": ["ZanDesk.exe", "ZanDesk"],
+      "packedResources": {
+        "bytes": 141175,
+        "sha256": "88aec439ec831ec145ce81a707c6cc7cf13f88ccc435391a7647b55f3a128623",
+        "inputsSHA256": "f540908b4fd11659c4a4310d78cabfa809e595b45585a6d742c1b4faf6f598ec"
+      },
       "publishedCssSHA256": {
         "skins/base.css": "cb457f4d794f2694a391dba494e5b7dfde962a11b6ef75ada1ceca254be2a7d5",
         "skins/frosted/skin.css": "4131cf769b561536d1e6a9f2a8d27624232d60d94c05ee9a9366f0958335b3d1",

@@ -18,6 +18,7 @@ EMBEDS = {
 }
 SOURCE_FILES = {*EMBEDS.values(), 'icons/ZanDesk.icns', 'icons/ZanDesk.ico', 'build.sh'}
 GUI = 'packages/Zan.Gui/'
+EMBED_TAG = b'\xff\xff\xff\xffSNAZ'
 LIBRARY = re.compile(rb'(?:/System/Library/Frameworks/(\w+)\.framework/\1|'
                      rb'(?:/usr/lib/)?[\w][\w.+-]*\.(?:dll|dylib|so(?:\.\d+)*))', re.I)
 
@@ -85,10 +86,40 @@ def embedded(binary, source, gui):
                               licenseReview='pending', packageNotice=GUI + 'LICENSE')
     # Compare the whole multiset. Resources may be compressed or filtered, so
     # sourceSHA256 intentionally describes the input file before compilation.
-    aliases = tagged_strings(binary, b'\xff\xff\xff\xffSNAZ')
+    aliases = tagged_strings(binary, EMBED_TAG)
     if sorted(aliases) != sorted(alias.encode() for alias in records):
         raise ValueError('missing, extra or duplicate embedded resource')
     return records
+
+
+def packed_resources(binary, records):
+    """Fingerprint the opaque published bytes, including alignment before the name table."""
+    # Zan 0.2.22 Emit lays out an empty tagged string, resource bytes, then
+    # sorted 8-byte aligned tagged names. No target-specific absolute offsets.
+    empty = bytes(8) + EMBED_TAG + b'\0'
+    start = binary.find(empty)
+    if start < 0 or start % 8 or binary.find(empty, start + 1) != -1:
+        raise ValueError('missing or ambiguous embedded resource boundary')
+    start += len(empty)
+    names = sorted(alias.encode() for alias in records)
+    if not names or list(tagged_strings(binary, EMBED_TAG)) != names:
+        raise ValueError('unexpected embedded resource names or order')
+    table = bytearray()
+    for name in names:
+        table.extend(bytes(-len(table) % 8))
+        table.extend(struct.pack('<II', 0, len(name)) + EMBED_TAG + name + b'\0')
+    end = binary.find(table)
+    if end <= start or end % 8:
+        raise ValueError('invalid embedded resource layout')
+    sources = {name: entry['sourceSHA256'] for name, entry in records.items()}
+    return dict(bytes=end - start, sha256=digest(binary[start:end]), inputsSHA256=lld_trace.digest(sources))
+
+
+def check_packed_resources(binary, records, policy):
+    actual = packed_resources(binary, records)
+    if actual != policy['packedResources']:
+        raise ValueError(f'packed resource content or source mismatch: {actual}')
+    return actual
 
 
 def resource_hashes(records, css):
@@ -185,6 +216,8 @@ def evidence(name, binary, data, source, lock, startup=None, *, member=''):
         raise ValueError('client library literal drift for ' + name)
     result = dict(libraryLiterals=candidates, embedded=embedded(binary, source, lock['guiSources']),
                   icons=icons(name, data, source))
+    if 'packedResources' in lock:
+        result['packedResources'] = check_packed_resources(binary, result['embedded'], lock)
     if result['icons']:
         kind = name.rsplit('.', 1)[-1]
         if lld_trace.digest(result['icons']) != lock['iconSHA256'][kind]:

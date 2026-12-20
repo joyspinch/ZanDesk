@@ -351,6 +351,34 @@ class OfflineTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'incomplete desktop resource'):
                     bundle.verify_desktop_resources(binary, client, policy, {binary: record})
 
+    def test_restore_rechecks_packed_bytes_even_with_updated_native_digest(self):
+        tag = b'\xff' * 4 + b'SNAZ'
+        block = bytes(8) + tag + b'\0example' + bytes(4) + (1).to_bytes(4, 'little') + tag + b'a\0'
+        embedded = {'a': dict(sourceSHA256=bundle.digest(b'fixture'))}
+        packed = bundle.client_payload.packed_resources(block, embedded)
+        policy = dict(packedResources=packed, runtimeResourceChecks=list(bundle.DESKTOP.values()),
+                      archiveFilesSHA256={})
+        for name, data in [*platform_files(), *((n, self.clients[n]) for n in bundle.DESKTOP.values())]:
+            member = bundle.client_inventory.BINARIES[name][2]
+            entries = unpack(data) if member else {name: data}
+            native = entries[member or name]
+            binary = native + bytes(-len(native) % 8) + block
+            payload = dict(embedded=embedded, packedResources=packed)
+            record = dict(native=dict(member=member), payload=payload)
+            for changed in (True, False):
+                image = binary.replace(b'example', b'Example') if changed else binary
+                entries[member or name] = image
+                record['native']['sha256'] = bundle.digest(image)
+                if not changed:
+                    del payload['packedResources']
+                error = 'packed resource content' if changed else 'packed resource inventory'
+                with self.subTest(name=name, changed=changed), self.assertRaisesRegex(ValueError, error):
+                    if member:
+                        bundle.verify_platform_files(name, bundle.archive(entries, {member}), VERSION,
+                                                     policy, {name: record})
+                    else:
+                        bundle.verify_desktop_resources(name, entries, policy, {name: record})
+
     def test_restore_checks_native_images_icons_and_packaged_files(self):
         for name, data in platform_files():
             entries = unpack(data)

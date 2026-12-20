@@ -107,6 +107,44 @@ class ClientReleaseTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'CSS'):
                 payload.resource_hashes(records, invalid)
 
+    def test_packed_resource_boundaries_order_and_source_binding(self):
+        records = {'a': dict(sourceSHA256='a' * 64), 'b': dict(sourceSHA256='b' * 64)}
+        empty = bytes(4) + tagged('')
+        block = b'example'
+        a, b = (bytes(4) + tagged(name) for name in records)
+        table = a + bytes(6) + b
+        binary = empty + block + table
+        expected = dict(bytes=len(block), sha256=payload.digest(block),
+                        inputsSHA256=lld_trace.digest({'a': 'a' * 64, 'b': 'b' * 64}))
+        lock = dict(packedResources=expected)
+        for prefix in (b'', bytes(16), b'\xff' * 4 + b'SNAZ'):
+            self.assertEqual(payload.check_packed_resources(prefix + binary, records, lock), expected)
+        for bad in (binary[1:], b'x' + binary, binary + empty, binary + a, binary[:-1],
+                    empty + table, empty + block + b + bytes(6) + a,
+                    empty + block + a + b'!' * 6 + b, empty + block + b'x' + table,
+                    binary.replace(block, b'Example')):
+            with self.subTest(size=len(bad)), self.assertRaises(ValueError):
+                payload.check_packed_resources(bad, records, lock)
+        records['a']['sourceSHA256'] = 'c' * 64
+        with self.assertRaisesRegex(ValueError, 'source mismatch'):
+            payload.check_packed_resources(binary, records, lock)
+
+    def test_packed_resources_are_recomputed_during_inventory_validation(self):
+        source = {path: path.encode() for path in payload.EMBEDS.values()}
+        source['build.sh'] = ' '.join(f'--embed {p}={n}' for n, p in payload.EMBEDS.items()).encode()
+        binary = bytes(4) + tagged('') + b'example'
+        for alias in sorted(payload.EMBEDS):
+            binary += bytes(-len(binary) % 8 + 4) + tagged(alias)
+        startup = dict(libraries={'fixture': 'a' * 64})
+        packed = payload.packed_resources(binary, payload.embedded(binary, source, {}))
+        policy = dict(packedResources=packed, guiSources={}, linuxXvfbStartup=startup,
+                      libraryLiterals={'ZanDesk': []})
+        result = payload.evidence('ZanDesk', binary, binary, source, policy, startup)
+        self.assertEqual(result['packedResources'], packed)
+        changed = binary.replace(b'example', b'Example')
+        with self.assertRaisesRegex(ValueError, 'packed resource content'):
+            payload.evidence('ZanDesk', changed, changed, source, policy, startup)
+
     def test_payload_sources_aliases_and_startup(self):
         source = {path: path.encode() for path in payload.EMBEDS.values()}
         source['build.sh'] = ' '.join(f'--embed {p}={n}' for n, p in payload.EMBEDS.items()).encode()

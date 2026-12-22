@@ -16,3 +16,4 @@ fullchain.pem
 
 tls-key.pem
 /accounts/data/
+.zan-cache/

@@ -9,7 +9,10 @@ internal enum MouseAction {
     RightClick,
     DoubleClick,
     Scroll,
-    Drag
+    Drag,
+    Press,
+    DragMove,
+    Release
 }
 
 #if MACOS
@@ -30,21 +33,24 @@ public class MouseOutput {
     private const int MaxCoordinate = 9999;
     private const int MaxScrollSteps = 5;
     private const int MaxTextBytes = 1000;
-    private const int CtrlOffset = 256;
+    public const int CtrlOffset = 256;
+    public const int ShiftOffset = 512;
     #if WINDOWS || MACOS || (LINUX && !ANDROID && !OHOS)
     private static object inputLock = new object();
+    private static bool leftHeld;
     #endif
 
     // The caller owns local consent, session expiry, and rate limits.
     public static bool Supported() {
         #if WINDOWS
         return MouseOutput.WindowsDesktopAvailable();
-        #elif MACOS || (LINUX && !ANDROID && !OHOS)
-        MouseOutput output = new MouseOutput();
-        try {
-            return output.Open();
-        } finally {
-            output.Close();
+        #elif MACOS
+        lock (MouseOutput.inputLock) {
+            return MouseOutput.EnsureMac() != null;
+        }
+        #elif LINUX && !ANDROID && !OHOS
+        lock (MouseOutput.inputLock) {
+            return MouseOutput.EnsureLinux() != null;
         }
         #else
         return false;
@@ -72,21 +78,61 @@ public class MouseOutput {
         return MouseOutput.ValidPoint(endX, endY) && MouseOutput.Pointer(MouseAction.Drag, x, y, endX, endY);
     }
 
+    public static bool Press(int x, int y) {
+        return MouseOutput.Pointer(MouseAction.Press, x, y, 0, 0);
+    }
+
+    public static bool DragTo(int x, int y) {
+        return MouseOutput.Pointer(MouseAction.DragMove, x, y, 0, 0);
+    }
+
+    public static bool Release(int x, int y) {
+        return MouseOutput.Pointer(MouseAction.Release, x, y, 0, 0);
+    }
+
+    // Idempotent watchdog release invoked when control is revoked, paused, interrupted, or closed.
+    public static void ReleaseHeld() {
+        #if WINDOWS
+        MouseOutput.ReleaseHeldWindows();
+        #elif MACOS
+        lock (MouseOutput.inputLock) {
+            if (!MouseOutput.leftHeld) { return; }
+            MouseOutput.leftHeld = false;
+            MouseOutput? mac = MouseOutput.EnsureMac();
+            if (mac != null) { mac!.ReleaseHeldMac(); }
+        }
+        #elif LINUX && !ANDROID && !OHOS
+        lock (MouseOutput.inputLock) {
+            if (!MouseOutput.leftHeld) { return; }
+            MouseOutput.leftHeld = false;
+            MouseOutput? linux = MouseOutput.EnsureLinux();
+            if (linux != null) { linux!.ReleaseHeldLinux(); }
+        }
+        #endif
+    }
+
+    public static bool IsHeld() {
+        #if WINDOWS || MACOS || (LINUX && !ANDROID && !OHOS)
+        lock (MouseOutput.inputLock) { return MouseOutput.leftHeld; }
+        #else
+        return false;
+        #endif
+    }
+
     public static bool Key(int key) {
         #if WINDOWS || MACOS || (LINUX && !ANDROID && !OHOS)
         if (!MouseOutput.ValidKey(key)) { return false; }
         #if WINDOWS
         return MouseOutput.KeyWindows(key);
         #elif MACOS
-        return MouseOutput.MacStroke(key, null, 0);
+        lock (MouseOutput.inputLock) {
+            MouseOutput? output = MouseOutput.EnsureMac();
+            return output != null && output!.SendMacKey(key, null, 0);
+        }
         #else
         lock (MouseOutput.inputLock) {
-            MouseOutput output = new MouseOutput();
-            try {
-                return output.Open() && output.OpenKeyboard() && output.KeyNative(key);
-            } finally {
-                output.Close();
-            }
+            MouseOutput? output = MouseOutput.EnsureLinux();
+            return output != null && output!.OpenKeyboard() && output!.KeyNative(key);
         }
         #endif
         #else
@@ -104,15 +150,14 @@ public class MouseOutput {
         #if WINDOWS
         return MouseOutput.TypeWindows(points, count);
         #elif MACOS
-        return MouseOutput.MacStroke(0, points, count);
+        lock (MouseOutput.inputLock) {
+            MouseOutput? output = MouseOutput.EnsureMac();
+            return output != null && output!.SendMacKey(0, points, count);
+        }
         #else
         lock (MouseOutput.inputLock) {
-            MouseOutput output = new MouseOutput();
-            try {
-                return output.Open() && output.OpenKeyboard() && output.TypeNative(points, count);
-            } finally {
-                output.Close();
-            }
+            MouseOutput? output = MouseOutput.EnsureLinux();
+            return output != null && output!.OpenKeyboard() && output!.TypeNative(points, count);
         }
         #endif
         #else
@@ -129,20 +174,14 @@ public class MouseOutput {
         #if WINDOWS
         return MouseOutput.PointerWindows(action, x, y, value, endY);
         #elif MACOS
-        MouseOutput output = new MouseOutput();
-        try {
-            return output.Open() && output.PointerMac(action, x, y, value, endY);
-        } finally {
-            output.Close();
+        lock (MouseOutput.inputLock) {
+            MouseOutput? output = MouseOutput.EnsureMac();
+            return output != null && output!.PointerMac(action, x, y, value, endY);
         }
         #elif LINUX && !ANDROID && !OHOS
         lock (MouseOutput.inputLock) {
-            MouseOutput output = new MouseOutput();
-            try {
-                return output.Open() && output.PointerNative(action, x, y, value, endY);
-            } finally {
-                output.Close();
-            }
+            MouseOutput? output = MouseOutput.EnsureLinux();
+            return output != null && output!.PointerNative(action, x, y, value, endY);
         }
         #else
         return false;
@@ -150,13 +189,28 @@ public class MouseOutput {
     }
 
     #if WINDOWS || MACOS || (LINUX && !ANDROID && !OHOS)
+    public static bool ValidCtrlLetter(int letter) {
+        return letter == 'A' || letter == 'C' || letter == 'D' || letter == 'F'
+            || letter == 'H' || letter == 'K' || letter == 'L' || letter == 'N'
+            || letter == 'O' || letter == 'P' || letter == 'R' || letter == 'S'
+            || letter == 'T' || letter == 'V' || letter == 'W' || letter == 'X'
+            || letter == 'Y' || letter == 'Z';
+    }
+
+    public static bool ValidShiftNavigation(int nav) {
+        return nav == 9 || (nav >= 35 && nav <= 40);
+    }
+
     private static bool ValidKey(int key) {
         if (key == 8 || key == 9 || key == 13 || key == 27 || (key >= 32 && key <= 40)
             || key == 46 || (key >= 112 && key <= 123)) { return true; }
-        return key == MouseOutput.CtrlOffset + 'A' || key == MouseOutput.CtrlOffset + 'C'
-            || key == MouseOutput.CtrlOffset + 'V' || key == MouseOutput.CtrlOffset + 'X'
-            || key == MouseOutput.CtrlOffset + 'Z' || key == MouseOutput.CtrlOffset + 'Y'
-            || key == MouseOutput.CtrlOffset + 'S' || key == MouseOutput.CtrlOffset + 'F';
+        if (key >= MouseOutput.CtrlOffset && key < MouseOutput.ShiftOffset) {
+            return MouseOutput.ValidCtrlLetter(key - MouseOutput.CtrlOffset);
+        }
+        if (key >= MouseOutput.ShiftOffset && key < MouseOutput.ShiftOffset + 256) {
+            return MouseOutput.ValidShiftNavigation(key - MouseOutput.ShiftOffset);
+        }
+        return false;
     }
 
     private static int DecodeText(string text, int[] points) {
@@ -228,16 +282,29 @@ public class MouseOutput {
         NativeMemory.At<int>(body - (nint)sizeof(nint), 0L) = 1; // INPUT_KEYBOARD
     }
 
+    private static void ReleaseHeldWindows() {
+        lock (MouseOutput.inputLock) {
+            if (!MouseOutput.leftHeld) { return; }
+            MouseOutput.leftHeld = false;
+            int size = MouseOutput.InputSize();
+            byte[] inputs = new byte[size];
+            MouseOutput.SetMouse(inputs, 0, 4, 0, 0, 0); // MOUSEEVENTF_LEFTUP
+            if (MouseOutput.SendInput(1, (nint)inputs, size) == 0) {
+                MouseOutput.SendInput(1, (nint)inputs, size);
+            }
+        }
+    }
+
     private static bool SendWindows(byte[] inputs, int count, int[] releases) {
         lock (MouseOutput.inputLock) {
             if (!MouseOutput.WindowsDesktopAvailable()) { return false; }
             int size = MouseOutput.InputSize();
             int sent = MouseOutput.SendInput(count, (nint)inputs, size);
             if (sent == count) { return true; }
-            // Recover accepted presses in reverse order, including a partially sent Ctrl chord.
+            // Recover accepted presses in reverse order, including a partially sent Ctrl/Shift chord.
             for (int i = sent - 1; i >= 0; i--) {
                 int release = releases[i];
-                if (release < sent) { continue; }
+                if (release <= 0 || release < sent) { continue; }
                 nint pending = (nint)inputs + (nint)(release * size);
                 if (MouseOutput.SendInput(1, pending, size) == 0) {
                     MouseOutput.SendInput(1, pending, size);
@@ -248,6 +315,62 @@ public class MouseOutput {
     }
 
     private static bool PointerWindows(MouseAction action, int x, int y, int value, int endY) {
+        if (action == MouseAction.Press) {
+            lock (MouseOutput.inputLock) {
+                if (!MouseOutput.WindowsDesktopAvailable()) { return false; }
+                int size = MouseOutput.InputSize();
+                byte[] holdInputs = new byte[2 * size];
+                MouseOutput.SetMouse(holdInputs, 0, MouseOutput.WinMouseMove, MouseOutput.Scale(x, 65535), MouseOutput.Scale(y, 65535), 0);
+                MouseOutput.SetMouse(holdInputs, 1, 2, 0, 0, 0); // MOUSEEVENTF_LEFTDOWN
+                int sent = MouseOutput.SendInput(2, (nint)holdInputs, size);
+                if (sent == 2) {
+                    MouseOutput.leftHeld = true;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (action == MouseAction.DragMove) {
+            lock (MouseOutput.inputLock) {
+                if (!MouseOutput.WindowsDesktopAvailable()) { return false; }
+                int size = MouseOutput.InputSize();
+                byte[] moveInputs = new byte[size];
+                int moveFlags = MouseOutput.leftHeld ? (MouseOutput.WinMouseMove | MouseOutput.WinMoveNoCoalesce) : MouseOutput.WinMouseMove;
+                MouseOutput.SetMouse(moveInputs, 0, moveFlags, MouseOutput.Scale(x, 65535), MouseOutput.Scale(y, 65535), 0);
+                return MouseOutput.SendInput(1, (nint)moveInputs, size) == 1;
+            }
+        }
+        if (action == MouseAction.Release) {
+            lock (MouseOutput.inputLock) {
+                bool wasHeld = MouseOutput.leftHeld;
+                MouseOutput.leftHeld = false;
+                if (!MouseOutput.WindowsDesktopAvailable()) {
+                    if (wasHeld) {
+                        int relSize = MouseOutput.InputSize();
+                        byte[] relOnly = new byte[relSize];
+                        MouseOutput.SetMouse(relOnly, 0, 4, 0, 0, 0);
+                        MouseOutput.SendInput(1, (nint)relOnly, relSize);
+                    }
+                    return false;
+                }
+                int size = MouseOutput.InputSize();
+                byte[] upInputs = new byte[2 * size];
+                MouseOutput.SetMouse(upInputs, 0, MouseOutput.WinMouseMove | MouseOutput.WinMoveNoCoalesce,
+                    MouseOutput.Scale(x, 65535), MouseOutput.Scale(y, 65535), 0);
+                MouseOutput.SetMouse(upInputs, 1, 4, 0, 0, 0); // MOUSEEVENTF_LEFTUP
+                int sent = MouseOutput.SendInput(2, (nint)upInputs, size);
+                if (sent == 2) { return true; }
+                nint upPtr = (nint)upInputs + (nint)size;
+                if (MouseOutput.SendInput(1, upPtr, size) == 0) {
+                    MouseOutput.SendInput(1, upPtr, size);
+                }
+                return false;
+            }
+        }
+
+        if (action != MouseAction.Move && action != MouseAction.Scroll) {
+            MouseOutput.ReleaseHeldWindows();
+        }
         byte[] inputs = new byte[5 * MouseOutput.InputSize()];
         int[] releases = new int[5];
         MouseOutput.SetMouse(inputs, 0, MouseOutput.WinMouseMove, MouseOutput.Scale(x, 65535), MouseOutput.Scale(y, 65535), 0);
@@ -272,17 +395,19 @@ public class MouseOutput {
     }
 
     private static bool KeyWindows(int key) {
-        bool ctrl = key >= MouseOutput.CtrlOffset;
-        int count = ctrl ? 4 : 2;
+        bool shift = key >= MouseOutput.ShiftOffset;
+        bool ctrl = !shift && key >= MouseOutput.CtrlOffset;
+        int modVk = shift ? 16 : (ctrl ? 17 : 0); // VK_SHIFT = 16, VK_CONTROL = 17
+        int count = modVk != 0 ? 4 : 2;
         byte[] inputs = new byte[count * MouseOutput.InputSize()];
         int[] releases = new int[count];
         int index = 0;
-        if (ctrl) {
-            MouseOutput.SetKey(inputs, 0, 17, 0, 0); // VK_CONTROL
-            MouseOutput.SetKey(inputs, 3, 17, 0, MouseOutput.WinKeyUp);
+        if (modVk != 0) {
+            MouseOutput.SetKey(inputs, 0, modVk, 0, 0);
+            MouseOutput.SetKey(inputs, 3, modVk, 0, MouseOutput.WinKeyUp);
             releases[0] = 3;
             index = 1;
-            key -= MouseOutput.CtrlOffset;
+            key -= shift ? MouseOutput.ShiftOffset : MouseOutput.CtrlOffset;
         }
         int flags = ((key >= 33 && key <= 40) || key == 46) ? MouseOutput.WinKeyExtended : 0;
         MouseOutput.SetKey(inputs, index, key, 0, flags);
@@ -315,47 +440,109 @@ public class MouseOutput {
         releases[index] = index + 1;
     }
     #elif MACOS
+    private static MouseOutput? sharedMac;
     private nint cg;
     private nint cf;
+    private nint mainDisplayFn;
+    private nint displayBoundsFn;
+    private nint preflightFn;
     private nint createMouse;
     private nint postEvent;
     private nint release;
+    private nint scrollWheelFn;
+    private nint setIntFieldFn;
+    private nint createKeyFn;
+    private nint setFlagsFn;
+    private nint setUnicodeFn;
     private MouseBounds bounds;
+    private MousePoint lastPoint;
+    private int boundsRefreshTicks;
 
-    private bool Open() {
+    private static MouseOutput? EnsureMac() {
+        if (MouseOutput.sharedMac == null) {
+            MouseOutput candidate = new MouseOutput();
+            if (!candidate.InitMacSymbols()) {
+                candidate.Close();
+                return null;
+            }
+            MouseOutput.sharedMac = candidate;
+        }
+        MouseOutput inst = MouseOutput.sharedMac!;
+        if (!inst.RefreshMacAccessAndBounds()) { return null; }
+        return inst;
+    }
+
+    private bool InitMacSymbols() {
         this.cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
         this.cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
         if (this.cg == 0 || this.cf == 0) { return false; }
-        nint mainDisplay = Interop.Symbol(this.cg, "CGMainDisplayID");
-        nint displayBounds = Interop.Symbol(this.cg, "CGDisplayBounds");
-        nint preflight = Interop.Symbol(this.cg, "CGPreflightPostEventAccess");
+        this.mainDisplayFn = Interop.Symbol(this.cg, "CGMainDisplayID");
+        this.displayBoundsFn = Interop.Symbol(this.cg, "CGDisplayBounds");
+        this.preflightFn = Interop.Symbol(this.cg, "CGPreflightPostEventAccess");
         this.createMouse = Interop.Symbol(this.cg, "CGEventCreateMouseEvent");
         this.postEvent = Interop.Symbol(this.cg, "CGEventPost");
         this.release = Interop.Symbol(this.cf, "CFRelease");
-        if (mainDisplay == 0 || displayBounds == 0 || this.createMouse == 0
-            || this.postEvent == 0 || preflight == 0 || this.release == 0
-            || NativeMemory.InvokeWithCC<byte>("c", preflight) == 0) { return false; }
-        int id = NativeMemory.InvokeWithCC<int>("c", mainDisplay);
+        this.scrollWheelFn = Interop.Symbol(this.cg, "CGEventCreateScrollWheelEvent2");
+        this.setIntFieldFn = Interop.Symbol(this.cg, "CGEventSetIntegerValueField");
+        this.createKeyFn = Interop.Symbol(this.cg, "CGEventCreateKeyboardEvent");
+        this.setFlagsFn = Interop.Symbol(this.cg, "CGEventSetFlags");
+        this.setUnicodeFn = Interop.Symbol(this.cg, "CGEventKeyboardSetUnicodeString");
+        return this.mainDisplayFn != 0 && this.displayBoundsFn != 0 && this.preflightFn != 0
+            && this.createMouse != 0 && this.postEvent != 0 && this.release != 0;
+    }
+
+    private bool RefreshMacAccessAndBounds() {
+        if (NativeMemory.InvokeWithCC<byte>("c", this.preflightFn) == 0) { return false; }
+        if (this.bounds.width >= 1.0 && this.bounds.height >= 1.0 && this.boundsRefreshTicks < 32) {
+            this.boundsRefreshTicks++;
+            return true;
+        }
+        int id = NativeMemory.InvokeWithCC<int>("c", this.mainDisplayFn);
         if (id == 0) { return false; }
-        this.bounds = NativeMemory.InvokeWithCC<MouseBounds>("c", displayBounds, id);
+        this.bounds = NativeMemory.InvokeWithCC<MouseBounds>("c", this.displayBoundsFn, id);
+        this.boundsRefreshTicks = 0;
         return this.bounds.width >= 1.0 && this.bounds.height >= 1.0;
+    }
+
+    private void ReleaseHeldMac() {
+        this.MouseEvent(2, this.lastPoint, 0, 1);
     }
 
     private bool PointerMac(MouseAction action, int x, int y, int value, int endY) {
         MousePoint start = this.MacPoint(x, y);
-        if (action == MouseAction.Move) { return this.MouseEvent(5, start, 0, 0); }
+        this.lastPoint = start;
+        if (action == MouseAction.Press) {
+            if (MouseOutput.leftHeld) { this.MouseEvent(2, start, 0, 1); MouseOutput.leftHeld = false; }
+            if (!this.MouseEvent(1, start, 0, 1)) { return false; }
+            MouseOutput.leftHeld = true;
+            return true;
+        }
+        if (action == MouseAction.DragMove) {
+            return this.MouseEvent(MouseOutput.leftHeld ? 6 : 5, start, 0, MouseOutput.leftHeld ? 1 : 0);
+        }
+        if (action == MouseAction.Release) {
+            MouseOutput.leftHeld = false;
+            return this.MouseEvent(2, start, 0, 1);
+        }
+        if (action == MouseAction.Move) {
+            return this.MouseEvent(MouseOutput.leftHeld ? 6 : 5, start, 0, MouseOutput.leftHeld ? 1 : 0);
+        }
         if (action == MouseAction.Scroll) {
-            nint wheel = Interop.Symbol(this.cg, "CGEventCreateScrollWheelEvent2");
-            if (wheel == 0 || !this.MouseEvent(5, start, 0, 0)) { return false; }
-            nint evt = NativeMemory.InvokeWithCC<nint>("c", wheel, (nint)0, 1, 1, value, 0, 0);
+            if (this.scrollWheelFn == 0 || !this.MouseEvent(5, start, 0, 0)) { return false; }
+            nint evt = NativeMemory.InvokeWithCC<nint>("c", this.scrollWheelFn, (nint)0, 1, 1, value, 0, 0);
             if (evt == 0) { return false; }
             NativeMemory.InvokeWithCC<void>("c", this.postEvent, 0, evt);
             NativeMemory.InvokeWithCC<void>("c", this.release, evt);
             return true;
         }
+        if (MouseOutput.leftHeld) {
+            MouseOutput.leftHeld = false;
+            this.MouseEvent(2, start, 0, 1);
+        }
         bool right = action == MouseAction.RightClick;
         int button = right ? 1 : 0;
         MousePoint end = action == MouseAction.Drag ? this.MacPoint(value, endY) : start;
+        this.lastPoint = end;
         int clicks = action == MouseAction.DoubleClick ? 2 : 1;
         for (int i = 1; i <= clicks; i++) {
             if (!this.MouseEvent(right ? 3 : 1, start, button, i)) { return false; }
@@ -375,26 +562,16 @@ public class MouseOutput {
     private bool MouseEvent(int kind, MousePoint pos, int button, int clicks) {
         nint mouseEvent = NativeMemory.InvokeWithCC<nint>("c", this.createMouse, (nint)0, kind, pos, button);
         if (mouseEvent == 0) { return false; }
-        nint setField = Interop.Symbol(this.cg, "CGEventSetIntegerValueField");
-        if (clicks > 0 && setField != 0) { NativeMemory.InvokeWithCC<void>("c", setField, mouseEvent, 1, (long)clicks); }
+        if (clicks > 0 && this.setIntFieldFn != 0) {
+            NativeMemory.InvokeWithCC<void>("c", this.setIntFieldFn, mouseEvent, 1, (long)clicks);
+        }
         NativeMemory.InvokeWithCC<void>("c", this.postEvent, 0, mouseEvent);
         NativeMemory.InvokeWithCC<void>("c", this.release, mouseEvent);
         return true;
     }
 
-    private static bool MacStroke(int code, int[]? points, int count) {
-        lock (MouseOutput.inputLock) {
-            MouseOutput output = new MouseOutput();
-            try { return output.Open() && output.SendMacKey(code, points, count); }
-            finally { output.Close(); }
-        }
-    }
-
     private bool SendMacKey(int code, int[]? points, int count) {
-        nint create = Interop.Symbol(this.cg, "CGEventCreateKeyboardEvent");
-        nint flags = Interop.Symbol(this.cg, "CGEventSetFlags");
-        nint unicode = Interop.Symbol(this.cg, "CGEventKeyboardSetUnicodeString");
-        if (create == 0 || flags == 0 || unicode == 0) { return false; }
+        if (this.createKeyFn == 0 || this.setFlagsFn == 0 || this.setUnicodeFn == 0) { return false; }
         int vk = points != null ? 0 : MacKeyMap.VirtualKey(code);
         if (vk < 0) { return false; }
         long mask = MacKeyMap.Flags(code);
@@ -411,15 +588,15 @@ public class MouseOutput {
                 }
                 units[n++] = (ushort)cp;
             }
-            nint down = NativeMemory.InvokeWithCC<nint>("c", create, (nint)0, (ushort)vk, (byte)1);
-            nint up = NativeMemory.InvokeWithCC<nint>("c", create, (nint)0, (ushort)vk, (byte)0);
+            nint down = NativeMemory.InvokeWithCC<nint>("c", this.createKeyFn, (nint)0, (ushort)vk, (byte)1);
+            nint up = NativeMemory.InvokeWithCC<nint>("c", this.createKeyFn, (nint)0, (ushort)vk, (byte)0);
             try {
                 if (down == 0 || up == 0) { return false; }
-                NativeMemory.InvokeWithCC<void>("c", flags, down, mask);
-                NativeMemory.InvokeWithCC<void>("c", flags, up, mask);
+                NativeMemory.InvokeWithCC<void>("c", this.setFlagsFn, down, mask);
+                NativeMemory.InvokeWithCC<void>("c", this.setFlagsFn, up, mask);
                 if (n > 0) {
-                    NativeMemory.InvokeWithCC<void>("c", unicode, down, (long)n, (nint)units);
-                    NativeMemory.InvokeWithCC<void>("c", unicode, up, (long)n, (nint)units);
+                    NativeMemory.InvokeWithCC<void>("c", this.setUnicodeFn, down, (long)n, (nint)units);
+                    NativeMemory.InvokeWithCC<void>("c", this.setUnicodeFn, up, (long)n, (nint)units);
                 }
                 NativeMemory.InvokeWithCC<void>("c", this.postEvent, 0, down);
                 NativeMemory.InvokeWithCC<void>("c", this.postEvent, 0, up);
@@ -432,33 +609,86 @@ public class MouseOutput {
     }
 
     private void Close() {
-        if (this.cg != 0) { Interop.Unload(this.cg); }
-        if (this.cf != 0) { Interop.Unload(this.cf); }
+        if (this.cg != 0) { Interop.Unload(this.cg); this.cg = 0; }
+        if (this.cf != 0) { Interop.Unload(this.cf); this.cf = 0; }
     }
     #elif LINUX && !ANDROID && !OHOS
+    private static MouseOutput? sharedLinux;
+    private string displayEnv = "";
     private nint x11;
     private nint xtst;
     private nint xrandr;
+    private nint xkbLib;
+    private nint xkbToUtf32Fn;
     private nint display;
+    private nint rootWindow;
     private nint xClose;
+    private nint xFlush;
+    private nint getMonitorsFn;
+    private nint freeMonitorsFn;
+    private nint pointerMappingFn;
+    private nint grabServerFn;
+    private nint ungrabServerFn;
     private nint fakeMotion;
     private nint fakeButton;
     private nint fakeKey;
     private nint lookupKeysym;
     private nint keysymModifiers;
+    private nint getStateFn;
     private int keyboardState;
+    private int cachedStrokeState = -1;
+    private int cachedShiftKeycode;
+    private int cachedLevel3Keycode;
+    private Dictionary<int, int>? cachedStrokes;
     private int screen;
     private int left;
     private int top;
     private int width;
     private int height;
+    private int monitorRefreshTicks;
+    private int heldPhysicalButton;
 
-    private bool Open() {
+    private static MouseOutput? EnsureLinux() {
         string? name = Environment.GetEnvironmentVariable("DISPLAY");
         string? wayland = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
         if (sizeof(nint) != 8 || !MouseOutput.LocalDisplay(name)
             || Environment.GetEnvironmentVariable("XDG_SESSION_TYPE") == "wayland"
-            || (wayland != null && wayland!.Length != 0)) { return false; }
+            || (wayland != null && wayland!.Length != 0)) {
+            if (MouseOutput.sharedLinux != null) {
+                MouseOutput.sharedLinux!.Close();
+                MouseOutput.sharedLinux = null;
+            }
+            return null;
+        }
+        if (MouseOutput.sharedLinux != null && MouseOutput.sharedLinux!.displayEnv != name!) {
+            MouseOutput.sharedLinux!.Close();
+            MouseOutput.sharedLinux = null;
+        }
+        if (MouseOutput.sharedLinux == null) {
+            MouseOutput candidate = new MouseOutput();
+            if (!candidate.Open(name!)) {
+                candidate.Close();
+                return null;
+            }
+            MouseOutput.sharedLinux = candidate;
+            return candidate;
+        }
+        MouseOutput inst = MouseOutput.sharedLinux!;
+        if (inst.monitorRefreshTicks >= 32) {
+            if (!inst.FindMonitor(inst.rootWindow, inst.getMonitorsFn, inst.freeMonitorsFn)) {
+                inst.Close();
+                MouseOutput.sharedLinux = null;
+                return null;
+            }
+            inst.monitorRefreshTicks = 0;
+        } else {
+            inst.monitorRefreshTicks++;
+        }
+        return inst;
+    }
+
+    private bool Open(string name) {
+        this.displayEnv = name;
         this.x11 = Interop.Load("libX11.so.6");
         this.xtst = Interop.Load("libXtst.so.6");
         this.xrandr = Interop.Load("libXrandr.so.2");
@@ -468,15 +698,27 @@ public class MouseOutput {
         nint defaultRoot = Interop.Symbol(this.x11, "XDefaultRootWindow");
         nint queryTest = Interop.Symbol(this.xtst, "XTestQueryExtension");
         nint queryRandr = Interop.Symbol(this.xrandr, "XRRQueryVersion");
-        nint getMonitors = Interop.Symbol(this.xrandr, "XRRGetMonitors");
-        nint freeMonitors = Interop.Symbol(this.xrandr, "XRRFreeMonitors");
+        this.getMonitorsFn = Interop.Symbol(this.xrandr, "XRRGetMonitors");
+        this.freeMonitorsFn = Interop.Symbol(this.xrandr, "XRRFreeMonitors");
         this.xClose = Interop.Symbol(this.x11, "XCloseDisplay");
+        this.xFlush = Interop.Symbol(this.x11, "XFlush");
+        this.pointerMappingFn = Interop.Symbol(this.x11, "XGetPointerMapping");
+        this.grabServerFn = Interop.Symbol(this.x11, "XGrabServer");
+        this.ungrabServerFn = Interop.Symbol(this.x11, "XUngrabServer");
         this.fakeMotion = Interop.Symbol(this.xtst, "XTestFakeMotionEvent");
         this.fakeButton = Interop.Symbol(this.xtst, "XTestFakeButtonEvent");
+        this.fakeKey = Interop.Symbol(this.xtst, "XTestFakeKeyEvent");
+        this.lookupKeysym = Interop.Symbol(this.x11, "XkbLookupKeySym");
+        this.keysymModifiers = Interop.Symbol(this.x11, "XkbKeysymToModifiers");
+        this.getStateFn = Interop.Symbol(this.x11, "XkbGetState");
         if (open == 0 || defaultScreen == 0 || defaultRoot == 0 || queryTest == 0 || queryRandr == 0
-            || getMonitors == 0 || freeMonitors == 0 || this.xClose == 0
+            || this.getMonitorsFn == 0 || this.freeMonitorsFn == 0 || this.xClose == 0 || this.xFlush == 0
             || this.fakeMotion == 0 || this.fakeButton == 0) { return false; }
-        this.display = NativeMemory.InvokeWithCC<nint>("c", open, name!);
+        this.xkbLib = Interop.Load("libxkbcommon.so.0");
+        if (this.xkbLib != 0) {
+            this.xkbToUtf32Fn = Interop.Symbol(this.xkbLib, "xkb_keysym_to_utf32");
+        }
+        this.display = NativeMemory.InvokeWithCC<nint>("c", open, name);
         if (this.display == 0) { return false; }
         byte[] version = new byte[16];
         nint p = (nint)version;
@@ -485,8 +727,14 @@ public class MouseOutput {
         Span<int> result = new Span<int>(p, 2);
         if (result[0] < 1 || (result[0] == 1 && result[1] < 5)) { return false; }
         this.screen = NativeMemory.InvokeWithCC<int>("c", defaultScreen, this.display);
-        nint root = NativeMemory.InvokeWithCC<nint>("c", defaultRoot, this.display);
-        return this.FindMonitor(root, getMonitors, freeMonitors);
+        this.rootWindow = NativeMemory.InvokeWithCC<nint>("c", defaultRoot, this.display);
+        return this.FindMonitor(this.rootWindow, this.getMonitorsFn, this.freeMonitorsFn);
+    }
+
+    private void FlushX11() {
+        if (this.display != 0 && this.xFlush != 0) {
+            NativeMemory.InvokeWithCC<int>("c", this.xFlush, this.display);
+        }
     }
 
     private static bool LocalDisplay(string? name) {
@@ -523,8 +771,50 @@ public class MouseOutput {
         }
     }
 
+    private void ReleaseHeldLinux() {
+        int btn = this.heldPhysicalButton != 0 ? this.heldPhysicalButton : this.FindButton(1);
+        this.heldPhysicalButton = 0;
+        if (btn != 0) {
+            this.ReleasePress(this.fakeButton, btn);
+            this.FlushX11();
+        }
+    }
+
     private bool PointerNative(MouseAction action, int x, int y, int value, int endY) {
-        if (action == MouseAction.Move) { return this.MoveNative(x, y); }
+        if (action == MouseAction.Move || action == MouseAction.DragMove) {
+            bool moved = this.MoveNative(x, y);
+            this.FlushX11();
+            return moved;
+        }
+        if (action == MouseAction.Press) {
+            if (MouseOutput.leftHeld) {
+                MouseOutput.leftHeld = false;
+                this.ReleaseHeldLinux();
+            }
+            int btn = this.FindButton(1);
+            if (btn == 0 || !this.MoveNative(x, y) || !this.FakePress(this.fakeButton, btn, true)) {
+                this.FlushX11();
+                return false;
+            }
+            MouseOutput.leftHeld = true;
+            this.heldPhysicalButton = btn;
+            this.FlushX11();
+            return true;
+        }
+        if (action == MouseAction.Release) {
+            MouseOutput.leftHeld = false;
+            int btn = this.heldPhysicalButton != 0 ? this.heldPhysicalButton : this.FindButton(1);
+            this.heldPhysicalButton = 0;
+            if (btn == 0) { return false; }
+            bool moved = this.MoveNative(x, y);
+            bool released = this.ReleasePress(this.fakeButton, btn);
+            this.FlushX11();
+            return moved && released;
+        }
+        if (action != MouseAction.Scroll && MouseOutput.leftHeld) {
+            MouseOutput.leftHeld = false;
+            this.ReleaseHeldLinux();
+        }
         int button = 1;
         int count = 1;
         if (action == MouseAction.Scroll) {
@@ -537,19 +827,23 @@ public class MouseOutput {
         }
         int physicalButton = this.FindButton(button);
         if (physicalButton == 0) { return false; }
-        if (action == MouseAction.Drag) { return this.DragNative(physicalButton, x, y, value, endY); }
-        if (!this.MoveNative(x, y)) { return false; }
-        for (int i = 0; i < count; i++) {
-            if (!this.ButtonStroke(physicalButton, false, 0, 0)) { return false; }
+        if (action == MouseAction.Drag) {
+            bool dragged = this.DragNative(physicalButton, x, y, value, endY);
+            this.FlushX11();
+            return dragged;
         }
+        if (!this.MoveNative(x, y)) { this.FlushX11(); return false; }
+        for (int i = 0; i < count; i++) {
+            if (!this.ButtonStroke(physicalButton, false, 0, 0)) { this.FlushX11(); return false; }
+        }
+        this.FlushX11();
         return true;
     }
 
     private int FindButton(int logicalButton) {
-        nint pointerMapping = Interop.Symbol(this.x11, "XGetPointerMapping");
-        if (pointerMapping == 0) { return 0; }
+        if (this.pointerMappingFn == 0) { return 0; }
         byte[] buttons = new byte[256];
-        int count = NativeMemory.InvokeWithCC<int>("c", pointerMapping, this.display, (nint)buttons, buttons.Length);
+        int count = NativeMemory.InvokeWithCC<int>("c", this.pointerMappingFn, this.display, (nint)buttons, buttons.Length);
         // X.Org passes the XTEST physical button number through the server's pointer mapping.
         for (int i = 0; i < count && i < buttons.Length; i++) {
             if (buttons[i] == logicalButton) { return i + 1; }
@@ -566,15 +860,13 @@ public class MouseOutput {
     }
 
     private bool DragNative(int button, int x, int y, int endX, int endY) {
-        nint grab = Interop.Symbol(this.x11, "XGrabServer");
-        nint ungrab = Interop.Symbol(this.x11, "XUngrabServer");
-        if (grab == 0 || ungrab == 0) { return false; }
+        if (this.grabServerFn == 0 || this.ungrabServerFn == 0) { return false; }
         // Queue the grab, drag and ungrab on one connection without round trips during the grab.
-        NativeMemory.InvokeWithCC<int>("c", grab, this.display);
+        NativeMemory.InvokeWithCC<int>("c", this.grabServerFn, this.display);
         try {
             return this.MoveNative(x, y) && this.ButtonStroke(button, true, endX, endY);
         } finally {
-            NativeMemory.InvokeWithCC<int>("c", ungrab, this.display);
+            NativeMemory.InvokeWithCC<int>("c", this.ungrabServerFn, this.display);
         }
     }
 
@@ -599,13 +891,9 @@ public class MouseOutput {
     }
 
     private bool OpenKeyboard() {
-        this.fakeKey = Interop.Symbol(this.xtst, "XTestFakeKeyEvent");
-        this.lookupKeysym = Interop.Symbol(this.x11, "XkbLookupKeySym");
-        this.keysymModifiers = Interop.Symbol(this.x11, "XkbKeysymToModifiers");
-        nint getState = Interop.Symbol(this.x11, "XkbGetState");
-        if (this.fakeKey == 0 || this.lookupKeysym == 0 || this.keysymModifiers == 0 || getState == 0) { return false; }
+        if (this.fakeKey == 0 || this.lookupKeysym == 0 || this.keysymModifiers == 0 || this.getStateFn == 0) { return false; }
         byte[] state = new byte[18]; // XkbStateRec
-        if (NativeMemory.InvokeWithCC<int>("c", getState, this.display, 0x0100U, (nint)state) != 0) { return false; }
+        if (NativeMemory.InvokeWithCC<int>("c", this.getStateFn, this.display, 0x0100U, (nint)state) != 0) { return false; }
         // Preserve held or latched modifiers and allow ordinary Caps/Num/Scroll locks.
         int locks = 2 | this.ModifierMask(0xFF7F) | this.ModifierMask(0xFF14);
         if (state[7] != 0 || state[8] != 0 || (state[9] & ~(locks & ~5)) != 0) { return false; }
@@ -654,14 +942,23 @@ public class MouseOutput {
     private bool KeyNative(int key) {
         byte[] result = new byte[16]; // KeySym followed by unsigned modifier mask
         nint scratch = (nint)result;
+        bool ok = false;
         if (key < MouseOutput.CtrlOffset) {
             int navigation = this.FindKeysym(MouseOutput.NavigationKeysym(key), 0, scratch);
-            return navigation != 0 && this.KeyStroke(navigation, 0, 0);
+            ok = navigation != 0 && this.KeyStroke(navigation, 0, 0);
+        } else if (key < MouseOutput.ShiftOffset) {
+            int letter = key - MouseOutput.CtrlOffset;
+            int ctrl = this.FindModifier(0xFFE3, 0xFFE4, 4, scratch); // Control_L/R, ControlMask
+            int code = this.FindKeysym(letter + 32, letter, scratch);
+            ok = ctrl != 0 && code != 0 && this.KeyStroke(code, ctrl, 0);
+        } else {
+            int nav = key - MouseOutput.ShiftOffset;
+            int shift = this.FindModifier(0xFFE1, 0xFFE2, 1, scratch); // Shift_L/R, ShiftMask
+            int navCode = this.FindKeysym(MouseOutput.NavigationKeysym(nav), 0, scratch);
+            ok = shift != 0 && navCode != 0 && this.KeyStroke(navCode, shift, 0);
         }
-        int letter = key - MouseOutput.CtrlOffset;
-        int ctrl = this.FindModifier(0xFFE3, 0xFFE4, 4, scratch); // Control_L/R, ControlMask
-        int code = this.FindKeysym(letter + 32, letter, scratch);
-        return ctrl != 0 && code != 0 && this.KeyStroke(code, ctrl, 0);
+        this.FlushX11();
+        return ok;
     }
 
     private bool KeyStroke(int code, int first, int second) {
@@ -694,9 +991,10 @@ public class MouseOutput {
         return (int)NativeMemory.InvokeWithCC<uint>("c", convert, (uint)symbol);
     }
 
-    private bool TypeNative(int[] points, int count) {
-        byte[] result = new byte[16];
-        nint scratch = (nint)result;
+    private Dictionary<int, int> EnsureStrokeMap(nint scratch) {
+        if (this.cachedStrokes != null && this.cachedStrokeState == this.keyboardState) {
+            return this.cachedStrokes!;
+        }
         int shift = this.FindModifier(0xFFE1, 0xFFE2, 1, scratch); // Shift_L/R, ShiftMask
         int levelMask = this.ModifierMask(0xFE03); // ISO_Level3_Shift (AltGr)
         int level3 = 0;
@@ -704,44 +1002,56 @@ public class MouseOutput {
             && (this.keyboardState & levelMask) == 0) {
             level3 = this.FindKeysym(0xFE03, 0, scratch);
         }
-        Dictionary<int, int> strokes = new Dictionary<int, int>();
-        nint xkbcommon = Interop.Load("libxkbcommon.so.0");
-        try {
-            // The library covers legacy keysyms in addition to Latin-1 and direct Unicode keysyms.
-            nint convert = xkbcommon == 0 ? (nint)0 : Interop.Symbol(xkbcommon, "xkb_keysym_to_utf32");
-            for (int modifiers = 0; modifiers < 4; modifiers++) {
-                bool shifted = (modifiers & 1) != 0;
-                bool third = (modifiers & 2) != 0;
-                if ((shifted && shift == 0) || (third && level3 == 0)) { continue; }
-                int mask = (shifted ? 1 : 0) | (third ? levelMask : 0);
-                for (int code = 8; code <= 255; code++) {
-                    int point = MouseOutput.ToCodePoint(this.LookupKeysym(code, mask, scratch), convert);
-                    if (point != 0 && !strokes.ContainsKey(point)) { strokes.Add(point, code | (modifiers << 8)); }
-                }
+        Dictionary<int, int> strokes = new Dictionary<int, int>(256);
+        for (int modifiers = 0; modifiers < 4; modifiers++) {
+            bool shifted = (modifiers & 1) != 0;
+            bool third = (modifiers & 2) != 0;
+            if ((shifted && shift == 0) || (third && level3 == 0)) { continue; }
+            int mask = (shifted ? 1 : 0) | (third ? levelMask : 0);
+            for (int code = 8; code <= 255; code++) {
+                int point = MouseOutput.ToCodePoint(this.LookupKeysym(code, mask, scratch), this.xkbToUtf32Fn);
+                if (point != 0 && !strokes.ContainsKey(point)) { strokes.Add(point, code | (modifiers << 8)); }
             }
-        } finally {
-            if (xkbcommon != 0) { Interop.Unload(xkbcommon); }
         }
+        this.cachedShiftKeycode = shift;
+        this.cachedLevel3Keycode = level3;
+        this.cachedStrokeState = this.keyboardState;
+        this.cachedStrokes = strokes;
+        return strokes;
+    }
+
+    private bool TypeNative(int[] points, int count) {
+        byte[] result = new byte[16];
+        nint scratch = (nint)result;
+        Dictionary<int, int> strokes = this.EnsureStrokeMap(scratch);
         int[] sequence = new int[count];
         for (int i = 0; i < count; i++) {
             int stroke = 0;
             if (!strokes.TryGetValue(points[i], out stroke)) { return false; }
             sequence[i] = stroke;
         }
+        int shift = this.cachedShiftKeycode;
+        int level3 = this.cachedLevel3Keycode;
         for (int i = 0; i < count; i++) {
             int stroke = sequence[i];
             if (!this.KeyStroke(stroke & 255, (stroke & 256) != 0 ? shift : 0, (stroke & 512) != 0 ? level3 : 0)) {
+                this.FlushX11();
                 return false;
             }
         }
+        this.FlushX11();
         return true;
     }
 
     private void Close() {
-        if (this.display != 0) { NativeMemory.InvokeWithCC<int>("c", this.xClose, this.display); }
-        if (this.xtst != 0) { Interop.Unload(this.xtst); }
-        if (this.xrandr != 0) { Interop.Unload(this.xrandr); }
-        if (this.x11 != 0) { Interop.Unload(this.x11); }
+        if (this.display != 0 && this.xClose != 0) {
+            NativeMemory.InvokeWithCC<int>("c", this.xClose, this.display);
+            this.display = 0;
+        }
+        if (this.xkbLib != 0) { Interop.Unload(this.xkbLib); this.xkbLib = 0; }
+        if (this.xtst != 0) { Interop.Unload(this.xtst); this.xtst = 0; }
+        if (this.xrandr != 0) { Interop.Unload(this.xrandr); this.xrandr = 0; }
+        if (this.x11 != 0) { Interop.Unload(this.x11); this.x11 = 0; }
     }
     #endif
 
@@ -750,17 +1060,40 @@ public class MouseOutput {
     }
 }
 
-// Physical codes for the standard macOS editing commands. Ctrl+Y means Redo.
+// Physical codes for the standard macOS editing and navigation commands. Ctrl+Y means Redo.
 public class MacKeyMap {
-    public static long Flags(int key) { return key == 345 ? 0x120000L : (key >= 256 ? 0x100000L : 0L); }
+    public static long Flags(int key) {
+        if (key == 345) { return 0x120000L; }
+        if (key >= MouseOutput.ShiftOffset) { return 0x020000L; }
+        if (key >= MouseOutput.CtrlOffset) { return 0x100000L; }
+        return 0L;
+    }
+
     public static int VirtualKey(int key) {
-        if (key == 321) { return 0; }
-        if (key == 323) { return 8; }
-        if (key == 342) { return 9; }
-        if (key == 344) { return 7; }
-        if (key == 346 || key == 345) { return 6; }
-        if (key == 339) { return 1; }
-        if (key == 326) { return 3; }
+        if (key >= MouseOutput.ShiftOffset) {
+            int nav = key - MouseOutput.ShiftOffset;
+            if (nav == 9 || (nav >= 35 && nav <= 40)) {
+                return MacKeyMap.VirtualKey(nav);
+            }
+            return -1;
+        }
+        if (key == 321) { return 0; }  // A
+        if (key == 339) { return 1; }  // S
+        if (key == 324) { return 2; }  // D
+        if (key == 326) { return 3; }  // F
+        if (key == 328) { return 4; }  // H
+        if (key == 346 || key == 345) { return 6; } // Z / Redo (Cmd+Shift+Z)
+        if (key == 344) { return 7; }  // X
+        if (key == 323) { return 8; }  // C
+        if (key == 342) { return 9; }  // V
+        if (key == 343) { return 13; } // W
+        if (key == 338) { return 15; } // R
+        if (key == 340) { return 17; } // T
+        if (key == 335) { return 31; } // O
+        if (key == 336) { return 35; } // P
+        if (key == 332) { return 37; } // L
+        if (key == 331) { return 40; } // K
+        if (key == 334) { return 45; } // N
         if (key == 8) { return 51; }
         if (key == 9) { return 48; }
         if (key == 13) { return 36; }

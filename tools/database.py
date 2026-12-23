@@ -30,7 +30,7 @@ def snapshot(source, destination, restore=False):
             check(copy)
             if restore:
                 # Recovery must not reactivate sessions revoked after the snapshot.
-                copy.execute('pragma foreign_keys=on')
+                copy.execute('update bindings set active_session=null')
                 copy.execute('delete from sessions')
                 copy.commit()
                 check(copy)

@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 import ipaddress
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -16,11 +17,71 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from loopback import service_address
 
 
+def _der_tlv(tag, body):
+    n = len(body)
+    if n < 128:
+        hdr = bytes([tag, n])
+    elif n < 256:
+        hdr = bytes([tag, 0x81, n])
+    else:
+        hdr = bytes([tag, 0x82, (n >> 8) & 0xFF, n & 0xFF])
+    return hdr + body
+
+
+def _asn1_time(dt):
+    y = dt.year
+    if 1950 <= y <= 2049:
+        return _der_tlv(0x17, dt.strftime('%y%m%d%H%M%SZ').encode('ascii'))
+    return _der_tlv(0x18, dt.strftime('%Y%m%d%H%M%SZ').encode('ascii'))
+
+
+def _openssl_manual_certificate(folder, expired, ip_cert):
+    key_path = folder / 'privkey.pem'
+    ec_raw = subprocess.check_output(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout'],
+                                     stderr=subprocess.DEVNULL)
+    subprocess.run(['openssl', 'pkcs8', '-topk8', '-nocrypt', '-out', str(key_path)],
+                   input=ec_raw, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    spki_der = subprocess.check_output(['openssl', 'pkey', '-in', str(key_path), '-pubout', '-outform', 'DER'],
+                                       stderr=subprocess.DEVNULL)
+    (folder / 'pin').write_bytes(b64encode(sha256(spki_der).digest()))
+
+    now = datetime.now(timezone.utc)
+    if expired:
+        now -= timedelta(days=2)
+    not_before = now - timedelta(hours=1)
+    not_after = now + timedelta(days=1)
+
+    serial_raw = bytearray(os.urandom(16))
+    serial_raw[0] = (serial_raw[0] & 0x7F) | 0x01
+    ver = bytes([0xA0, 0x03, 0x02, 0x01, 0x02])
+    serial = _der_tlv(0x02, bytes(serial_raw))
+    sig_alg = bytes([0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])
+    cn_atv = _der_tlv(0x30, bytes([0x06, 0x03, 0x55, 0x04, 0x03]) + _der_tlv(0x0C, b'localhost'))
+    name = _der_tlv(0x30, _der_tlv(0x31, cn_atv))
+    validity = _der_tlv(0x30, _asn1_time(not_before) + _asn1_time(not_after))
+    san_entry = _der_tlv(0x87, socket.inet_aton('127.0.0.1')) if ip_cert else _der_tlv(0x82, b'localhost')
+    san_ext = _der_tlv(0x30, bytes([0x06, 0x03, 0x55, 0x1D, 0x11]) + _der_tlv(0x04, _der_tlv(0x30, san_entry)))
+    exts = _der_tlv(0xA3, _der_tlv(0x30, san_ext))
+    tbs = _der_tlv(0x30, ver + serial + sig_alg + name + validity + name + spki_der + exts)
+
+    sig = subprocess.check_output(['openssl', 'dgst', '-sha256', '-sign', str(key_path)],
+                                  input=tbs, stderr=subprocess.DEVNULL)
+    cert_der = _der_tlv(0x30, tbs + sig_alg + _der_tlv(0x03, b'\x00' + sig))
+    b64 = b64encode(cert_der).decode('ascii')
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    pem = '-----BEGIN CERTIFICATE-----\n' + '\n'.join(lines) + '\n-----END CERTIFICATE-----\n'
+    (folder / 'fullchain.pem').write_text(pem, encoding='ascii')
+
+
 def manual_certificate(folder, expired, ip_cert):
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization as ser
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.x509.oid import NameOID
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization as ser
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+    except ImportError:
+        _openssl_manual_certificate(folder, expired, ip_cert)
+        return
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'localhost')])
     now = datetime.now(timezone.utc)

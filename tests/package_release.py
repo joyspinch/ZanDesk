@@ -70,30 +70,30 @@ class OfflineTests(unittest.TestCase):
         common = {'VERSION': b'1.0.1\n', 'README.md': b'readme'}
         self.source = {**common, 'config/app.json': b'{"host":"127.0.0.1","port":7000}',
                        'config/server.json': b'{"host":"0.0.0.0","port":7000,"tlsIP":"127.0.0.1"}',
-                       'zan-sdk.lock.json': bundle.encode(sdk), 'platforms.lock.json': b'{}',
-                       '.go-version': b'1.25.1', 'accounts/go.sum': b'fixture v1 h1:abc\n'}
+                       'zan-sdk.lock.json': bundle.encode(sdk), 'platforms.lock.json': b'{}'}
         source = patch.object(bundle, 'source_files', return_value=self.source)
         source.start()
         self.addCleanup(source.stop)
         notice = b'example'
         info = dict(revision=REV, noticesSHA256=bundle.digest(notice))
+        sdk_sha = bundle.digest(bundle.encode(sdk))
         self.clients = {'ZanDesk.exe': WINDOWS + ASSETS, 'ZanDesk': LINUX + ASSETS,
                         **dict(platform_files()), 'platforms.lock.json': b'{}', 'zan-runtime.sha256': b'runtime',
                         bundle.DEPS: bundle.encode(dict(info, sdk=sdk, availablePackages=['test'])),
                         bundle.NOTICES: notice}
         write_inputs(self.inputs, self.clients)
-        client = dict(revision=REV, result='passed', target='all', sdkSHA256=bundle.digest(bundle.encode(sdk)))
+        client = dict(revision=REV, result='passed', target='all', sdkSHA256=sdk_sha)
         (self.matrix / 'client/status.json').write_bytes(bundle.encode(client))
         servers = {}
         for target, name in [('linux', 'ZanDeskServer'), ('windows', 'ZanDeskServer.exe')]:
-            deps = dict(info, version=VERSION, target=target + '/amd64', go='go1.25.1',
-                        modules=[dict(path='fixture', version='v1', sum='h1:abc')])
+            deps = dict(info, version=VERSION, target=target + '/amd64', sdk=sdk,
+                        availablePackages=['test'])
             servers[f'ZanDeskServer-{VERSION}-{REV[:12]}-{target}-amd64.zip'] = bundle.archive(
                 {**common, name: WINDOWS if target == 'windows' else LINUX,
                  bundle.DEPS: bundle.encode(deps), bundle.NOTICES: notice,
                  'config/app.json': self.source['config/server.json']}, {name})
         write_inputs(self.matrix / 'server/packages', servers)
-        report = dict(revision=REV, result='passed', targets=['windows', 'linux'], go='go1.25.1')
+        report = dict(revision=REV, result='passed', targets=['windows', 'linux'], sdkSHA256=sdk_sha)
         (self.matrix / 'server/status.json').write_bytes(bundle.encode(report))
 
     def test_repeatable_and_offline_restore(self):
@@ -135,11 +135,21 @@ class OfflineTests(unittest.TestCase):
         for name in bundle.android_client.PROJECT:
             self.source.setdefault(name, b'fixture')
         sdk = dict(version='test', sourceRevision='f' * 40)
+        sdk_sha = bundle.digest(bundle.encode(sdk))
         self.source['zan-sdk.lock.json'] = bundle.encode(sdk)
         self.clients[bundle.DEPS] = bundle.encode(dict(json.loads(self.clients[bundle.DEPS]), sdk=sdk))
         write_inputs(self.inputs, self.clients)
+        servers = {}
+        for target, name in [('linux', 'ZanDeskServer'), ('windows', 'ZanDeskServer.exe')]:
+            zip_name = f'ZanDeskServer-{VERSION}-{REV[:12]}-{target}-amd64.zip'
+            inner = unpack((self.matrix / 'server/packages' / zip_name).read_bytes())
+            inner[bundle.DEPS] = bundle.encode(dict(json.loads(inner[bundle.DEPS]), sdk=sdk))
+            servers[zip_name] = bundle.archive(inner, {name})
+        write_inputs(self.matrix / 'server/packages', servers)
+        srv_status_path = self.matrix / 'server/status.json'
+        srv_status_path.write_bytes(bundle.encode(dict(json.loads(srv_status_path.read_bytes()), sdkSHA256=sdk_sha)))
         path = self.matrix / 'client/status.json'
-        status = dict(json.loads(path.read_bytes()), sdkSHA256=bundle.digest(bundle.encode(sdk)))
+        status = dict(json.loads(path.read_bytes()), sdkSHA256=sdk_sha)
         path.write_bytes(bundle.encode(status))
         with self.assertRaisesRegex(ValueError, 'Android build inputs'):
             bundle.assemble(self.matrix)
@@ -172,9 +182,9 @@ class OfflineTests(unittest.TestCase):
             bundle.assemble(self.matrix)
 
     def test_metadata_and_config(self):
-        path = self.matrix / 'client/status.json'
+        path = self.matrix / 'server/status.json'
         status = json.loads(path.read_bytes())
-        path.write_bytes(bundle.encode(dict(status, go='go1.26.8')))
+        path.write_bytes(bundle.encode(dict(status, sdkSHA256='0' * 64)))
         with self.assertRaisesRegex(ValueError, 'toolchain'):
             bundle.assemble(self.matrix)
         path.write_bytes(bundle.encode(status))

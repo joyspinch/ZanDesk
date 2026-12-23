@@ -1,0 +1,534 @@
+// Migrated from accounts/server.go (HTTPS /v1/* account, device history & presence API).
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Zan.Json;
+using Zan.Security.Cryptography;
+
+public class AccountReply {
+    public int status;
+    public bool retryAfter60;
+    public string jsonBody = "";
+}
+
+[ThreadSafe]
+public class AccountApi {
+    public const int MaxBodyBytes = 98304; // 96 << 10
+    public const int MaxRateBuckets = 20000;
+    public const int MaxAuthWorkers = 2;
+
+    private AccountStore? db;
+    private object rateLock = new object();
+    private long currentMinute;
+    private Dictionary<string, int> rateCounts = new Dictionary<string, int>();
+
+    private object workerLock = new object();
+    private int activeAuthWorkers;
+
+    public AccountApi(AccountStore? store) {
+        db = store;
+    }
+
+    public static string ExtractIp(string remoteAddr) {
+        if (remoteAddr == null || remoteAddr == "") { return ""; }
+        if ((remoteAddr[0] & 255) == '[') {
+            int close = remoteAddr.IndexOf("]");
+            if (close > 1) { return remoteAddr.Substring(1, close - 1); }
+        }
+        int lastColon = remoteAddr.LastIndexOf(":");
+        int firstColon = remoteAddr.IndexOf(":");
+        if (lastColon > 0 && lastColon == firstColon) {
+            return remoteAddr.Substring(0, lastColon);
+        }
+        return remoteAddr;
+    }
+
+    public bool TakeBudget(string key, int limit) {
+        long minute = (DateTime.GetCurrentUnixMilliseconds() / 1000L) / 60L;
+        lock (rateLock) {
+            if (currentMinute != minute) {
+                currentMinute = minute;
+                rateCounts = new Dictionary<string, int>();
+            }
+            int existing = 0;
+            bool hasKey = rateCounts.TryGetValue(key, out existing);
+            if (!hasKey && rateCounts.Count >= AccountApi.MaxRateBuckets) {
+                return false;
+            }
+            if (existing >= limit) {
+                return false;
+            }
+            rateCounts[key] = existing + 1;
+            return true;
+        }
+    }
+
+    public bool Allowed(string remoteAddr, bool auth) {
+        string ip = AccountApi.ExtractIp(remoteAddr);
+        if (auth) {
+            return this.TakeBudget("auth/" + ip, 12);
+        }
+        return this.TakeBudget("sync/" + ip, 120);
+    }
+
+    public bool AllowPresence(string remoteAddr) {
+        string ip = AccountApi.ExtractIp(remoteAddr);
+        return this.TakeBudget("presence/" + ip, 1200);
+    }
+
+    private bool TryEnterAuthWorker() {
+        lock (workerLock) {
+            if (activeAuthWorkers >= AccountApi.MaxAuthWorkers) {
+                return false;
+            }
+            activeAuthWorkers++;
+            return true;
+        }
+    }
+
+    private void LeaveAuthWorker() {
+        lock (workerLock) {
+            if (activeAuthWorkers > 0) {
+                activeAuthWorkers--;
+            }
+        }
+    }
+
+    public static byte[] Fingerprint(string token) {
+        byte[] bytes = Encoding.GetBytes(token);
+        return Sha256.Hash(bytes, bytes.Length);
+    }
+
+    public static bool IsValidName(string name) {
+        if (name == null || name.Length < 3 || name.Length > 32) { return false; }
+        for (int i = 0; i < name.Length; i++) {
+            int c = name[i] & 255;
+            bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+            if (!ok) { return false; }
+        }
+        return true;
+    }
+
+    public static bool IsExactAsciiDigits(string text, int expectedLen) {
+        if (text == null || text.Length != expectedLen) { return false; }
+        for (int i = 0; i < expectedLen; i++) {
+            int c = text[i] & 255;
+            if (c < '0' || c > '9') { return false; }
+        }
+        return true;
+    }
+
+    // Decodes UTF-8 codepoints, returning codepoint count (or -1 on invalid UTF-8)
+    // and checking for Unicode control characters (U+0000..U+001F, U+007F..U+009F) and non-whitespace content.
+    private static int InspectUtf8(string s, out bool hasControl, out bool hasNonSpace) {
+        hasControl = false;
+        hasNonSpace = false;
+        if (s == null) { return 0; }
+        int len = s.Length;
+        int pos = 0;
+        int runes = 0;
+        while (pos < len) {
+            int b0 = s[pos] & 255;
+            int cp = 0;
+            int step = 1;
+            if (b0 < 0x80) {
+                cp = b0;
+                step = 1;
+            } else if ((b0 & 0xE0) == 0xC0) {
+                if (pos + 1 >= len) { cp = 0xFFFD; step = 1; }
+                else {
+                    int b1 = s[pos + 1] & 255;
+                    if ((b1 & 0xC0) != 0x80 || b0 < 0xC2) { cp = 0xFFFD; step = 1; }
+                    else { cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F); step = 2; }
+                }
+            } else if ((b0 & 0xF0) == 0xE0) {
+                if (pos + 2 >= len) { cp = 0xFFFD; step = 1; }
+                else {
+                    int b1 = s[pos + 1] & 255;
+                    int b2 = s[pos + 2] & 255;
+                    int candidate = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+                    if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || candidate < 0x800 || (candidate >= 0xD800 && candidate <= 0xDFFF)) {
+                        cp = 0xFFFD; step = 1;
+                    } else {
+                        cp = candidate; step = 3;
+                    }
+                }
+            } else if ((b0 & 0xF8) == 0xF0) {
+                if (pos + 3 >= len) { cp = 0xFFFD; step = 1; }
+                else {
+                    int b1 = s[pos + 1] & 255;
+                    int b2 = s[pos + 2] & 255;
+                    int b3 = s[pos + 3] & 255;
+                    int candidate = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+                    if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 || candidate < 0x10000 || candidate > 0x10FFFF) {
+                        cp = 0xFFFD; step = 1;
+                    } else {
+                        cp = candidate; step = 4;
+                    }
+                }
+            } else {
+                cp = 0xFFFD;
+                step = 1;
+            }
+            if (cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)) {
+                hasControl = true;
+            }
+            bool isSpace = cp == 0x20 || (cp >= 0x09 && cp <= 0x0D) || cp == 0x85 || cp == 0xA0
+                || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029
+                || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+            if (!isSpace) {
+                hasNonSpace = true;
+            }
+            runes++;
+            pos += step;
+        }
+        return runes;
+    }
+
+    public static bool IsValidPassword(string password) {
+        if (password == null || password.Length > 256) { return false; }
+        bool hasCtrl = false;
+        bool hasNonSpace = false;
+        int runes = AccountApi.InspectUtf8(password, out hasCtrl, out hasNonSpace);
+        return runes >= 10 && hasNonSpace;
+    }
+
+    public static bool IsValidDevice(string id, string note) {
+        if (!AccountApi.IsExactAsciiDigits(id, 16)) { return false; }
+        if (note == null || note.Length > 120) { return false; }
+        bool hasCtrl = false;
+        bool hasNonSpace = false;
+        AccountApi.InspectUtf8(note, out hasCtrl, out hasNonSpace);
+        return !hasCtrl;
+    }
+
+    private static string ToAsciiLower(string s) {
+        byte[] b = new byte[s.Length];
+        for (int i = 0; i < s.Length; i++) {
+            int c = s[i] & 255;
+            if (c >= 'A' && c <= 'Z') { c += 32; }
+            b[i] = (byte)c;
+        }
+        return Buffer.GetString(b, 0, s.Length);
+    }
+
+    private static bool ConstantTimeEquals(byte[]? a, byte[]? b) {
+        if (a == null || b == null || a!.Length != b!.Length) { return false; }
+        int diff = 0;
+        for (int i = 0; i < a!.Length; i++) {
+            diff |= (a![i] & 255) ^ (b![i] & 255);
+        }
+        return diff == 0;
+    }
+
+    private static int RawKind(JsonDoc doc, int slot) {
+        if (slot < 0 || slot >= doc.slotCount) { return -1; }
+        return (int)(doc.slots[slot].a & 255L);
+    }
+
+    private static bool ReadStrictStringSlot(JsonDoc doc, int valSlot, out string value) {
+        value = "";
+        int rk = AccountApi.RawKind(doc, valSlot);
+        if (rk == 0) { return true; } // null leaves default "" (same as Go *string nil)
+        if (rk != 3) { return false; }
+        value = doc.StrAt(valSlot, "");
+        return true;
+    }
+
+    private static bool ParseStrictOperationBody(string op, string bodyText,
+        out string name, out string password, out string id, out string note, out string proof, out List<DeviceEntry>? devices) {
+        name = "";
+        password = "";
+        id = "";
+        note = "";
+        proof = "";
+        devices = null;
+
+        if (bodyText == null || bodyText.Length == 0 || bodyText.Length > AccountApi.MaxBodyBytes) {
+            return false;
+        }
+        JsonDoc? parsed = null;
+        try {
+            parsed = JsonDoc.Parse(bodyText);
+        } catch (Exception) {
+            return false;
+        }
+        if (parsed == null || AccountApi.RawKind(parsed!, 0) != 5) {
+            return false;
+        }
+        JsonDoc doc = parsed!;
+        int prop = doc.FirstProperty(0);
+        while (prop >= 0) {
+            int valSlot = doc.PropertyValue(prop);
+            if (op == "login" || op == "register") {
+                if (doc.PropertyNameEquals(prop, "name")) {
+                    if (!AccountApi.ReadStrictStringSlot(doc, valSlot, out name)) { return false; }
+                } else if (doc.PropertyNameEquals(prop, "password")) {
+                    if (!AccountApi.ReadStrictStringSlot(doc, valSlot, out password)) { return false; }
+                } else {
+                    return false;
+                }
+            } else if (op == "seen" || op == "edit" || op == "delete" || op == "unbind") {
+                if (doc.PropertyNameEquals(prop, "id")) {
+                    if (!AccountApi.ReadStrictStringSlot(doc, valSlot, out id)) { return false; }
+                } else if (doc.PropertyNameEquals(prop, "note")) {
+                    if (!AccountApi.ReadStrictStringSlot(doc, valSlot, out note)) { return false; }
+                } else {
+                    return false;
+                }
+            } else if (op == "bind" || op == "heartbeat") {
+                if (doc.PropertyNameEquals(prop, "id")) {
+                    if (!AccountApi.ReadStrictStringSlot(doc, valSlot, out id)) { return false; }
+                } else if (doc.PropertyNameEquals(prop, "proof")) {
+                    if (!AccountApi.ReadStrictStringSlot(doc, valSlot, out proof)) { return false; }
+                } else {
+                    return false;
+                }
+            } else if (op == "import") {
+                if (!doc.PropertyNameEquals(prop, "devices")) { return false; }
+                int rk = AccountApi.RawKind(doc, valSlot);
+                if (rk == 0) {
+                    devices = new List<DeviceEntry>();
+                } else if (rk == 4) {
+                    List<DeviceEntry> list = new List<DeviceEntry>();
+                    int count = doc.Count(valSlot);
+                    int child = doc.FirstChild(valSlot);
+                    for (int i = 0; i < count; i++) {
+                        if (AccountApi.RawKind(doc, child) != 5) { return false; }
+                        string itemId = "";
+                        string itemNote = "";
+                        int cProp = doc.FirstProperty(child);
+                        while (cProp >= 0) {
+                            int cVal = doc.PropertyValue(cProp);
+                            if (doc.PropertyNameEquals(cProp, "id")) {
+                                if (!AccountApi.ReadStrictStringSlot(doc, cVal, out itemId)) { return false; }
+                            } else if (doc.PropertyNameEquals(cProp, "note")) {
+                                if (!AccountApi.ReadStrictStringSlot(doc, cVal, out itemNote)) { return false; }
+                            } else {
+                                return false;
+                            }
+                            cProp = doc.NextProperty(cProp);
+                        }
+                        list.Add(new DeviceEntry(itemId, itemNote));
+                        child = doc.NextSibling(child);
+                    }
+                    devices = list;
+                } else {
+                    return false;
+                }
+            } else {
+                // "list", "logout", and any unknown op take &struct{}{}: zero fields allowed!
+                return false;
+            }
+            prop = doc.NextProperty(prop);
+        }
+        return true;
+    }
+
+    private int Authenticate(bool create, string rawName, string password, out long ownerId, out string issuedToken) {
+        ownerId = 0L;
+        issuedToken = "";
+        if (!AccountApi.IsValidName(rawName) || !AccountApi.IsValidPassword(password)) {
+            return 400;
+        }
+        if (db == null) { return 500; }
+        string lowerName = AccountApi.ToAsciiLower(rawName);
+        if (!this.TryEnterAuthWorker()) {
+            return 429;
+        }
+        try {
+            long existingOwner = 0L;
+            byte[]? expectedHash = null;
+            byte[] salt = new byte[16];
+            if (RandomNumberGenerator.Fill(salt, 16) != 16) {
+                return 500;
+            }
+            if (!create) {
+                long foundId = 0L;
+                byte[] storedSalt;
+                byte[] storedHash;
+                bool dbErr = false;
+                bool found = db!.TryGetCredentials(lowerName, out foundId, out storedSalt, out storedHash, out dbErr);
+                if (dbErr) { return 500; }
+                if (found) {
+                    existingOwner = foundId;
+                    salt = storedSalt;
+                    expectedHash = storedHash;
+                }
+            }
+
+            // argon2id_v1: 64 MiB (65536 KiB), 3 passes, 2 lanes, 32-byte tag.
+            byte[] pwdBytes = Encoding.GetBytes(password);
+            byte[] derived = Argon2Id.DeriveKey(pwdBytes, salt, 3, 65536, 2, 32);
+            NativeMemory.Fill((nint)pwdBytes, 0, pwdBytes.Length);
+
+            if (!create && !AccountApi.ConstantTimeEquals(expectedHash, derived)) {
+                return 401;
+            }
+
+            byte[] secret = new byte[32];
+            if (RandomNumberGenerator.Fill(secret, 32) != 32) {
+                return 500;
+            }
+            string token = Convert.ToHexString(secret, 0, 32).ToLower();
+            NativeMemory.Fill((nint)secret, 0, 32);
+
+            bool dup = false;
+            bool issueErr = false;
+            long uid = db!.IssueSession(lowerName, existingOwner, salt, derived, AccountApi.Fingerprint(token), out dup, out issueErr);
+            if (dup) { return 409; }
+            if (issueErr || uid <= 0L) { return 500; }
+            ownerId = uid;
+            issuedToken = token;
+            return 200;
+        } finally {
+            this.LeaveAuthWorker();
+        }
+    }
+
+    private static string EncodeResponseJson(string token, List<DeviceSnapshot> list) {
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject();
+        if (token != "") {
+            w.WriteProperty("token", token);
+        }
+        w.WritePropertyName("devices");
+        w.WriteStartArray();
+        for (int i = 0; i < list.Count; i++) {
+            DeviceSnapshot s = list[i];
+            w.WriteStartObject()
+                .WriteProperty("id", s.id)
+                .WriteProperty("note", s.note);
+            if (s.presence != "") {
+                w.WriteProperty("presence", s.presence);
+            }
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+        return w.ToJson() + "\n";
+    }
+
+    public AccountReply Handle(bool isTls, string remoteAddr, string method, string rawTarget, string authHeader, string bodyText) {
+        AccountReply reply = new AccountReply();
+        if (!isTls || method != "POST" || rawTarget == null || rawTarget.IndexOf("?") >= 0 || !rawTarget.StartsWith("/v1/")) {
+            reply.status = 404;
+            return reply;
+        }
+        string op = rawTarget.Substring(4);
+        bool isAuth = op == "register" || op == "login";
+        if ((op == "heartbeat" && !this.AllowPresence(remoteAddr))
+            || (op != "heartbeat" && !this.Allowed(remoteAddr, isAuth))) {
+            reply.status = 429;
+            reply.retryAfter60 = true;
+            return reply;
+        }
+
+        string name = "";
+        string password = "";
+        string id = "";
+        string note = "";
+        string proof = "";
+        List<DeviceEntry>? imported = null;
+        if (!AccountApi.ParseStrictOperationBody(op, bodyText, out name, out password, out id, out note, out proof, out imported)) {
+            reply.status = 400;
+            return reply;
+        }
+
+        long owner = 0L;
+        string outToken = "";
+        byte[]? sessionDigest = null;
+        byte[]? proofDigest = null;
+
+        if (isAuth) {
+            int authStatus = this.Authenticate(op == "register", name, password, out owner, out outToken);
+            if (authStatus != 200) {
+                reply.status = authStatus;
+                return reply;
+            }
+        } else {
+            if (authHeader == null || !authHeader.StartsWith("Bearer ")) {
+                reply.status = 401;
+                return reply;
+            }
+            string bearer = authHeader.Substring(7);
+            if (bearer.Length != 64) {
+                reply.status = 401;
+                return reply;
+            }
+            if (db == null) {
+                reply.status = 500;
+                return reply;
+            }
+            sessionDigest = AccountApi.Fingerprint(bearer);
+            bool notFound = false;
+            bool dbErr = false;
+            owner = db!.ResolveOrLogoutSession(sessionDigest!, op == "logout", out notFound, out dbErr);
+            if (notFound) {
+                reply.status = 401;
+                return reply;
+            }
+            if (dbErr) {
+                reply.status = 500;
+                return reply;
+            }
+            if (op == "heartbeat") {
+                string beatKey = "beat/" + Convert.ToHexString(sessionDigest!, 0, sessionDigest!.Length);
+                if (!this.TakeBudget(beatKey, 6)) {
+                    reply.status = 429;
+                    reply.retryAfter60 = true;
+                    return reply;
+                }
+            }
+
+            if (op == "logout") {
+                reply.status = 204;
+                return reply;
+            } else if (op == "list") {
+                // Ready for snapshot.
+            } else if (op == "bind" || op == "heartbeat") {
+                if (!AccountApi.IsExactAsciiDigits(id, 16) || !AccountApi.IsExactAsciiDigits(proof, 64)) {
+                    reply.status = 400;
+                    return reply;
+                }
+                proofDigest = AccountApi.Fingerprint(proof);
+            } else if (op == "seen" || op == "edit" || op == "delete" || op == "unbind") {
+                if (!AccountApi.IsValidDevice(id, note)) {
+                    reply.status = 400;
+                    return reply;
+                }
+            } else if (op == "import") {
+                if (imported != null) {
+                    if (imported!.Count > AccountStore.HistoryLimit) {
+                        reply.status = 400;
+                        return reply;
+                    }
+                    for (int i = 0; i < imported!.Count; i++) {
+                        DeviceEntry d = imported![i];
+                        if (!AccountApi.IsValidDevice(d.id, d.note)) {
+                            reply.status = 400;
+                            return reply;
+                        }
+                    }
+                }
+            } else {
+                reply.status = 404;
+                return reply;
+            }
+        }
+
+        if (db == null) {
+            reply.status = 500;
+            return reply;
+        }
+        int errStatus = 0;
+        List<DeviceSnapshot>? snapshots = db!.MutateAndSnapshot(owner, op, id, note, proofDigest, sessionDigest, imported, out errStatus);
+        if (errStatus != 0 || snapshots == null) {
+            reply.status = errStatus != 0 ? errStatus : 500;
+            return reply;
+        }
+        reply.status = 200;
+        reply.jsonBody = AccountApi.EncodeResponseJson(outToken, snapshots!);
+        return reply;
+    }
+}

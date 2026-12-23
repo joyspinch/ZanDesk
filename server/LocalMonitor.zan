@@ -1,0 +1,311 @@
+// Migrated from accounts/monitor.go (serviceStats & loopback HTTP monitor).
+using System;
+using System.Collections.Generic;
+using System.Text;
+using System.Threading;
+using Zan.Json;
+using Zan.Net.Sockets;
+
+[ThreadSafe]
+public class ServerStats {
+    private object syncLock = new object();
+    private long startedMs;
+    private int capacity;
+    private int rateLimit;
+    private bool relayEnabled;
+    private AccountStore? db;
+
+    private long allocatedRooms;
+    private long registrations;
+    private long pairings;
+    private long rateDrops;
+    private long fullDrops;
+    private long relayBytes;
+    private long relayPackets;
+    private long accountRequests;
+    private long throttled;
+    private long serverErrors;
+    private int activeWorkers = 1;
+
+    public ServerStats(int roomCapacity, int rpsLimit, bool relayOn) {
+        startedMs = Stopwatch.GetMilliseconds();
+        capacity = roomCapacity;
+        rateLimit = rpsLimit;
+        relayEnabled = relayOn;
+    }
+
+    public void AttachStore(AccountStore? store) {
+        lock (syncLock) { db = store; }
+    }
+
+    public void SetAllocatedRooms(long count) { lock (syncLock) { allocatedRooms = count; } }
+    public void IncRegistrations() { lock (syncLock) { registrations++; } }
+    public void IncPairings() { lock (syncLock) { pairings++; } }
+    public void IncRateDrops() { lock (syncLock) { rateDrops++; } }
+    public void IncFullDrops() { lock (syncLock) { fullDrops++; } }
+    public void AddRelayForwarded(int sentBytes) {
+        lock (syncLock) {
+            relayBytes += (long)sentBytes;
+            relayPackets++;
+        }
+    }
+    public void ObserveAccountStatus(int statusCode) {
+        lock (syncLock) {
+            accountRequests++;
+            if (statusCode == 429) { throttled++; }
+            if (statusCode >= 500) { serverErrors++; }
+        }
+    }
+    public void AdjustWorkers(int delta) {
+        lock (syncLock) {
+            activeWorkers += delta;
+            if (activeWorkers < 1) { activeWorkers = 1; }
+        }
+    }
+
+    public bool IsHealthy() {
+        AccountStore? store = null;
+        lock (syncLock) { store = db; }
+        if (store == null) { return true; }
+        return store!.CheckHealthy();
+    }
+
+    public string RenderMetricsJson(out bool healthy) {
+        healthy = this.IsHealthy();
+        long uptimeSec = (Stopwatch.GetMilliseconds() - startedMs) / 1000L;
+        if (uptimeSec < 0L) { uptimeSec = 0L; }
+
+        bool hasAccount = false;
+        long rooms = 0L;
+        long regs = 0L;
+        long pairs = 0L;
+        long rDrops = 0L;
+        long fDrops = 0L;
+        long rBytes = 0L;
+        long rPkts = 0L;
+        long accReqs = 0L;
+        long lim = 0L;
+        long errs = 0L;
+        int workers = 1;
+        lock (syncLock) {
+            hasAccount = db != null;
+            rooms = allocatedRooms;
+            regs = registrations;
+            pairs = pairings;
+            rDrops = rateDrops;
+            fDrops = fullDrops;
+            rBytes = relayBytes;
+            rPkts = relayPackets;
+            accReqs = accountRequests;
+            lim = throttled;
+            errs = serverErrors;
+            workers = activeWorkers;
+        }
+
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject()
+            .WriteProperty("Healthy", healthy)
+            .WriteProperty("UptimeSeconds", uptimeSec)
+            .WriteProperty("AccountService", hasAccount)
+            .WriteProperty("RelayEnabled", relayEnabled)
+            .WriteProperty("RoomSlots", capacity)
+            .WriteProperty("RegistrationLimit", rateLimit)
+            .WriteProperty("AllocatedRooms", rooms)
+            .WriteProperty("DirectoryRequests", regs)
+            .WriteProperty("Pairings", pairs)
+            .WriteProperty("RateDrops", rDrops)
+            .WriteProperty("FullDrops", fDrops)
+            .WriteProperty("RelayBytes", rBytes)
+            .WriteProperty("RelayPackets", rPkts)
+            .WriteProperty("AccountRequests", accReqs)
+            .WriteProperty("Throttled", lim)
+            .WriteProperty("ServerErrors", errs)
+            .WriteProperty("HeapBytes", 0)
+            .WriteProperty("Goroutines", workers)
+            .WriteEndObject();
+        return w.ToJson();
+    }
+
+    public string RenderHtmlOverview() {
+        bool healthy = this.IsHealthy();
+        long uptimeSec = (Stopwatch.GetMilliseconds() - startedMs) / 1000L;
+        if (uptimeSec < 0L) { uptimeSec = 0L; }
+
+        bool hasAccount = false;
+        long rooms = 0L;
+        long regs = 0L;
+        long pairs = 0L;
+        long rDrops = 0L;
+        long fDrops = 0L;
+        long rBytes = 0L;
+        long rPkts = 0L;
+        long accReqs = 0L;
+        long lim = 0L;
+        long errs = 0L;
+        int workers = 1;
+        lock (syncLock) {
+            hasAccount = db != null;
+            rooms = allocatedRooms;
+            regs = registrations;
+            pairs = pairings;
+            rDrops = rateDrops;
+            fDrops = fullDrops;
+            rBytes = relayBytes;
+            rPkts = relayPackets;
+            accReqs = accountRequests;
+            lim = throttled;
+            errs = serverErrors;
+            workers = activeWorkers;
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.Append("<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"refresh\" content=\"10\"><title>ZanDesk · 本机监控</title>\n");
+        sb.Append("<style>body{margin:6vh auto;padding:0 24px;max-width:920px;background:#f5f8fc;color:#1c3045;font:16px/1.6 system-ui}header{color:#13694c;font-weight:600}h1{margin:6px 0}b{font-size:26px;display:block}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px}section{padding:20px;border:1px solid #d9e4ef;border-radius:12px;background:white}p{color:#435d73}strong{color:#ac390d}a{color:#155baa}</style>\n");
+        sb.Append("<header>ZanDesk Server　/　本机监控</header><h1>");
+        sb.Append(healthy ? "服务运行中" : "<strong>账号数据库检查失败</strong>");
+        sb.Append("</h1>\n<p>已运行 ").Append(Convert.ToString(uptimeSec)).Append(" 秒　·　账号同步");
+        sb.Append(hasAccount ? "已启用" : "未启用").Append("　·　中继");
+        sb.Append(relayEnabled ? "已启用" : "未启用").Append("</p>\n<main>");
+        sb.Append("<section>登记表占用<b>").Append(Convert.ToString(rooms)).Append(" / ").Append(Convert.ToString(capacity)).Append("</b>包括待清理的过期登记</section>");
+        sb.Append("<section>登记请求<b>").Append(Convert.ToString(regs)).Append("</b>每秒上限 ").Append(Convert.ToString(rateLimit)).Append("</section>");
+        sb.Append("<section>配对次数<b>").Append(Convert.ToString(pairs)).Append("</b>按双方地址匹配统计</section>");
+        sb.Append("<section>中继转发字节数<b>").Append(Convert.ToString(rBytes)).Append("</b>").Append(Convert.ToString(rPkts)).Append(" 个数据包</section>");
+        sb.Append("<section>登记限流 / 容量拒绝<b>").Append(Convert.ToString(rDrops)).Append(" / ").Append(Convert.ToString(fDrops)).Append("</b>");
+        if (rDrops > 0L || fDrops > 0L) { sb.Append("<strong>请核对峰值负载</strong>"); }
+        sb.Append("</section>");
+        sb.Append("<section>账号请求<b>").Append(Convert.ToString(accReqs)).Append("</b>限流 ").Append(Convert.ToString(lim)).Append(" 次 · 服务错误 ").Append(Convert.ToString(errs)).Append(" 次</section>");
+        sb.Append("<section>活动工作线程<b>").Append(Convert.ToString(workers)).Append("</b>纯 Zan 原生编译运行中</section></main>\n");
+        sb.Append("<p>累计数自本次启动起算，每 10 秒刷新。<a href=\"/metrics\">查看 JSON</a></p></html>");
+        return sb.ToString();
+    }
+
+    public int HandleHttp(string expectedHost, string method, string hostHeader, string rawTarget, out string contentType, out string body) {
+        contentType = "text/plain; charset=utf-8";
+        body = "404 page not found\n";
+        if (hostHeader != expectedHost || method != "GET" || rawTarget.IndexOf("?") >= 0) {
+            return 404;
+        }
+        if (rawTarget != "/" && rawTarget != "/healthz" && rawTarget != "/metrics") {
+            return 404;
+        }
+        if (rawTarget == "/") {
+            contentType = "text/html; charset=utf-8";
+            body = this.RenderHtmlOverview();
+            return 200;
+        }
+        if (rawTarget == "/metrics") {
+            bool dummy = false;
+            contentType = "application/json";
+            body = this.RenderMetricsJson(out dummy) + "\n";
+            return 200;
+        }
+        if (!this.IsHealthy()) {
+            body = "unavailable\n";
+            return 503;
+        }
+        body = "ok\n";
+        return 200;
+    }
+}
+
+public class LocalMonitor {
+    public static nint Listen(int port, out string error) {
+        error = "";
+        Socket.Initialize();
+        nint ln = Socket.CreateTcp();
+        if (!Socket.IsValidHandle(ln)) {
+            error = "Cannot create monitor TCP socket";
+            return (nint)(-1);
+        }
+        Socket.SetReuseAddr(ln);
+        if (Socket.Bind(ln, "127.0.0.1", port) != 0 || Socket.Listen(ln, 64) != 0) {
+            int err = Socket.LastSocketError();
+            Socket.Close(ln);
+            error = "Cannot bind monitor 127.0.0.1:" + Convert.ToString(port) + " (socket error: " + Convert.ToString(err) + ")";
+            return (nint)(-1);
+        }
+        return ln;
+    }
+
+    private static string StatusReason(int code) {
+        if (code == 200) { return "OK"; }
+        if (code == 503) { return "Service Unavailable"; }
+        return "Not Found";
+    }
+
+    public static void ServeConnection(nint clientSock, string expectedHost, ServerStats stats) {
+        try {
+            Socket.SetNoDelay(clientSock);
+            Socket.SetNonBlocking(clientSock);
+            byte[] buf = new byte[4097];
+            byte[] chunk = new byte[1024];
+            int total = 0;
+            int headerEnd = -1;
+            long deadlineMs = Stopwatch.GetMilliseconds() + 3000L;
+            while (total < 4096) {
+                int remMs = (int)(deadlineMs - Stopwatch.GetMilliseconds());
+                if (remMs <= 0) { break; }
+                int want = 4096 - total;
+                if (want > 1024) { want = 1024; }
+                int got = await Socket.RecvBytesAsync(clientSock, chunk, want, remMs);
+                if (got <= 0) { break; }
+                Buffer.BlockCopy(chunk, 0, buf, total, got);
+                total += got;
+                for (int i = 0; i + 3 < total; i++) {
+                    if (buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10) {
+                        headerEnd = i;
+                        break;
+                    }
+                }
+                if (headerEnd >= 0) { break; }
+            }
+            if (headerEnd < 0) { return; }
+            string reqHead = Buffer.GetString(buf, 0, headerEnd);
+            List<string> lines = reqHead.Split("\r\n");
+            if (lines.Count == 0) { return; }
+            List<string> parts = lines[0].Split(" ");
+            if (parts.Count < 2) { return; }
+            string method = parts[0];
+            string target = parts[1];
+            string hostHeader = "";
+            for (int i = 1; i < lines.Count; i++) {
+                string line = lines[i];
+                int colon = line.IndexOf(":");
+                if (colon > 0) {
+                    string hName = line.Substring(0, colon).Trim().ToLower();
+                    if (hName == "host") {
+                        hostHeader = line.Substring(colon + 1).Trim();
+                    }
+                }
+            }
+            string contentType = "";
+            string body = "";
+            int status = stats.HandleHttp(expectedHost, method, hostHeader, target, out contentType, out body);
+            byte[] bodyBytes = Encoding.GetBytes(body);
+            string head = "HTTP/1.1 " + Convert.ToString(status) + " " + LocalMonitor.StatusReason(status) + "\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
+                + "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n"
+                + "Content-Type: " + contentType + "\r\n"
+                + "Content-Length: " + Convert.ToString(bodyBytes.Length) + "\r\n"
+                + "Connection: close\r\n\r\n";
+            byte[] headBytes = Encoding.GetBytes(head);
+            await Socket.SendAsync(clientSock, headBytes, headBytes.Length);
+            if (bodyBytes.Length > 0) {
+                await Socket.SendAsync(clientSock, bodyBytes, bodyBytes.Length);
+            }
+        } catch (Exception) {
+        } finally {
+            Socket.Close(clientSock);
+        }
+    }
+
+    public static void ServeLoop(nint listenSock, int port, ServerStats stats) {
+        string expectedHost = "127.0.0.1:" + Convert.ToString(port);
+        while (true) {
+            nint client = Socket.Accept(listenSock);
+            if (!Socket.IsValidHandle(client)) { return; }
+            LocalMonitor.ServeConnection(client, expectedHost, stats);
+        }
+    }
+}

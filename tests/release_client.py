@@ -524,7 +524,7 @@ class ClientReleaseTests(unittest.TestCase):
                                        'LLVM_ROOT': 'unlocked', 'ZAN_RUNTIME_CACHE_DIR': 'unlocked'}):
             env = release_client.environment(self.sdk, self.root)
         self.assertNotIn('unlocked', env.values())
-        self.assertEqual(env['GOPROXY'], 'off')
+        self.assertEqual(env['OUT_DIR'], 'build')
 
     def test_nested_notices_and_empty_sdk_license(self):
         folder = self.sdk / 'packages/Example/src/sub'

@@ -22,7 +22,6 @@ import client_payload
 import lld_trace
 import loader_sources
 import tab_modules
-from go_toolchain import select_go
 from zan_sdk import ROOT, LOCK, encoded, files, is_notice, verify
 
 
@@ -31,8 +30,8 @@ ANDROID = ('android', 'android-x64')
 TARGETS = {'windows': ('test-accounts', 'test', 'desktop'), 'apple': APPLE,
            'linux': ('linux-objects',), 'android': ANDROID}
 TEST_PHASES = {
-    'test-accounts': ('build-server', 'go-tests', 'build-devices', 'devices'),
-    'test': ('build-server', 'go-tests', 'build-input', 'input', 'build-tabs', 'build-link',
+    'test-accounts': ('build-server', 'server-tests', 'build-devices', 'devices'),
+    'test': ('build-server', 'server-tests', 'build-input', 'input', 'build-tabs', 'build-link',
              'build-session', 'build-frames', 'frames', 'sessions', 'relay', 'startup'),
 }
 OUTPUTS = {'desktop': 'ZanDesk.exe', 'ios': 'ZanDesk.ipa',
@@ -42,25 +41,27 @@ OUTPUTS = {'desktop': 'ZanDesk.exe', 'ios': 'ZanDesk.ipa',
 
 def snapshot(dest, revision):
     data = subprocess.check_output(['git', '-c', 'core.autocrlf=false', 'archive', '--format=zip',
-                                    revision, '--', 'client', 'helper', 'accounts', 'icons', 'config',
+                                    revision, '--', 'client', 'helper', 'server', 'icons', 'config',
                                     'tests', 'tools', 'build.sh', 'VERSION', 'zan.proj', LOCK.name,
-                                    'platforms.lock.json', '.go-version'], cwd=ROOT)
+                                    'platforms.lock.json'], cwd=ROOT)
     with ZipFile(BytesIO(data)) as archive:
         archive.extractall(dest)
     return json.loads((dest / LOCK.name).read_bytes())
 
 
 def environment(sdk, temp):
+    zanc = sdk / ('build/zanc2.exe' if (sdk / 'build/zanc2.exe').exists() else 'build/zanc2')
+    llvm = sdk / 'build/LLVM-C.dll'
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('ZAN_', 'LLVM_', 'LLD_'))
            and k.upper() not in ('ZANDESK_DEPS_FILE', 'ZANDESK_VERBOSE', 'LIB', 'LINK', '_LINK_')}
     env.pop('ZANDESK_CHECK_RESOURCES', None)
-    env.update(ZANC=(sdk / 'build/zanc2.exe').as_posix(), PYTHON=Path(sys.executable).as_posix(),
+    env.update(ZANC=zanc.as_posix(), PYTHON=Path(sys.executable).as_posix(),
                ZAN_RUNTIME_SRC=str(sdk / 'src/runtime'), ZAN_ACCEL_SRC=str(sdk / 'src/accel'),
                ZAN_STDLIB_DIR=str(sdk / 'stdlib'), ZAN_TOOLCHAIN_DIR=str(sdk / 'toolchain'),
-               ZAN_LLVM_LIB=str(sdk / 'build/LLVM-C.dll'), ZAN_RUNTIME_CACHE_DIR=str(temp / 'rt'),
-               OUT_DIR='build', GOTOOLCHAIN='local', GOENV='off', GOWORK='off', GOFLAGS='',
-               GOPROXY='off', GONOPROXY='none', GOVCS='*:off', CGO_ENABLED='0',
-               BASH_ENV='', ENV='', TMP=str(temp), TEMP=str(temp))
+               ZAN_RUNTIME_CACHE_DIR=str(temp / 'rt'),
+               OUT_DIR='build', BASH_ENV='', ENV='', TMP=str(temp), TEMP=str(temp))
+    if llvm.exists():
+        env['ZAN_LLVM_LIB'] = str(llvm)
     return env
 
 
@@ -187,9 +188,6 @@ def run(out, sdk, target):
             bash = Path(shutil.which('git.exe')).parents[1] / 'bin/bash.exe'
             stage.mkdir()
             steps = TARGETS[target] if target != 'all' else sum(TARGETS.values(), ())
-            if 'desktop' in steps:
-                report['step'] = 'go-toolchain'
-                report['go'] = select_go(source, env)
             platforms = json.loads((source / 'platforms.lock.json').read_bytes())
             inventory = platforms['clientInventory']
             report['step'] = 'verify-native-tools'

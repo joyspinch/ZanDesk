@@ -1,4 +1,4 @@
-"""Build offline server archives from HEAD. Only verified sets appear under packages/."""
+"""Build offline Pure-Zan server archives from HEAD. Only verified sets appear under packages/."""
 import argparse
 from hashlib import sha256
 from io import BytesIO
@@ -14,11 +14,12 @@ import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from go_toolchain import select_go
+from release_client import environment, notices as sdk_notices, windows_client
+from zan_sdk import LOCK, ROOT, encoded, verify
 
 
-ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {'windows': 'ZanDeskServer.exe', 'linux': 'ZanDeskServer'}
+ZAN_TARGETS = {'windows': 'win-x64', 'linux': 'linux-x64'}
 LICENSES = {'LICENSE', 'LICENSE.TXT', 'LICENSE.MD', 'COPYING'}
 
 
@@ -29,15 +30,13 @@ def json_bytes(value):
 def snapshot(revision, dest):
     archive = subprocess.check_output([
         'git', '-c', 'core.autocrlf=false', 'archive', '--format=zip', revision, '--',
-        'accounts/*.go', 'accounts/go.mod', 'accounts/go.sum', 'config/server.json',
-        '.go-version', 'VERSION', 'README.md'], cwd=ROOT)
+        'server', 'config/server.json', LOCK.name, 'VERSION', 'README.md'], cwd=ROOT)
     with ZipFile(BytesIO(archive)) as source:
         source.extractall(dest)
+    return json.loads((dest / LOCK.name).read_bytes())
 
 
 def notices(root, label, packages=()):
-    # Walk from each compiled package back to its module (or Go distribution)
-    # root. Do not ship unrelated testdata or notices from unused siblings.
     root = root.resolve(strict=True)
     folders = {root}
     for directory in packages:
@@ -69,75 +68,6 @@ def notices(root, label, packages=()):
     return b''.join(text), index
 
 
-def vendored_modules(goroot, standard, index):
-    # These versions belong to Go itself. The application may also import a
-    # different version of the same module, separately locked in go.sum.
-    pending = {name.removeprefix('vendor/') for name in standard if name.startswith('vendor/')}
-    if not pending:
-        return []
-    files = {entry['path'] for entry in index}
-    groups = {}
-    owner = None
-    for line in (goroot / 'src/vendor/modules.txt').read_text(encoding='utf8').splitlines():
-        if line.startswith('# '):
-            owner = line.split()[1:]
-        elif line in pending:
-            if not owner or len(owner) != 2 or not (line == owner[0] or line.startswith(owner[0] + '/')):
-                raise ValueError('invalid Go vendor entry')
-            name, version = owner
-            if not any(f'src/vendor/{name}/{filename}' in files for filename in LICENSES):
-                raise ValueError(f'missing vendor license for {name}')
-            groups.setdefault((name, version), []).append(line)
-            pending.remove(line)
-    if pending:
-        raise ValueError('missing Go vendor entry')
-    return [dict(path=name, version=version, packages=sorted(packages))
-            for (name, version), packages in sorted(groups.items())]
-
-
-def inventory(go, exe, target, toolchain, sums):
-    # Use both the resolved package graph and the actual linked Go build info.
-    fmt = ('{{if .Standard}}std\t{{.ImportPath}}\t{{.Dir}}'
-           '{{else if not .Module.Main}}dep\t{{.ImportPath}}\t{{.Dir}}\t'
-           '{{with .Module}}{{.Path}}\t{{.Version}}\t{{.Sum}}\t{{.Dir}}{{end}}{{end}}')
-    rows = go('list', '-deps', '-mod=readonly', '-f', fmt, '.').splitlines()
-    standard, groups = {}, {}
-    for row in sorted(set(rows) - {''}):
-        kind, package, path, *module = row.split('\t')
-        if kind == 'std':
-            standard[package] = Path(path)
-            continue
-        name, version, digest, directory = module
-        if not directory or not digest.startswith('h1:') or f'{name} {version} {digest}' not in sums:
-            raise ValueError(f'unlocked module {name}')
-        groups.setdefault((name, version, digest, directory), {})[package] = Path(path)
-    if not standard:
-        raise ValueError('missing Go standard library package graph')
-    goroot = Path(go('env', 'GOROOT'))
-    text, index = notices(goroot, toolchain, standard.values())
-    vendor = vendored_modules(goroot, standard, index)
-    modules, texts = [], [text]
-    for (name, version, digest, directory), packages in sorted(groups.items()):
-        modules.append(dict(path=name, version=version, sum=digest, packages=sorted(packages)))
-        text, files = notices(Path(directory), f'{name} {version}', packages.values())
-        texts.append(text)
-        index.extend(files)
-
-    info = go('version', '-m', str(exe)).splitlines()
-    fields = [line.strip().split('\t') for line in info[1:]]
-    deps = [f[1:] for f in fields if f[0] == 'dep']
-    expected = [[m['path'], m['version'], m['sum']] for m in modules]
-    if not modules or sorted(deps) != sorted(expected) or any(f[0] == '=>' for f in fields):
-        raise ValueError('linked dependencies differ from locked modules')
-    if not info[0].endswith(': ' + toolchain) or ['path', 'zandesk/accounts'] not in fields:
-        raise ValueError('unexpected server or Go toolchain')
-    for setting in ('GOOS=' + target, 'GOARCH=amd64', 'CGO_ENABLED=0', '-trimpath=true'):
-        if ['build', setting] not in fields:
-            raise ValueError(f'expected {setting}')
-    return dict(modules=modules, goPackages=sorted(standard), goVendor=vendor,
-                noticeFiles=index), b'\n'.join(texts)
-
-
 def package(path, contents, program):
     with ZipFile(path, 'x') as archive:
         for name, data in sorted(contents.items()):
@@ -152,61 +82,77 @@ def package(path, contents, program):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def build(source, output, target, report):
-    report.update(target=target, step='toolchain')
-    env = os.environ.copy()
-    toolchain = select_go(source, env)
-    report['go'] = toolchain
-    env.update(GOOS=target, GOARCH='amd64')
-    accounts = source / 'accounts'
-
-    def go(*args):
-        return subprocess.check_output(['go', *args], cwd=accounts, env=env,
-                                       encoding='utf-8').strip()
-
-    report['step'] = 'modules'
-    sums = (accounts / 'go.sum').read_bytes()
-    go('mod', 'verify')
-    report['step'] = 'compile'
-    exe = source / TARGETS[target]
-    go('build', '-mod=readonly', '-buildvcs=false', '-trimpath', '-ldflags=-s -w', '-o', str(exe), '.')
-    report['step'] = 'inventory'
-    dependencies, text = inventory(go, exe, target, toolchain, sums.decode().splitlines())
-    if (accounts / 'go.sum').read_bytes() != sums:
-        raise ValueError('go.sum changed during offline build')
-    version = (source / 'VERSION').read_text().strip()
+def build(source, output, target, lock, env, notice_meta, notice_bytes, report):
+    report.update(target=target, step='version')
+    version = (source / 'VERSION').read_text(encoding='utf-8').strip()
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise ValueError('expected major.minor.patch')
-    manifest = dict(revision=report['revision'], version=version, go=toolchain,
-                    target=f'{target}/amd64', noticesSHA256=sha256(text).hexdigest(), **dependencies)
+    sources = sorted(str(p.relative_to(source).as_posix()) for p in (source / 'server').glob('*.zan'))
+    if not sources:
+        raise ValueError('missing Pure Zan server sources')
+    report['step'] = 'compile'
+    exe = source / TARGETS[target]
+    cmd = [env['ZANC'], '--auto-stdlib', '--publish', '--link-mode', 'static', '-Oz', '--strip',
+           '--target', ZAN_TARGETS[target], *sources, '-o', str(exe)]
+    subprocess.run(cmd, cwd=source, env=env, check=True)
+    raw = exe.read_bytes()
+    if target == 'windows':
+        raw = windows_client(raw)
+    elif not (raw.startswith(b'\x7fELF\x02\x01') and raw[18:20] == b'\x3e\x00'):
+        raise ValueError('expected Linux amd64 ELF executable')
+    manifest = dict(
+        revision=report['revision'],
+        version=version,
+        target=f'{target}/amd64',
+        sdk=lock,
+        availablePackages=notice_meta['availablePackages'],
+        additionalNotices=notice_meta['additionalNotices'],
+        noticesSHA256=sha256(notice_bytes).hexdigest(),
+    )
     report['step'] = 'package'
     name = f'ZanDeskServer-{version}-{report["revision"][:12]}-{target}-amd64.zip'
     digest = package(output / name, {
-        exe.name: exe.read_bytes(), 'config/app.json': (source / 'config/server.json').read_bytes(),
-        'README.md': (source / 'README.md').read_bytes(), 'VERSION': (source / 'VERSION').read_bytes(),
-        'DEPENDENCIES.json': json_bytes(manifest), 'THIRD-PARTY-NOTICES.txt': text,
+        exe.name: raw,
+        'config/app.json': (source / 'config/server.json').read_bytes(),
+        'README.md': (source / 'README.md').read_bytes(),
+        'VERSION': (source / 'VERSION').read_bytes(),
+        'DEPENDENCIES.json': json_bytes(manifest),
+        'THIRD-PARTY-NOTICES.txt': notice_bytes,
     }, exe.name)
     return f'{digest}  {name}\n'
 
 
-def release(out, targets):
+def release(out, targets, sdk=None):
+    if sdk is None:
+        sdk = Path(os.environ.get('ZANDESK_SDK', ROOT / 'build/zan-0.2.22/sdk')).resolve()
     out.mkdir(parents=True, exist_ok=False)
     report = dict(step='snapshot', python=sys.version.split()[0], zlib=zlib.ZLIB_RUNTIME_VERSION)
     try:
         report['revision'] = subprocess.check_output(
             ['git', 'rev-parse', '--verify', 'HEAD'], cwd=ROOT, encoding='ascii').strip()
         with TemporaryDirectory(dir=out) as temp:
-            source, stage = Path(temp) / 'source', Path(temp) / 'stage'
-            snapshot(report['revision'], source)
+            work = Path(temp)
+            source, stage, notice_dir = work / 'source', work / 'stage', work / 'notices'
+            lock = snapshot(report['revision'], source)
+            report.update(step='verify-sdk', sdkSHA256=sha256(encoded(lock)).hexdigest())
+            verify(sdk, lock)
+            env = environment(sdk, work)
+            version_out = subprocess.check_output([env['ZANC'], '--version'], cwd=source, env=env, encoding='utf8')
+            if version_out.split()[:2] != ['zanc2', lock['version']]:
+                raise ValueError('unexpected Zan compiler version')
+            notice_dir.mkdir()
+            notice_meta = sdk_notices(sdk, lock, notice_dir, report['revision'])
+            notice_bytes = (notice_dir / 'THIRD-PARTY-NOTICES.txt').read_bytes()
             stage.mkdir()
-            checks = [build(source, stage, target, report) for target in targets]
+            checks = [build(source, stage, target, lock, env, notice_meta, notice_bytes, report)
+                      for target in targets]
+            verify(sdk, lock)
             report['step'] = 'publish-local'
             (stage / 'SHA256SUMS').write_bytes(''.join(sorted(checks)).encode())
             stage.rename(out / 'packages')
         report.update(result='passed', targets=list(targets))
-        report.pop('target')
+        report.pop('target', None)
     except Exception as error:
-        # Keep local paths, environment variables and command output out of the report.
         report.update(result='failed', error=type(error).__name__)
         if isinstance(error, subprocess.CalledProcessError):
             report['exitCode'] = error.returncode
@@ -218,7 +164,8 @@ def release(out, targets):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True, help='new run directory')
+    parser.add_argument('--sdk', type=Path, default=os.environ.get('ZANDESK_SDK', ROOT / 'build/zan-0.2.22/sdk'))
     parser.add_argument('--target', choices=TARGETS, help='default: build both amd64 targets')
     args = parser.parse_args()
-    release(args.out.resolve(), [args.target] if args.target else TARGETS)
+    release(args.out.resolve(), [args.target] if args.target else TARGETS, args.sdk.resolve())
     print('PASS', args.out / 'packages')

@@ -14,6 +14,9 @@ public class Frames : IDisposable {
     public const int MaskDirtyStrip = 1;
     public const int MaskH264 = 2;
     public const int MaskHevc = 4;
+    public const int CapFec = 1 << 16;
+    public const int CapScrollDelta = 1 << 17;
+    public const int CapLanUpgrade = 1 << 18;
 
     public static int captures;
     public static bool Supported() { return true; }
@@ -31,6 +34,7 @@ public class Frames : IDisposable {
         if (codec == Frames.CodecDirtyStrip) { return "增量"; }
         return "JPEG";
     }
+    public void SetScrollDeltaEnabled(bool enabled) {}
     public void Dispose() {}
 #if ZANDESK_BASELINE
     public static byte[] Capture() {
@@ -52,7 +56,12 @@ public class Frames : IDisposable {
     public ImageBuffer? DecodeStream(byte[]? bytes, int frameId, out bool requestPli) {
         requestPli = false;
         if (bytes == null) { return null; }
-        return Frames.Decode(bytes!);
+        return this.DecodeStream(bytes, bytes!.Length, frameId, out requestPli);
+    }
+    public ImageBuffer? DecodeStream(byte[]? bytes, int byteLen, int frameId, out bool requestPli) {
+        requestPli = false;
+        if (bytes == null || byteLen != 2300) { return null; }
+        return new ImageBuffer(16, 9);
     }
 #endif
     public static ImageBuffer? Decode(byte[]? bytes) {
@@ -62,6 +71,7 @@ public class Frames : IDisposable {
 }
 
 public class MouseOutput {
+    public static bool held;
     public static bool Supported() { return true; }
     static bool Record(string eventName, bool valid) {
         string previous = File.Exists("events") ? File.ReadAllText("events") : "";
@@ -69,10 +79,27 @@ public class MouseOutput {
         return valid;
     }
     public static bool Move(int x, int y) { return MouseOutput.Record("M", x == 9999 && y == 0); }
+    public static bool Press(int x, int y) {
+        MouseOutput.held = true;
+        return MouseOutput.Record("P", x >= 0 && x <= 9999 && y >= 0 && y <= 9999);
+    }
+    public static bool DragTo(int x, int y) {
+        return MouseOutput.Record("L", MouseOutput.held && x >= 0 && x <= 9999 && y >= 0 && y <= 9999);
+    }
+    public static bool Release(int x, int y) {
+        MouseOutput.held = false;
+        return MouseOutput.Record("R", x >= 0 && x <= 9999 && y >= 0 && y <= 9999);
+    }
+    public static void ReleaseHeld() {
+        if (MouseOutput.held) {
+            MouseOutput.held = false;
+            MouseOutput.Record("W", true);
+        }
+    }
     public static bool DoubleClick(int x, int y) { return MouseOutput.Record("D", x == 123 && y == 456); }
     public static bool Scroll(int x, int y, int steps) { return MouseOutput.Record(steps > 0 ? "U" : "S", x == 10 && y == 20 && (steps == 5 || steps == -1)); }
     public static bool Drag(int x, int y, int a, int b) { return MouseOutput.Record("G", x == 12 && y == 34 && a == 56 && b == 78); }
-    public static bool Key(int key) { return MouseOutput.Record(key == 13 ? "E" : "C", key == 13 || key == 323); }
+    public static bool Key(int key) { return MouseOutput.Record(key == 13 ? "E" : "C", key == 13 || key == 323 || key == 549); }
     public static bool TypeText(string? text) { return MouseOutput.Record("T", text == "售后 A🙂"); }
     public static bool Click(int x, int y, bool right) {
         if (x == 510 && y == 9900 && right) { File.WriteAllText("clicked", "right"); }

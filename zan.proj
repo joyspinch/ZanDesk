@@ -1,5 +1,5 @@
 name = ZanDeskServer
 type = console
-entry = src/main.zan
+entry = server/ServerMain.zan
 target = exe
 capabilities = ["Clipboard", "File", "Native", "Net", "Process"]

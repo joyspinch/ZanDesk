@@ -1,0 +1,317 @@
+// Migrated from accounts/directory.go & accounts/socket_*.go.
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Net.Sockets;
+
+public class DirectoryTable {
+    private Dictionary<string, DirectoryRoom> rooms = new Dictionary<string, DirectoryRoom>();
+    private List<string> expiredKeys = new List<string>();
+    private RelayBudget globalBudget = new RelayBudget();
+    private long nextSweepMs;
+    private int requestsInWindow;
+
+    public int Count() { return rooms.Count; }
+
+    private static string TagKey(byte[] packet, int offset) {
+        return Convert.ToHexString(packet, offset, 16);
+    }
+
+    public void SweepIfDue(long nowMs, ServerStats? stats) {
+        if (nextSweepMs != 0L && nowMs < nextSweepMs) { return; }
+        nextSweepMs = nowMs + 1000L;
+        requestsInWindow = 0;
+        expiredKeys.Clear();
+        DirectoryRoom dummy = new DirectoryRoom();
+        foreach (string key in rooms) {
+            DirectoryRoom r = dummy;
+            if (rooms.TryGetValue(key, out r) && nowMs >= r.expiresMs) {
+                expiredKeys.Add(key);
+            }
+        }
+        if (expiredKeys.Count > 0) {
+            for (int i = 0; i < expiredKeys.Count; i++) {
+                rooms.Remove(expiredKeys[i]);
+            }
+            if (stats != null) { stats!.SetAllocatedRooms((long)rooms.Count); }
+        }
+    }
+
+    // Processes an incoming datagram in place.
+    // Returns reply/forward byte length (> 0) and sets outDstEndpoint; returns 0 to drop.
+    public int ProcessDatagram(byte[] packet, int n, long peerEndpoint, long nowMs, ServerSettings cfg, ServerStats? stats, out long outDstEndpoint) {
+        outDstEndpoint = 0L;
+        if (packet == null || peerEndpoint == 0L || n <= 0 || n > packet.Length) { return 0; }
+        if (n != 20 && (cfg.disableRelay || n < DirectoryRoom.RelayHeader || n > 1200
+            || (packet[0] & 255) != 'Z' || (packet[1] & 255) != 'D' || (packet[2] & 255) != 4)) {
+            return 0;
+        }
+        this.SweepIfDue(nowMs, stats);
+
+        if (n != 20) {
+            string relayKey = DirectoryTable.TagKey(packet, 4);
+            DirectoryRoom active = new DirectoryRoom();
+            if (rooms.TryGetValue(relayKey, out active)) {
+                if (active.guestEndpoint != 0L && nowMs < active.expiresMs) {
+                    long dst = active.RouteRelay(packet, n, peerEndpoint, nowMs, globalBudget);
+                    if (dst != 0L) {
+                        outDstEndpoint = dst;
+                        return n;
+                    }
+                }
+            }
+            return 0;
+        }
+
+        int role = packet[3] & 255;
+        if ((packet[0] & 255) != 'Z' || (packet[1] & 255) != 'D' || (packet[2] & 255) != 1
+            || (role != 1 && role != 2 && role != 6)
+            || DirectoryRoom.UnpackPort(peerEndpoint) <= 0) {
+            return 0;
+        }
+
+        if (stats != null) { stats!.IncRegistrations(); }
+        if (requestsInWindow >= cfg.requestsPerSecond) {
+            if (stats != null) { stats!.IncRateDrops(); }
+            return 0;
+        }
+        requestsInWindow++;
+
+        string key = DirectoryTable.TagKey(packet, 4);
+        DirectoryRoom found = new DirectoryRoom();
+        bool exists = rooms.TryGetValue(key, out found);
+        if (exists && nowMs >= found.expiresMs) {
+            rooms.Remove(key);
+            if (stats != null) { stats!.SetAllocatedRooms((long)rooms.Count); }
+            exists = false;
+        }
+
+        DirectoryRoom current;
+        if (!exists) {
+            if (role == 6) { return 0; }
+            if (role == 2) {
+                packet[3] = 5;
+                outDstEndpoint = peerEndpoint;
+                return 20;
+            }
+            if (rooms.Count >= cfg.maxRooms) {
+                if (stats != null) { stats!.IncFullDrops(); }
+                return 0;
+            }
+            current = new DirectoryRoom();
+            current.hostEndpoint = peerEndpoint;
+        } else {
+            current = found;
+        }
+
+        bool owner = peerEndpoint == current.hostEndpoint;
+        if (role == 6) {
+            if (owner && exists) {
+                rooms.Remove(key);
+                if (stats != null) { stats!.SetAllocatedRooms((long)rooms.Count); }
+            }
+            return 0;
+        }
+        if ((role == 1) != owner) {
+            if (role == 1 && current.guestEndpoint == 0L) {
+                packet[3] = 7;
+                outDstEndpoint = peerEndpoint;
+                return 20;
+            }
+            return 0;
+        }
+        if (role == 2) {
+            if (current.guestEndpoint == 0L) {
+                if (stats != null) { stats!.IncPairings(); }
+                current.guestEndpoint = peerEndpoint;
+                current.expiresMs = nowMs + (long)cfg.pairSeconds * 1000L;
+                if (!exists) { rooms.Add(key, current); }
+            } else if (peerEndpoint != current.guestEndpoint) {
+                return 0;
+            }
+        }
+        if (current.guestEndpoint == 0L) {
+            current.expiresMs = nowMs + (long)cfg.inviteSeconds * 1000L;
+            if (!exists) { rooms.Add(key, current); }
+            if (stats != null) { stats!.SetAllocatedRooms((long)rooms.Count); }
+            packet[3] = 3;
+            outDstEndpoint = peerEndpoint;
+            return 20;
+        }
+
+        if (packet.Length < 26) { return 0; }
+        long other = owner ? current.guestEndpoint : current.hostEndpoint;
+        uint otherIp = DirectoryRoom.UnpackIpv4(other);
+        int otherPort = DirectoryRoom.UnpackPort(other);
+        packet[3] = 4;
+        packet[20] = (byte)((otherIp >> 24) & 255U);
+        packet[21] = (byte)((otherIp >> 16) & 255U);
+        packet[22] = (byte)((otherIp >> 8) & 255U);
+        packet[23] = (byte)(otherIp & 255U);
+        packet[24] = (byte)((otherPort >> 8) & 255);
+        packet[25] = (byte)(otherPort & 255);
+        outDstEndpoint = peerEndpoint;
+        return 26;
+    }
+}
+
+public class DirectoryService {
+    #if WINDOWS
+    [DllImport("ws2_32", EntryPoint = "setsockopt")]
+    private static extern int WinSetSockOpt(nint s, int level, int optname, nint optval, int optlen);
+    [DllImport("ws2_32", EntryPoint = "recvfrom")]
+    private static extern int WinRecvFrom(nint s, nint buf, int len, int flags, nint from, nint fromlen);
+    [DllImport("ws2_32", EntryPoint = "sendto")]
+    private static extern int WinSendTo(nint s, nint buf, int len, int flags, nint to, int tolen);
+    [DllImport("ws2_32", EntryPoint = "WSAGetLastError")]
+    private static extern int WinLastError();
+    #else
+    [DllImport("crt", EntryPoint = "setsockopt")]
+    private static extern int PosixSetSockOpt(int s, int level, int optname, nint optval, uint optlen);
+    [DllImport("crt", EntryPoint = "recvfrom")]
+    private static extern nint PosixRecvFrom(int s, nint buf, ulong len, int flags, nint from, nint fromlen);
+    [DllImport("crt", EntryPoint = "sendto")]
+    private static extern nint PosixSendTo(int s, nint buf, ulong len, int flags, nint to, uint tolen);
+    #endif
+
+    private static void SetSocketIntOption(nint sock, int level, int optname, int value) {
+        byte[] box = new byte[4];
+        NativeMemory.At<int>((nint)box, 0L) = value;
+        #if WINDOWS
+        DirectoryService.WinSetSockOpt(sock, level, optname, (nint)box, 4);
+        #else
+        DirectoryService.PosixSetSockOpt((int)sock, level, optname, (nint)box, 4U);
+        #endif
+    }
+
+    public static nint BindExclusiveUdp(string host, int port, out string error) {
+        error = "";
+        Socket.Initialize();
+        nint sock = Socket.CreateUdp();
+        if (!Socket.IsValidHandle(sock)) {
+            int errCreate = Socket.LastSocketError();
+            error = "Cannot bind UDP " + host + ":" + Convert.ToString(port) + " (socket error: " + Convert.ToString(errCreate) + ")";
+            return (nint)(-1);
+        }
+        #if WINDOWS
+        // SO_EXCLUSIVEADDRUSE = -5 on SOL_SOCKET = 0xFFFF prevents local UDP port hijacking.
+        byte[] excl = new byte[4];
+        NativeMemory.At<int>((nint)excl, 0L) = 1;
+        if (DirectoryService.WinSetSockOpt(sock, 0xFFFF, -5, (nint)excl, 4) != 0) {
+            int optErr = DirectoryService.WinLastError();
+            Socket.Close(sock);
+            error = "Cannot bind UDP " + host + ":" + Convert.ToString(port) + " (socket error: " + Convert.ToString(optErr) + ")";
+            return (nint)(-1);
+        }
+        #endif
+
+        if (Socket.Bind(sock, host, port) != 0) {
+            int bindErr = Socket.LastSocketError();
+            Socket.Close(sock);
+            error = "Cannot bind UDP " + host + ":" + Convert.ToString(port) + " (socket error: " + Convert.ToString(bindErr) + ")";
+            return (nint)(-1);
+        }
+
+        // Best-effort 4 MiB kernel receive/send buffers for burst tolerance.
+        #if WINDOWS
+        DirectoryService.SetSocketIntOption(sock, 0xFFFF, 0x1002, 4194304); // SO_RCVBUF
+        DirectoryService.SetSocketIntOption(sock, 0xFFFF, 0x1001, 4194304); // SO_SNDBUF
+        #elif MACOS
+        DirectoryService.SetSocketIntOption(sock, 0xFFFF, 0x1002, 4194304);
+        DirectoryService.SetSocketIntOption(sock, 0xFFFF, 0x1001, 4194304);
+        #else
+        DirectoryService.SetSocketIntOption(sock, 1, 8, 4194304); // SOL_SOCKET=1, SO_RCVBUF=8
+        DirectoryService.SetSocketIntOption(sock, 1, 7, 4194304); // SOL_SOCKET=1, SO_SNDBUF=7
+        #endif
+        return sock;
+    }
+
+    private static void WriteSockAddrV4(byte[] sa, uint ipv4Be, int port) {
+        NativeMemory.Fill((nint)sa, 0, 16);
+        #if MACOS || IOS
+        sa[0] = 16; // sin_len
+        sa[1] = 2;  // AF_INET
+        #else
+        sa[0] = 2;  // AF_INET (little-endian uint16)
+        sa[1] = 0;
+        #endif
+        sa[2] = (byte)((port >> 8) & 255);
+        sa[3] = (byte)(port & 255);
+        sa[4] = (byte)((ipv4Be >> 24) & 255U);
+        sa[5] = (byte)((ipv4Be >> 16) & 255U);
+        sa[6] = (byte)((ipv4Be >> 8) & 255U);
+        sa[7] = (byte)(ipv4Be & 255U);
+    }
+
+    private static long ReadEndpointV4(byte[] sa, int addrLen) {
+        if (addrLen < 8) { return 0L; }
+        #if MACOS || IOS
+        int family = sa[1] & 255;
+        #else
+        int family = (sa[0] & 255) | ((sa[1] & 255) << 8);
+        #endif
+        if (family != 2) { return 0L; }
+        int port = ((sa[2] & 255) << 8) | (sa[3] & 255);
+        uint ipv4Be = ((uint)(sa[4] & 255) << 24)
+            | ((uint)(sa[5] & 255) << 16)
+            | ((uint)(sa[6] & 255) << 8)
+            | (uint)(sa[7] & 255);
+        return DirectoryRoom.PackEndpoint(ipv4Be, port);
+    }
+
+    public static void Serve(nint udpSock, ServerSettings cfg, ServerStats stats) {
+        DirectoryTable table = new DirectoryTable();
+        byte[] packet = new byte[1201];
+        byte[] fromAddr = new byte[32];
+        byte[] fromLen = new byte[4];
+        byte[] toAddr = new byte[16];
+        nint pktPtr = (nint)packet;
+        nint fromPtr = (nint)fromAddr;
+        nint fromLenPtr = (nint)fromLen;
+        nint toPtr = (nint)toAddr;
+
+        while (true) {
+            NativeMemory.At<int>(fromLenPtr, 0L) = 32;
+            int n = 0;
+            #if WINDOWS
+            n = DirectoryService.WinRecvFrom(udpSock, pktPtr, 1201, 0, fromPtr, fromLenPtr);
+            if (n < 0) {
+                int werr = DirectoryService.WinLastError();
+                // WSAEMSGSIZE (10040) or WSAECONNRESET (10054 UDP ICMP unreachable): ignore and continue.
+                if (werr == 10040 || werr == 10054 || werr == 10004) { continue; }
+                return;
+            }
+            #else
+            nint rawN = DirectoryService.PosixRecvFrom((int)udpSock, pktPtr, 1201UL, 0, fromPtr, fromLenPtr);
+            if (rawN < 0) {
+                Socket.CaptureLastError();
+                int perr = Socket.LastSocketError();
+                if (perr == 4 || perr == 11 || perr == 35) { continue; } // EINTR / EAGAIN
+                return;
+            }
+            n = (int)rawN;
+            #endif
+            if (n <= 0 || n > 1200) {
+                continue;
+            }
+            long peer = DirectoryService.ReadEndpointV4(fromAddr, NativeMemory.At<int>(fromLenPtr, 0L));
+            if (peer == 0L) { continue; }
+
+            long nowMs = Stopwatch.GetMilliseconds();
+            long dst = 0L;
+            int outLen = table.ProcessDatagram(packet, n, peer, nowMs, cfg, stats, out dst);
+            if (outLen > 0 && dst != 0L) {
+                DirectoryService.WriteSockAddrV4(toAddr, DirectoryRoom.UnpackIpv4(dst), DirectoryRoom.UnpackPort(dst));
+                int sent = 0;
+                #if WINDOWS
+                sent = DirectoryService.WinSendTo(udpSock, pktPtr, outLen, 0, toPtr, 16);
+                #else
+                sent = (int)DirectoryService.PosixSendTo((int)udpSock, pktPtr, (ulong)outLen, 0, toPtr, 16U);
+                #endif
+                if (sent > 0 && outLen != 20 && outLen != 26 && (packet[2] & 255) == 4 && (packet[3] & 255) == 4) {
+                    stats.AddRelayForwarded(sent);
+                }
+            }
+        }
+    }
+}

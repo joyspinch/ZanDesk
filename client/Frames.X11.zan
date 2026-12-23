@@ -6,14 +6,34 @@ using Zan.Drawing.Imaging;
 public partial class Frames {
     [DllImport("crt", EntryPoint = "free")]
     private static extern void FreeX11Reply(nint reply);
+    [DllImport("crt", EntryPoint = "shmget")]
+    private static extern int ShmGet(int key, nint size, int shmflg);
+    [DllImport("crt", EntryPoint = "shmat")]
+    private static extern nint ShmAt(int shmid, nint shmaddr, int shmflg);
+    [DllImport("crt", EntryPoint = "shmdt")]
+    private static extern int ShmDt(nint shmaddr);
+    [DllImport("crt", EntryPoint = "shmctl")]
+    private static extern int ShmCtl(int shmid, int cmd, nint buf);
 
     private nint xcbLib;
     private nint randrLib;
+    private nint shmLib;
     private nint xcbConn;
     private nint xcbDisconnectFn;
     private nint xcbErrorFn;
+    private nint xcbFlushFn;
+    private nint xcbGenerateIdFn;
+    private nint xcbRequestCheckFn;
     private nint xcbGetImageFn;
     private nint xcbImageReplyFn;
+    private nint xcbShmAttachCheckedFn;
+    private nint xcbShmDetachFn;
+    private nint xcbShmGetImageFn;
+    private nint xcbShmGetImageReplyFn;
+    private bool xcbShmSupported;
+    private uint xcbShmSeg;
+    private nint xcbShmPixels;
+    private long xcbShmBytes;
     private uint xcbRoot;
     private uint xcbVisual;
     private int xcbMonX;
@@ -22,20 +42,85 @@ public partial class Frames {
     private int xcbMonH;
     private int xcbMonRefreshTicks;
 
+    private void ReleaseX11Shm() {
+        if (xcbShmSeg != 0 && xcbConn != 0 && xcbShmDetachFn != 0) {
+            NativeMemory.InvokeWithCC<uint>("c", xcbShmDetachFn, xcbConn, xcbShmSeg);
+            if (xcbFlushFn != 0) {
+                NativeMemory.InvokeWithCC<int>("c", xcbFlushFn, xcbConn);
+            }
+        }
+        xcbShmSeg = 0;
+        if (xcbShmPixels != 0 && xcbShmPixels != (nint)(-1)) {
+            Frames.ShmDt(xcbShmPixels);
+        }
+        xcbShmPixels = 0;
+        xcbShmBytes = 0;
+    }
+
+    private bool EnsureX11ShmBuffer(long neededBytes) {
+        if (!xcbShmSupported || neededBytes <= 0L || neededBytes > 132710400L) { return false; }
+        if (xcbShmPixels != 0 && xcbShmSeg != 0 && xcbShmBytes >= neededBytes) {
+            return true;
+        }
+        this.ReleaseX11Shm();
+        if (xcbGenerateIdFn == 0 || xcbRequestCheckFn == 0 || xcbShmAttachCheckedFn == 0
+            || xcbShmDetachFn == 0 || xcbShmGetImageFn == 0 || xcbShmGetImageReplyFn == 0) {
+            xcbShmSupported = false;
+            return false;
+        }
+        // IPC_PRIVATE = 0, IPC_CREAT | 0600 = 0x380.
+        int shmid = Frames.ShmGet(0, (nint)neededBytes, 0x380);
+        if (shmid < 0) {
+            xcbShmSupported = false;
+            return false;
+        }
+        nint addr = Frames.ShmAt(shmid, (nint)0, 0);
+        if (addr == 0 || addr == (nint)(-1)) {
+            Frames.ShmCtl(shmid, 0, (nint)0); // IPC_RMID
+            xcbShmSupported = false;
+            return false;
+        }
+        uint seg = NativeMemory.InvokeWithCC<uint>("c", xcbGenerateIdFn, xcbConn);
+        uint attachCookie = NativeMemory.InvokeWithCC<uint>("c", xcbShmAttachCheckedFn, xcbConn, seg, (uint)shmid, (byte)0);
+        nint err = NativeMemory.InvokeWithCC<nint>("c", xcbRequestCheckFn, xcbConn, attachCookie);
+        // Mark IPC_RMID immediately after X server attach check so the kernel auto-reaps on process exit/SIGKILL.
+        Frames.ShmCtl(shmid, 0, (nint)0);
+        if (err != 0) {
+            Frames.FreeX11Reply(err);
+            Frames.ShmDt(addr);
+            xcbShmSupported = false;
+            return false;
+        }
+        xcbShmSeg = seg;
+        xcbShmPixels = addr;
+        xcbShmBytes = neededBytes;
+        return true;
+    }
+
     private void ReleaseX11() {
+        this.ReleaseX11Shm();
         if (xcbConn != 0 && xcbDisconnectFn != 0) {
             NativeMemory.InvokeVoidWithCC("c", xcbDisconnectFn, xcbConn);
         }
         xcbConn = 0;
         xcbDisconnectFn = 0;
         xcbErrorFn = 0;
+        xcbFlushFn = 0;
+        xcbGenerateIdFn = 0;
+        xcbRequestCheckFn = 0;
         xcbGetImageFn = 0;
         xcbImageReplyFn = 0;
+        xcbShmAttachCheckedFn = 0;
+        xcbShmDetachFn = 0;
+        xcbShmGetImageFn = 0;
+        xcbShmGetImageReplyFn = 0;
+        xcbShmSupported = false;
         xcbRoot = 0;
         xcbVisual = 0;
         xcbMonW = 0;
         xcbMonH = 0;
         xcbMonRefreshTicks = 0;
+        if (shmLib != 0) { Interop.Unload(shmLib); shmLib = 0; }
         if (randrLib != 0) { Interop.Unload(randrLib); randrLib = 0; }
         if (xcbLib != 0) { Interop.Unload(xcbLib); xcbLib = 0; }
     }
@@ -51,6 +136,27 @@ public partial class Frames {
         }
         xcbMonRefreshTicks++;
         const int ZPixmap = 2;
+
+        // Zero-socket-copy fast path via MIT-SHM shared memory segment.
+        long neededBytes = (long)xcbMonW * (long)xcbMonH * 4L;
+        if (this.EnsureX11ShmBuffer(neededBytes)) {
+            uint shmCookie = NativeMemory.InvokeWithCC<uint>("c", xcbShmGetImageFn, xcbConn, xcbRoot,
+                (short)xcbMonX, (short)xcbMonY, (ushort)xcbMonW, (ushort)xcbMonH, 0x00FFFFFFU, (byte)ZPixmap, xcbShmSeg, 0U);
+            nint shmReply = NativeMemory.InvokeWithCC<nint>("c", xcbShmGetImageReplyFn, xcbConn, shmCookie, (nint)0);
+            if (shmReply != 0) {
+                try {
+                    if (Frames.X11Byte(shmReply, 1) == 24 && Frames.X11UInt(shmReply, 8) == xcbVisual) {
+                        return Frames.ResizeX11Image(xcbShmPixels, xcbMonW, xcbMonH, maxWidth, maxHeight);
+                    }
+                } finally {
+                    Frames.FreeX11Reply(shmReply);
+                }
+            }
+            // Monitor hot-plug or SHM failure: release SHM buffer and fall through to socket reply / geometry refresh.
+            this.ReleaseX11Shm();
+            xcbMonRefreshTicks = 60;
+        }
+
         uint cookie = NativeMemory.InvokeWithCC<uint>("c", xcbGetImageFn, xcbConn, ZPixmap, xcbRoot,
             xcbMonX, xcbMonY, xcbMonW, xcbMonH, 0x00FFFFFFU);
         nint reply = NativeMemory.InvokeWithCC<nint>("c", xcbImageReplyFn, xcbConn, cookie, (nint)0);
@@ -79,15 +185,37 @@ public partial class Frames {
         }
     }
 
+    private void ProbeX11Shm() {
+        xcbShmSupported = false;
+        shmLib = Interop.Load("libxcb-shm.so.0");
+        if (shmLib == 0) { return; }
+        nint queryVer = Interop.Symbol(shmLib, "xcb_shm_query_version");
+        nint queryReply = Interop.Symbol(shmLib, "xcb_shm_query_version_reply");
+        xcbShmAttachCheckedFn = Interop.Symbol(shmLib, "xcb_shm_attach_checked");
+        xcbShmDetachFn = Interop.Symbol(shmLib, "xcb_shm_detach");
+        xcbShmGetImageFn = Interop.Symbol(shmLib, "xcb_shm_get_image");
+        xcbShmGetImageReplyFn = Interop.Symbol(shmLib, "xcb_shm_get_image_reply");
+        if (queryVer == 0 || queryReply == 0 || xcbShmAttachCheckedFn == 0
+            || xcbShmDetachFn == 0 || xcbShmGetImageFn == 0 || xcbShmGetImageReplyFn == 0) {
+            return;
+        }
+        uint cookie = NativeMemory.InvokeWithCC<uint>("c", queryVer, xcbConn);
+        nint reply = NativeMemory.InvokeWithCC<nint>("c", queryReply, xcbConn, cookie, (nint)0);
+        if (reply != 0) {
+            Frames.FreeX11Reply(reply);
+            xcbShmSupported = true;
+        }
+    }
+
     private bool EnsureX11Session() {
         if (xcbConn != 0 && xcbErrorFn != 0) {
             if (NativeMemory.InvokeWithCC<int>("c", xcbErrorFn, xcbConn) == 0) { return true; }
             this.ReleaseX11();
         }
-        string display = Environment.GetEnvironmentVariable("DISPLAY");
-        if (display == null || !display.StartsWith(":")) return false;
-        string wayland = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
-        if ((wayland != null && wayland.Length > 0) || Environment.GetEnvironmentVariable("XDG_SESSION_TYPE") == "wayland") return false;
+        string? display = Environment.GetEnvironmentVariable("DISPLAY");
+        if (display == null || !display!.StartsWith(":")) return false;
+        string? wayland = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
+        if ((wayland != null && wayland!.Length > 0) || Environment.GetEnvironmentVariable("XDG_SESSION_TYPE") == "wayland") return false;
 
         try {
             xcbLib = Interop.Load("libxcb.so.1");
@@ -97,6 +225,9 @@ public partial class Frames {
             nint connect = Interop.Symbol(xcbLib, "xcb_connect");
             xcbDisconnectFn = Interop.Symbol(xcbLib, "xcb_disconnect");
             xcbErrorFn = Interop.Symbol(xcbLib, "xcb_connection_has_error");
+            xcbFlushFn = Interop.Symbol(xcbLib, "xcb_flush");
+            xcbGenerateIdFn = Interop.Symbol(xcbLib, "xcb_generate_id");
+            xcbRequestCheckFn = Interop.Symbol(xcbLib, "xcb_request_check");
             nint getSetup = Interop.Symbol(xcbLib, "xcb_get_setup");
             xcbGetImageFn = Interop.Symbol(xcbLib, "xcb_get_image");
             xcbImageReplyFn = Interop.Symbol(xcbLib, "xcb_get_image_reply");
@@ -106,7 +237,7 @@ public partial class Frames {
                 return false;
             }
             int[] screen = new int[1];
-            nint displayName = Marshal.StringToHGlobalUtf8(display);
+            nint displayName = Marshal.StringToHGlobalUtf8(display!);
             if (displayName == 0) { this.ReleaseX11(); return false; }
             try {
                 xcbConn = NativeMemory.InvokeWithCC<nint>("c", connect, displayName, (nint)screen);
@@ -123,6 +254,7 @@ public partial class Frames {
                 this.ReleaseX11();
                 return false;
             }
+            this.ProbeX11Shm();
             xcbMonRefreshTicks = 0;
             return true;
         } catch (Exception) {
@@ -133,10 +265,10 @@ public partial class Frames {
 
     private static bool TryX11(bool capture, int maxWidth, int maxHeight, out ImageBuffer? image) {
         image = null;
-        string display = Environment.GetEnvironmentVariable("DISPLAY");
-        if (display == null || !display.StartsWith(":")) return false;
-        string wayland = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
-        if ((wayland != null && wayland.Length > 0) || Environment.GetEnvironmentVariable("XDG_SESSION_TYPE") == "wayland") return false;
+        string? display = Environment.GetEnvironmentVariable("DISPLAY");
+        if (display == null || !display!.StartsWith(":")) return false;
+        string? wayland = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
+        if ((wayland != null && wayland!.Length > 0) || Environment.GetEnvironmentVariable("XDG_SESSION_TYPE") == "wayland") return false;
 
         nint xcb = 0;
         nint randr = 0;
@@ -156,7 +288,7 @@ public partial class Frames {
             if (connect == 0 || disconnect == 0 || connectionError == 0 || getSetup == 0 || getImage == 0 || imageReply == 0) return false;
 
             int[] screen = new int[1];
-            nint displayName = Marshal.StringToHGlobalUtf8(display);
+            nint displayName = Marshal.StringToHGlobalUtf8(display!);
             if (displayName == 0) return false;
             try {
                 connection = NativeMemory.InvokeWithCC<nint>("c", connect, displayName, (nint)screen);

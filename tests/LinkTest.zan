@@ -6,11 +6,16 @@ using Zan.Json;
 // Only the synthetic key below is expected. No platform adapter is linked.
 class MouseOutput {
     public static int calls;
+    public static bool held;
     public static bool Key(int key) { MouseOutput.calls++; return key == 13; }
     public static bool TypeText(string? text) { throw new Exception("Invalid text accepted"); }
     public static bool Click(int x, int y, bool right) { return false; }
     public static bool DoubleClick(int x, int y) { return false; }
     public static bool Move(int x, int y) { return false; }
+    public static bool Press(int x, int y) { MouseOutput.held = true; return true; }
+    public static bool DragTo(int x, int y) { return MouseOutput.held; }
+    public static bool Release(int x, int y) { MouseOutput.held = false; return true; }
+    public static void ReleaseHeld() { MouseOutput.held = false; }
     public static bool Scroll(int x, int y, int steps) { return false; }
     public static bool Drag(int x, int y, int a, int b) { return false; }
 }
@@ -97,6 +102,31 @@ class LinkTest {
             LinkTest.Check((complete != null) == (offset + chunk >= current.Length), "Refresh completion");
         }
         LinkTest.Check(complete != null && Convert.ToHexString(complete) == Convert.ToHexString(current), "Refresh recovery");
+
+        // Verify 0-RTT XOR FEC recovery across 3 groups (8 + 8 + 3 = 19 slices) with 3 simultaneous dropped packets
+        // (slice 3 in group 0, slice 11 in group 1 with parity arriving early, and short tail slice 18 in group 2).
+        reader.AllowExtendedFrames(true);
+        byte[] fecPayload = new byte[18 * chunk + 337];
+        for (int i = 0; i < fecPayload.Length; i++) { fecPayload[i] = (byte)((i * 31 + 7) % 251); }
+        int totalSlices = 19;
+        for (int s = 0; s < totalSlices; s++) {
+            if (s == 15) {
+                LinkTest.Check(host.SliceFecParity(fecPayload, 6, 8, 8, PeerLink.MaxV2Frame), "Group 1 early parity");
+                LinkTest.Check(reader.Add(LinkTest.Next(guest)) == null, "Early parity waits for last data slice");
+            }
+            if (s != 3 && s != 11 && s != 18) {
+                LinkTest.Check(host.SliceLimit(fecPayload, 6, s * chunk, PeerLink.MaxV2Frame), "FEC data slice");
+                LinkTest.Check(reader.Add(LinkTest.Next(guest)) == null, "Incomplete FEC frame");
+            }
+            if (s == 7) {
+                LinkTest.Check(host.SliceFecParity(fecPayload, 6, 0, 8, PeerLink.MaxV2Frame), "Group 0 parity");
+                LinkTest.Check(reader.Add(LinkTest.Next(guest)) == null, "Group 0 recovered while groups 1..2 pending");
+            }
+        }
+        LinkTest.Check(host.SliceFecParity(fecPayload, 6, 16, 3, PeerLink.MaxV2Frame), "Group 2 tail parity");
+        byte[]? fecDone = reader.Add(LinkTest.Next(guest));
+        LinkTest.Check(fecDone != null && reader.FecRecovered == 3 && Convert.ToHexString(fecDone!) == Convert.ToHexString(fecPayload),
+            "0-RTT XOR FEC multi-group recovery");
     }
 
     static void Main() {

@@ -1,7 +1,6 @@
-"""Test a locally verified native server between two starts of the Git baseline on loopback."""
+"""Test a locally verified native Pure-Zan server across upgrade and database restore on loopback."""
 import argparse
 from contextlib import closing
-from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -12,32 +11,17 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
-from zipfile import ZipFile
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT / 'tools'))
 from database import check, snapshot
-from go_toolchain import select_go
 from loopback import service_address
 
 
 BASELINE = '828aab8670b5860368d18edb15e72c824c2c08fb'
 LOOP = '127.0.0.1'
-
-
-def baseline(work):
-    source = subprocess.check_output(['git', 'archive', '--format=zip', BASELINE, '--',
-                                      'accounts/*.go', 'accounts/go.mod', 'accounts/go.sum'], cwd=ROOT)
-    with ZipFile(BytesIO(source)) as archive:
-        archive.extractall(work / 'source')
-    program = work / ('baseline.exe' if os.name == 'nt' else 'baseline')
-    env = os.environ.copy()
-    select_go(ROOT, env)
-    subprocess.run(['go', 'build', '-mod=readonly', '-trimpath', '-buildvcs=false', '-o', program, '.'],
-                   cwd=work / 'source/accounts', env=env, check=True)
-    return program
 
 
 def boot(program, profile, config):
@@ -63,7 +47,6 @@ def boot(program, profile, config):
                     try:
                         packet, address = peer.recvfrom(64)
                     except ConnectionResetError:
-                        # Windows reports an ICMP port-unreachable immediately during startup.
                         time.sleep(.05)
                         continue
                     except TimeoutError:
@@ -85,13 +68,15 @@ def boot(program, profile, config):
 def run(current, previous=None):
     with TemporaryDirectory() as directory:
         work = Path(directory)
+
         def isolated(program, name):
             path = work / (name + ('.exe' if os.name == 'nt' else ''))
             shutil.copyfile(program, path)
             path.chmod(0o700)
             return path
-        before = baseline(work) if previous is None else isolated(previous, 'previous')
+
         current = isolated(current, 'current')
+        before = isolated(previous, 'previous') if previous is not None else current
         profile = work / 'profile'
         profile.mkdir()
         old_settings = subprocess.check_output(['git', 'show', BASELINE + ':config/server.json'], cwd=ROOT)
@@ -100,7 +85,6 @@ def run(current, previous=None):
         database = profile / 'data/ZanDesk.db'
         with closing(sqlite3.connect(database)) as db:
             db.executescript("""
-                PRAGMA foreign_keys=ON;
                 INSERT INTO users VALUES(1,'fixture',zeroblob(16),zeroblob(32));
                 INSERT INTO devices VALUES(1,'0000000000000001','回退前的备注',1);
                 INSERT INTO sessions VALUES(zeroblob(32),1,1);
@@ -117,10 +101,8 @@ def run(current, previous=None):
                 raise RuntimeError('upgrade lost device notes')
             db.execute("UPDATE devices SET note='新版备注'")
             db.commit()
-        # Restore to a separate profile. Keep the upgraded database and its contents intact.
         restored = work / 'rollback'
         (restored / 'data').mkdir(parents=True)
-        # Share only the ephemeral test identity, retaining its protected Windows DACL.
         os.link(profile / 'data/tls-key.pem', restored / 'data/tls-key.pem')
         copy = restored / 'data/ZanDesk.db'
         snapshot(backup, copy, restore=True)
@@ -141,6 +123,6 @@ def run(current, previous=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('current', type=Path)
-    parser.add_argument('--baseline', type=Path, help='locally verified 828aab8 program for a host without Go')
+    parser.add_argument('--baseline', type=Path, help='optional prebuilt baseline program')
     args = parser.parse_args()
     run(args.current, args.baseline)

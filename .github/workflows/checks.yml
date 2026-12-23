@@ -3,27 +3,7 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  server:
-    strategy:
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: accounts
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: .go-version
-          cache-dependency-path: accounts/go.sum
-      - run: python -I ../tests/database.py
-      - run: go mod verify
-      - run: go vet ./...
-      - run: go test -count=1 ./...
-      - if: runner.os == 'Linux'
-        run: go test -race ./...
-  server-release:
+  python-and-release-checks:
     strategy:
       fail-fast: false
       matrix:
@@ -32,18 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # Include the database compatibility baseline.
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: .go-version
-          cache-dependency-path: accounts/go.sum
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - run: python -I tests/database.py
       - run: python -I tests/release_client.py
       - run: python -I -O tests/package_release.py
-      - run: go mod download
-        working-directory: accounts
       - run: python -I tests/release_server.py
-        env:
-          ZANDESK_TEST_ROLLBACK: '1'

@@ -1,0 +1,619 @@
+// Pure Zan server regression suite replacing accounts/*_test.go + RFC 9106 Argon2id vector.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Zan.Json;
+using Zan.Net.Http;
+using Zan.Net.Http.Client;
+using Zan.Net.Sockets;
+using Zan.Security.Cryptography;
+
+class ServerTest {
+    #if !WINDOWS
+    [DllImport("crt", EntryPoint = "chmod")]
+    private static extern int PosixChmod(string path, int mode);
+    #endif
+
+    private static void Check(bool ok, string label) {
+        if (!ok) {
+            throw new Exception(label);
+        }
+    }
+
+    private static bool BytesEqual(byte[]? a, byte[]? b) {
+        if (a == null || b == null || a!.Length != b!.Length) { return false; }
+        for (int i = 0; i < a!.Length; i++) {
+            if (a![i] != b![i]) { return false; }
+        }
+        return true;
+    }
+
+    private static string MakeTempDir(string prefix) {
+        byte[] rnd = new byte[6];
+        RandomNumberGenerator.Fill(rnd, 6);
+        string dir = Path.Combine(Path.GetTempPath(), "zandesk-" + prefix + "-" + Convert.ToHexString(rnd, 0, 6));
+        Directory.CreateDirectoryRecursive(dir);
+        return dir;
+    }
+
+    private static void CleanDir(string dir) {
+        if (dir == "" || !Directory.Exists(dir)) { return; }
+        try {
+            Directory.DeleteRecursive(dir);
+        } catch (Exception) {
+        }
+    }
+
+    private static int PickFreePort() {
+        Socket.Initialize();
+        nint u = Socket.CreateUdp();
+        nint t = Socket.CreateTcp();
+        try {
+            ServerTest.Check(Socket.IsValidHandle(u) && Socket.IsValidHandle(t), "allocate probe sockets");
+            ServerTest.Check(Socket.Bind(u, "127.0.0.1", 0) == 0, "bind probe udp");
+            int port = Socket.LocalPort(u);
+            ServerTest.Check(port > 0, "read probe port");
+            Socket.SetReuseAddr(t);
+            if (Socket.Bind(t, "127.0.0.1", port) == 0) {
+                return port;
+            }
+        } finally {
+            if (Socket.IsValidHandle(t)) { Socket.Close(t); }
+            if (Socket.IsValidHandle(u)) { Socket.Close(u); }
+        }
+        nint t2 = Socket.CreateTcp();
+        try {
+            ServerTest.Check(Socket.Bind(t2, "127.0.0.1", 0) == 0, "bind fallback probe tcp");
+            return Socket.LocalPort(t2);
+        } finally {
+            Socket.Close(t2);
+        }
+    }
+
+    // 1. RFC 9106 §5.3 official Argon2id test vector (bit-exact verification).
+    private static void TestArgon2IdVector() {
+        byte[] password = new byte[32];
+        byte[] salt = new byte[16];
+        byte[] secret = new byte[8];
+        byte[] ad = new byte[12];
+        for (int i = 0; i < 32; i++) { password[i] = 1; }
+        for (int i = 0; i < 16; i++) { salt[i] = 2; }
+        for (int i = 0; i < 8; i++) { secret[i] = 3; }
+        for (int i = 0; i < 12; i++) { ad[i] = 4; }
+
+        byte[] tag = Argon2Id.DeriveKeyWithSecretAndAd(password, salt, secret, ad, 3, 32, 4, 32);
+        string hex = Convert.ToHexString(tag, 0, 32).ToLower();
+        ServerTest.Check(hex == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
+            "RFC 9106 Argon2id vector mismatch: " + hex);
+        Console.WriteLine("PASS RFC 9106 Argon2id bit-exact test vector");
+    }
+
+    private static AccountReply CallApi(AccountApi api, string op, string token, string bodyJson, int expectedCode,
+        out string outToken, out List<DeviceSnapshot> outDevices) {
+        outToken = "";
+        outDevices = new List<DeviceSnapshot>();
+        string auth = token != "" ? ("Bearer " + token) : "";
+        AccountReply reply = api.Handle(true, "127.0.0.1:50000", "POST", "/v1/" + op, auth, bodyJson);
+        ServerTest.Check(reply.status == expectedCode,
+            op + ": got " + Convert.ToString(reply.status) + " want " + Convert.ToString(expectedCode));
+        if (expectedCode == 200) {
+            JsonDoc doc = JsonDoc.Parse(reply.jsonBody);
+            int tokSlot = doc.Get(0, "token");
+            if (tokSlot >= 0) {
+                outToken = doc.StrAt(tokSlot, "");
+            }
+            int devSlot = doc.Get(0, "devices");
+            ServerTest.Check(devSlot >= 0 && doc.KindAt(devSlot) == 4, op + ": missing devices array");
+            int count = doc.Count(devSlot);
+            int child = doc.FirstChild(devSlot);
+            for (int i = 0; i < count; i++) {
+                string id = doc.Get(child, "id", "");
+                string note = doc.Get(child, "note", "");
+                string pres = doc.Get(child, "presence", "");
+                outDevices.Add(new DeviceSnapshot(id, note, pres));
+                child = doc.NextSibling(child);
+            }
+        }
+        return reply;
+    }
+
+    private static string JsonCreds(string name, string password) {
+        JsonWriter w = new JsonWriter();
+        return w.WriteStartObject().WriteProperty("name", name).WriteProperty("password", password).WriteEndObject().ToJson();
+    }
+
+    private static string JsonDevice(string id, string note) {
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject().WriteProperty("id", id);
+        if (note != "") { w.WriteProperty("note", note); }
+        return w.WriteEndObject().ToJson();
+    }
+
+    private static string JsonBinding(string id, string proof) {
+        JsonWriter w = new JsonWriter();
+        w.WriteStartObject().WriteProperty("id", id);
+        if (proof != "") { w.WriteProperty("proof", proof); }
+        return w.WriteEndObject().ToJson();
+    }
+
+    // 2. 1:1 port of accounts/main_test.go TestAccounts + TestTransportAndLimits.
+    private static void TestAccountsAndLimits() {
+        string dir = ServerTest.MakeTempDir("accounts");
+        try {
+            string dbPath = Path.Combine(dir, "data.db");
+            string err = "";
+            AccountStore? opened = AccountStore.Open(dbPath, out err);
+            ServerTest.Check(opened != null, "open store: " + err);
+            AccountStore db = opened!;
+            AccountApi api = new AccountApi(db);
+
+            string tok = "";
+            List<DeviceSnapshot> devs;
+            string userPw = "a-synthetic-password";
+            string userJson = ServerTest.JsonCreds("Helper_01", userPw);
+
+            ServerTest.CallApi(api, "register", "", ServerTest.JsonCreds("bad", "short"), 400, out tok, out devs);
+            ServerTest.CallApi(api, "register", "", ServerTest.JsonCreds("bad", "           "), 400, out tok, out devs);
+            ServerTest.CallApi(api, "register", "", ServerTest.JsonCreds("\u212Aey", userPw), 400, out tok, out devs);
+
+            string tokenA = "";
+            ServerTest.CallApi(api, "register", "", userJson, 200, out tokenA, out devs);
+            ServerTest.CallApi(api, "register", "", userJson, 409, out tok, out devs);
+            ServerTest.CallApi(api, "login", "", ServerTest.JsonCreds("Helper_01", "wrong-password"), 401, out tok, out devs);
+
+            string tokenB = "";
+            ServerTest.CallApi(api, "login", "", userJson, 200, out tokenB, out devs);
+            string tokenThird = "";
+            ServerTest.CallApi(api, "register", "", ServerTest.JsonCreds("other", userPw), 200, out tokenThird, out devs);
+            ServerTest.Check(tokenA != tokenB && tokenA.Length == 64, "independent logins");
+
+            long uid1 = 0L; byte[] s1; byte[] h1; bool e1 = false;
+            long uid2 = 0L; byte[] s2; byte[] h2; bool e2 = false;
+            ServerTest.Check(db.TryGetCredentials("helper_01", out uid1, out s1, out h1, out e1) && !e1, "read helper_01");
+            ServerTest.Check(db.TryGetCredentials("other", out uid2, out s2, out h2, out e2) && !e2, "read other");
+            ServerTest.Check(s1.Length == 16 && h1.Length == 32 && !ServerTest.BytesEqual(s1, s2)
+                && !ServerTest.BytesEqual(h1, h2) && !ServerTest.BytesEqual(h1, Encoding.GetBytes(userPw)), "password storage");
+
+            string devId = "0000000123456789";
+            string devNote = "客厅电脑 🖥";
+            string devJson = ServerTest.JsonDevice(devId, devNote);
+            ServerTest.CallApi(api, "seen", "", devJson, 401, out tok, out devs);
+            ServerTest.CallApi(api, "seen", tokenA, ServerTest.JsonDevice("12345678", ""), 400, out tok, out devs);
+            ServerTest.CallApi(api, "seen", tokenA, devJson, 200, out tok, out devs);
+            ServerTest.CallApi(api, "edit", tokenA, devJson, 200, out tok, out devs);
+            ServerTest.CallApi(api, "seen", tokenB, devJson, 200, out tok, out devs);
+
+            JsonWriter impW = new JsonWriter();
+            string impJson = impW.WriteStartObject().WritePropertyName("devices").WriteStartArray()
+                .WriteStartObject().WriteProperty("id", devId).WriteProperty("note", "old").WriteEndObject()
+                .WriteStartObject().WriteProperty("id", "1122334455667788").WriteProperty("note", "laptop").WriteEndObject()
+                .WriteEndArray().WriteEndObject().ToJson();
+            ServerTest.CallApi(api, "import", tokenA, impJson, 200, out tok, out devs);
+            ServerTest.CallApi(api, "edit", tokenThird, devJson, 404, out tok, out devs);
+            ServerTest.CallApi(api, "delete", tokenThird, devJson, 200, out tok, out devs);
+            ServerTest.CallApi(api, "list", tokenThird, "{}", 200, out tok, out devs);
+            ServerTest.Check(devs.Count == 0, "cross-account read");
+
+            // Restart persistence check.
+            db.Close();
+            opened = AccountStore.Open(dbPath, out err);
+            ServerTest.Check(opened != null, "reopen store: " + err);
+            db = opened!;
+            try {
+                api = new AccountApi(db);
+                ServerTest.CallApi(api, "list", tokenB, "{}", 200, out tok, out devs);
+                ServerTest.Check(devs.Count == 2 && devs[0].id == devId && devs[0].note == devNote, "sync after restart");
+
+                string proof1 = "0123456789012345678901234567890123456789012345678901234567890123";
+                string proof2 = "1123456789012345678901234567890123456789012345678901234567890123";
+                string bind1 = ServerTest.JsonBinding(devId, proof1);
+                string bind2 = ServerTest.JsonBinding(devId, proof2);
+
+                // DisallowUnknownFields checks.
+                ServerTest.CallApi(api, "seen", tokenB, "{\"id\":\"" + devId + "\",\"password\":\"unused\"}", 400, out tok, out devs);
+                ServerTest.CallApi(api, "list", tokenB, "{\"password\":\"unused\"}", 400, out tok, out devs);
+                ServerTest.CallApi(api, "bind", tokenA, "{\"id\":\"" + devId + "\"}", 400, out tok, out devs);
+
+                ServerTest.CallApi(api, "heartbeat", tokenB, bind1, 409, out tok, out devs);
+                ServerTest.CallApi(api, "bind", tokenA, bind1, 200, out tok, out devs);
+                ServerTest.CallApi(api, "bind", tokenB, bind2, 409, out tok, out devs);
+                ServerTest.CallApi(api, "heartbeat", tokenB, bind2, 409, out tok, out devs);
+                ServerTest.CallApi(api, "heartbeat", tokenThird, bind1, 409, out tok, out devs);
+
+                ServerTest.CallApi(api, "seen", tokenThird, devJson, 200, out tok, out devs);
+                ServerTest.Check(devs.Count == 1 && devs[0].presence == "", "cross-account presence");
+                ServerTest.CallApi(api, "unbind", tokenThird, devJson, 200, out tok, out devs);
+
+                ServerTest.CallApi(api, "list", tokenB, "{}", 200, out tok, out devs);
+                ServerTest.Check(devs[0].presence == "online", "presence missing");
+
+                ServerTest.Check(db.ExecuteRaw("UPDATE bindings SET updated=updated-91"), "age binding");
+                ServerTest.CallApi(api, "list", tokenB, "{}", 200, out tok, out devs);
+                ServerTest.Check(devs[0].presence == "offline", "stale presence");
+
+                ServerTest.CallApi(api, "heartbeat", tokenA, bind1, 200, out tok, out devs);
+                ServerTest.CallApi(api, "logout", tokenA, "{}", 204, out tok, out devs);
+                ServerTest.CallApi(api, "list", tokenB, "{}", 200, out tok, out devs);
+                ServerTest.Check(devs[0].presence == "offline", "presence after logout");
+
+                ServerTest.CallApi(api, "login", "", userJson, 200, out tokenA, out devs);
+                ServerTest.CallApi(api, "heartbeat", tokenA, bind1, 200, out tok, out devs);
+                ServerTest.CallApi(api, "unbind", tokenB, devJson, 200, out tok, out devs);
+                ServerTest.Check(devs[0].presence == "", "unbind cleared presence");
+
+                ServerTest.CallApi(api, "heartbeat", tokenA, bind1, 409, out tok, out devs);
+                ServerTest.CallApi(api, "bind", tokenA, bind1, 200, out tok, out devs);
+                ServerTest.CallApi(api, "delete", tokenB, devJson, 200, out tok, out devs);
+                ServerTest.CallApi(api, "heartbeat", tokenA, bind1, 409, out tok, out devs);
+                ServerTest.CallApi(api, "edit", tokenA, devJson, 404, out tok, out devs);
+                ServerTest.CallApi(api, "logout", tokenA, "{}", 204, out tok, out devs);
+                ServerTest.CallApi(api, "list", tokenA, "{}", 401, out tok, out devs);
+
+                ServerTest.CallApi(api, "list", tokenB, "{}", 200, out tok, out devs);
+                ServerTest.Check(devs.Count == 1, "logout affected another login");
+
+                ServerTest.Check(db.ExecuteRaw("UPDATE sessions SET expires=0"), "expire sessions");
+                ServerTest.CallApi(api, "list", tokenB, "{}", 401, out tok, out devs);
+            } finally {
+                db.Close();
+            }
+
+            // Transport & rate limits (TestTransportAndLimits + TestSharedOffice).
+            AccountApi limApi = new AccountApi(null);
+            ServerTest.Check(limApi.Handle(false, "127.0.0.1:1234", "POST", "/v1/login", "", "{}").status == 404, "reject non-TLS");
+            ServerTest.Check(limApi.Handle(true, "127.0.0.1:1234", "POST", "/v1/list?query=test", "", "{}").status == 404, "reject query");
+            ServerTest.Check(limApi.Handle(true, "127.0.0.1:1234", "GET", "/v1/list", "", "{}").status == 404, "reject GET");
+
+            for (int i = 0; i < 12; i++) {
+                ServerTest.Check(limApi.Allowed("127.0.0.1:1234", true), "early auth rate limit");
+            }
+            ServerTest.Check(!limApi.Allowed("127.0.0.1:4321", true)
+                && limApi.Allowed("127.0.0.1:1234", false)
+                && limApi.Allowed("127.0.0.2:1234", true), "auth rate limit isolation");
+
+            AccountApi officeApi = new AccountApi(null);
+            for (int i = 0; i < 400; i++) {
+                ServerTest.Check(officeApi.AllowPresence("127.0.0.1:1234"), "shared office 200 devices x2");
+            }
+            ServerTest.Check(officeApi.Allowed("127.0.0.1:1234", false), "presence must not exhaust sync budget");
+            for (int i = 0; i < 6; i++) {
+                ServerTest.Check(officeApi.TakeBudget("beat/test", 6), "early session beat limit");
+            }
+            ServerTest.Check(!officeApi.TakeBudget("beat/test", 6), "per-session beat budget");
+            Console.WriteLine("PASS account lifecycle, persistence, bindings, strict JSON & rate limits");
+        } finally {
+            ServerTest.CleanDir(dir);
+        }
+    }
+
+    // 3. 1:1 port of accounts/tls_test.go TestManagedTLS + TestTLSConfiguration.
+    private static void TestTlsManagement() {
+        string baseDir = ServerTest.MakeTempDir("tls");
+        try {
+            ServerSettings cfg = ServerSettings.Defaults();
+            cfg.tlsIP = "127.0.0.1";
+            cfg.port = 7000;
+            string err = "";
+            ServerTls? setup = ServerTls.Setup(baseDir, cfg, out err);
+            ServerTest.Check(setup != null && setup!.enabled && setup!.managedCert != null, "managed TLS setup: " + err);
+            ManagedIpCert managed = setup!.managedCert!;
+            long nowSec = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+            X509Certificate? leaf = managed.Current(nowSec, out err);
+            ServerTest.Check(leaf != null, "first leaf: " + err);
+            ServerTest.Check(leaf!.VerifyHost("127.0.0.1") && !leaf!.VerifyHost("localhost") && !leaf!.VerifyHost("127.0.0.2"),
+                "IP SAN verification");
+
+            string pin = leaf!.SpkiSha256Pin();
+            string code = File.ReadAllText(Path.Combine(Path.Combine(baseDir, "data"), "connection.txt")).Trim();
+            ServerTest.Check(code == "127.0.0.1:7000#" + pin, "connection code: " + code);
+
+            long firstNotAfter = managed.CurrentNotAfter();
+            byte[]? firstSerial = managed.CurrentSerial();
+            X509Certificate? cached = managed.Current(firstNotAfter - 8L * 86400L, out err);
+            ServerTest.Check(cached != null && ServerTest.BytesEqual(firstSerial, managed.CurrentSerial()), "reissued too soon");
+
+            long[] renewTimes = new long[] { firstNotAfter - 6L * 86400L, firstNotAfter + 90L * 86400L };
+            for (int i = 0; i < 2; i++) {
+                long t = renewTimes[i];
+                X509Certificate? renewed = managed.Current(t, out err);
+                byte[]? nextSerial = managed.CurrentSerial();
+                ServerTest.Check(renewed != null
+                    && managed.CurrentNotAfter() > t
+                    && renewed!.SpkiSha256Pin() == pin
+                    && !ServerTest.BytesEqual(firstSerial, nextSerial), "certificate renewal #" + Convert.ToString(i));
+                firstSerial = nextSerial;
+            }
+
+            ServerTls? second = ServerTls.Setup(baseDir, cfg, out err);
+            ServerTest.Check(second != null && second!.managedCert != null, "restart TLS: " + err);
+            X509Certificate? nextLeaf = second!.managedCert!.Current(nowSec, out err);
+            ServerTest.Check(nextLeaf != null && nextLeaf!.SpkiSha256Pin() == pin, "changed key on restart");
+
+            string keyPath = Path.Combine(Path.Combine(baseDir, "data"), "tls-key.pem");
+            #if !WINDOWS
+            ServerTest.Check(ServerTest.PosixChmod(keyPath, 420) == 0, "chmod 0644"); // 0644 = 420
+            ServerTest.Check(ServerTls.Setup(baseDir, cfg, out err) == null, "accepted publicly readable key");
+            ServerTest.Check(ServerTest.PosixChmod(keyPath, 384) == 0, "chmod 0600"); // 0600 = 384
+            #endif
+
+            File.WriteAllText(keyPath, "broken");
+            #if !WINDOWS
+            ServerTest.PosixChmod(keyPath, 384);
+            #endif
+            ServerTest.Check(ServerTls.Setup(baseDir, cfg, out err) == null, "replaced corrupt key");
+
+            File.Delete(keyPath);
+            ServerTest.Check(ServerTls.Setup(baseDir, cfg, out err) == null, "silently replaced lost key");
+        } finally {
+            ServerTest.CleanDir(baseDir);
+        }
+
+        string cfgDir = ServerTest.MakeTempDir("tlscfg");
+        try {
+            string err = "";
+            ServerSettings udpOnly = ServerSettings.Defaults();
+            udpOnly.tlsIP = "";
+            ServerTls? legacy = ServerTls.Setup(cfgDir, udpOnly, out err);
+            ServerTest.Check(legacy != null && !legacy!.enabled && err == "", "legacy UDP-only configuration");
+
+            File.WriteAllText(Path.Combine(cfgDir, "fullchain.pem"), "incomplete");
+            ServerSettings withIp = ServerSettings.Defaults();
+            withIp.tlsIP = "127.0.0.1";
+            ServerTest.Check(ServerTls.Setup(cfgDir, withIp, out err) == null, "unexpected fallback on incomplete cert pair");
+
+            string[] badIps = new string[] { "0.0.0.0", "localhost", "::1", "224.0.0.1" };
+            for (int i = 0; i < badIps.Length; i++) {
+                string raw = "{\"host\":\"0.0.0.0\",\"tlsIP\":\"" + badIps[i] + "\",\"port\":7000,\"maxRooms\":1,\"requestsPerSecond\":1,\"inviteSeconds\":1,\"pairSeconds\":1}";
+                ServerTest.Check(ServerSettings.ParseJson(raw, out err) == null, "accepted invalid tlsIP: " + badIps[i]);
+            }
+            Console.WriteLine("PASS managed TLS, IP SAN, rotation, key permissions/loss & config guards");
+        } finally {
+            ServerTest.CleanDir(cfgDir);
+        }
+    }
+
+    private static byte[] MakeRelayReq() {
+        byte[] b = new byte[DirectoryRoom.RelayHeader];
+        b[0] = (byte)'Z'; b[1] = (byte)'D'; b[2] = 4; b[3] = 1;
+        return b;
+    }
+
+    private static byte[] CloneSlice(byte[] src, int len) {
+        byte[] dst = new byte[len];
+        Buffer.BlockCopy(src, 0, dst, 0, len);
+        return dst;
+    }
+
+    private static bool SliceEqual(byte[] a, int aOff, byte[] b, int bOff, int len) {
+        for (int i = 0; i < len; i++) {
+            if (a[aOff + i] != b[bOff + i]) { return false; }
+        }
+        return true;
+    }
+
+    // 4. 1:1 port of accounts/relay_test.go TestRelayPair + TestRelayBudget.
+    private static void TestRelayAndDirectory() {
+        long nowMs = 1700000000000L;
+        uint loopIp = 0x7F000001U;
+        long host = DirectoryRoom.PackEndpoint(loopIp, 10001);
+        long guest = DirectoryRoom.PackEndpoint(loopIp, 10002);
+        long stranger = DirectoryRoom.PackEndpoint(loopIp, 10003);
+
+        DirectoryRoom r = new DirectoryRoom();
+        r.hostEndpoint = host;
+        r.guestEndpoint = guest;
+        r.expiresMs = nowMs + 5000L;
+        RelayBudget budget = new RelayBudget();
+
+        ServerTest.Check(r.RouteRelay(ServerTest.MakeRelayReq(), 36, stranger, nowMs, budget) == 0L && r.relay == null,
+            "unpaired ticket request");
+
+        byte[] zero16 = new byte[16];
+        byte[] reqA = ServerTest.MakeRelayReq();
+        ServerTest.Check(r.RouteRelay(reqA, 36, host, nowMs, budget) == host && reqA[3] == 2
+            && !ServerTest.SliceEqual(reqA, 20, zero16, 0, 16), "host ticket response");
+        ServerTest.Check(r.RouteRelay(ServerTest.MakeRelayReq(), 36, host, nowMs, budget) == 0L, "host ticket throttle");
+
+        byte[] reqB = ServerTest.MakeRelayReq();
+        ServerTest.Check(r.RouteRelay(reqB, 36, guest, nowMs, budget) == guest && reqB[3] == 2
+            && !ServerTest.SliceEqual(reqB, 20, zero16, 0, 16), "guest ticket response");
+        ServerTest.Check(r.RouteRelay(ServerTest.MakeRelayReq(), 36, guest, nowMs, budget) == 0L, "guest ticket throttle");
+        ServerTest.Check(!ServerTest.SliceEqual(reqA, 20, reqB, 20, 16), "distinct tickets");
+
+        byte[] a = new byte[36 + 45];
+        Buffer.BlockCopy(reqA, 0, a, 0, 36);
+        a[3] = 3;
+        for (int i = 36; i < a.Length; i++) { a[i] = 7; }
+
+        byte[] b = new byte[36 + 45];
+        Buffer.BlockCopy(reqB, 0, b, 0, 36);
+        b[3] = 3;
+        for (int i = 36; i < b.Length; i++) { b[i] = 9; }
+
+        ServerTest.Check(r.RouteRelay(ServerTest.CloneSlice(b, b.Length), b.Length, host, nowMs, budget) == 0L
+            && r.RouteRelay(ServerTest.CloneSlice(a, a.Length), a.Length, stranger, nowMs, budget) == 0L
+            && r.relay!.seen0Ms == 0L, "wrong ticket or endpoint rejected");
+        ServerTest.Check(r.RouteRelay(ServerTest.CloneSlice(a, a.Length - 1), a.Length - 1, host, nowMs, budget) == 0L
+            && r.relay!.seen0Ms == 0L, "short packet rejected");
+
+        // Host sends first: records seen0Ms, drops before guest return path is confirmed.
+        ServerTest.Check(r.RouteRelay(ServerTest.CloneSlice(a, a.Length), a.Length, host, nowMs, budget) == 0L,
+            "forward before return path confirmed");
+
+        // Guest sends: forwards to host with host's ticket rewritten into bytes 20..36!
+        byte[] wire = ServerTest.CloneSlice(b, b.Length);
+        ServerTest.Check(r.RouteRelay(wire, wire.Length, guest, nowMs, budget) == host
+            && wire[3] == 4
+            && ServerTest.SliceEqual(wire, 20, a, 20, 16)
+            && ServerTest.SliceEqual(wire, 36, b, 36, 45), "guest->host relay rewrite");
+        ServerTest.Check(r.expiresMs == nowMs + 12000L, "lease extension");
+
+        // Reverse path host -> guest now succeeds!
+        byte[] rev = ServerTest.CloneSlice(a, a.Length);
+        ServerTest.Check(r.RouteRelay(rev, rev.Length, host, nowMs, budget) == guest && rev[3] == 4, "reverse path");
+
+        // Inactive destination (+13s) and expired relay (+30m).
+        ServerTest.Check(r.RouteRelay(ServerTest.CloneSlice(a, a.Length), a.Length, host, nowMs + 13000L, budget) == 0L,
+            "inactive destination");
+        ServerTest.Check(r.RouteRelay(ServerTest.MakeRelayReq(), 36, host, nowMs + 1800000L, budget) == 0L,
+            "expired relay limit");
+
+        RelayBudget rb = new RelayBudget();
+        ServerTest.Check(rb.Allow(nowMs, 90, 100, 2)
+            && !rb.Allow(nowMs, 11, 100, 2)
+            && rb.Allow(nowMs, 9, 100, 2)
+            && !rb.Allow(nowMs, 1, 100, 2), "byte/packet cap");
+        ServerTest.Check(rb.Allow(nowMs + 1000L, 100, 100, 2), "budget reset");
+        Console.WriteLine("PASS relay tickets, bidirectional forwarding, lease & rate budgets");
+    }
+
+    // 5. 1:1 port of accounts/monitor_test.go TestLocalMonitor + live unified loopback roundtrip.
+    private static bool PinPolicy(long error, string description) {
+        return error == 19L;
+    }
+
+    private static void TestMonitorAndLiveServer() {
+        string dir = ServerTest.MakeTempDir("live");
+        try {
+            string dbErr = "";
+            AccountStore? monDb = AccountStore.Open(Path.Combine(dir, "monitor.db"), out dbErr);
+            ServerTest.Check(monDb != null, "open monitor db");
+            ServerStats stats = new ServerStats(1024, 4000, true);
+            stats.AttachStore(monDb);
+            stats.ObserveAccountStatus(429);
+
+            string addr = "127.0.0.1:9701";
+            string ct = "";
+            string body = "";
+            ServerTest.Check(stats.HandleHttp(addr, "GET", addr, "/metrics", out ct, out body) == 200, "/metrics 200");
+            JsonDoc mdoc = JsonDoc.Parse(body);
+            ServerTest.Check(mdoc.GetBool("Healthy", false)
+                && mdoc.GetInt("Throttled", 0) == 1
+                && mdoc.GetInt("AccountRequests", 0) == 1, "metrics payload");
+
+            ServerTest.Check(stats.HandleHttp(addr, "GET", addr, "/", out ct, out body) == 200
+                && body.IndexOf("服务运行中") >= 0, "overview HTML");
+            ServerTest.Check(stats.HandleHttp(addr, "GET", addr, "/healthz", out ct, out body) == 200 && body == "ok\n", "healthz ok");
+            ServerTest.Check(stats.HandleHttp(addr, "GET", "external.invalid", "/metrics", out ct, out body) == 404, "reject external host");
+            ServerTest.Check(stats.HandleHttp(addr, "POST", addr, "/", out ct, out body) == 404, "reject POST monitor");
+            monDb!.Close();
+            ServerTest.Check(stats.HandleHttp(addr, "GET", addr, "/healthz", out ct, out body) == 503, "healthz 503 after db close");
+
+            // Spin up a real unified UDP + HTTPS + Monitor RunningServer on ephemeral loopback ports!
+            string liveDir = Path.Combine(dir, "instance");
+            Directory.CreateDirectoryRecursive(liveDir);
+            ServerSettings cfg = ServerSettings.Defaults();
+            cfg.host = "127.0.0.1";
+            cfg.tlsIP = "127.0.0.1";
+            cfg.port = ServerTest.PickFreePort();
+            cfg.monitorPort = ServerTest.PickFreePort();
+            while (cfg.monitorPort == cfg.port) {
+                cfg.monitorPort = ServerTest.PickFreePort();
+            }
+
+            string startErr = "";
+            // Use httpsTimeoutMs = 0 during in-process test so HttpDeadline.Sweep background task is not left sleeping on --check-leaks exit.
+            RunningServer? started = ServerRunner.StartInstance(cfg, liveDir, 0, true, out startErr);
+            ServerTest.Check(started != null, "start unified server: " + startErr);
+            using (RunningServer srv = started!) {
+                string connCode = File.ReadAllText(Path.Combine(Path.Combine(liveDir, "data"), "connection.txt")).Trim();
+                int hashPos = connCode.IndexOf("#");
+                ServerTest.Check(hashPos > 0, "connection.txt pin separator");
+                string pin = connCode.Substring(hashPos + 1);
+
+                // Verify UDP directory on cfg.port.
+                nint udpClient = Socket.CreateUdp();
+                try {
+                    byte[] reg = new byte[20];
+                    reg[0] = (byte)'Z'; reg[1] = (byte)'D'; reg[2] = 1; reg[3] = 1;
+                    for (int i = 0; i < 16; i++) { reg[4 + i] = (byte)(i + 1); }
+                    Socket.SendTo(udpClient, Buffer.GetString(reg, 0, 20), 20, "127.0.0.1", cfg.port);
+                    byte[] rx = new byte[64];
+                    int got = Socket.RecvFromInto(udpClient, rx, 64);
+                    ServerTest.Check(got == 20 && rx[0] == (byte)'Z' && rx[1] == (byte)'D' && rx[2] == 1 && rx[3] == 3,
+                        "live UDP directory reply");
+                } finally {
+                    Socket.Close(udpClient);
+                }
+
+                // Verify HTTPS /v1/register and /v1/logout on the SAME cfg.port!
+                string issuedToken = "";
+                using (HttpClient https = HttpClient.CreateHttps("127.0.0.1", cfg.port)) {
+                    https.PinPublicKey(pin);
+                    https.SetCertPolicy(ServerTest.PinPolicy);
+                    https.DisableKeepAlive();
+                    https.SetTimeout(10000);
+                    https.SetHeader("Content-Type", "application/json");
+                    using (HttpResponse res = await https.SendAsync("POST", "/v1/register", ServerTest.JsonCreds("live_user", "synthetic-live-pass"))) {
+                        ServerTest.Check(res.statusCode == 200, "live HTTPS register status: " + Convert.ToString(res.statusCode));
+                        ServerTest.Check(res.GetHeader("Cache-Control") == "no-store", "live HTTPS Cache-Control");
+                        JsonDoc rdoc = JsonDoc.Parse(res.body);
+                        issuedToken = rdoc.GetString("token", "");
+                        ServerTest.Check(issuedToken.Length == 64, "live HTTPS token length");
+                    }
+                }
+                using (HttpClient https2 = HttpClient.CreateHttps("127.0.0.1", cfg.port)) {
+                    https2.PinPublicKey(pin);
+                    https2.SetCertPolicy(ServerTest.PinPolicy);
+                    https2.DisableKeepAlive();
+                    https2.SetTimeout(10000);
+                    https2.SetHeader("Content-Type", "application/json");
+                    https2.SetBearerToken(issuedToken);
+                    using (HttpResponse res2 = await https2.SendAsync("POST", "/v1/logout", "{}")) {
+                        ServerTest.Check(res2.statusCode == 204, "live HTTPS logout status: " + Convert.ToString(res2.statusCode));
+                    }
+                }
+
+                // Verify live loopback HTTP monitor on cfg.monitorPort over TCP.
+                nint monClient = Socket.CreateTcp();
+                try {
+                    ServerTest.Check(Socket.Connect(monClient, "127.0.0.1", cfg.monitorPort) == 0, "connect live monitor");
+                    Socket.SetNonBlocking(monClient);
+                    string req = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:" + Convert.ToString(cfg.monitorPort) + "\r\nConnection: close\r\n\r\n";
+                    byte[] reqBytes = Encoding.GetBytes(req);
+                    await Socket.SendAsync(monClient, reqBytes, reqBytes.Length);
+                    byte[] respBuf = new byte[4096];
+                    int respLen = 0;
+                    while (respLen < respBuf.Length) {
+                        byte[] chunk = new byte[1024];
+                        int got = await Socket.RecvBytesAsync(monClient, chunk, 1024, 3000);
+                        if (got <= 0) { break; }
+                        Buffer.BlockCopy(chunk, 0, respBuf, respLen, got);
+                        respLen += got;
+                    }
+                    string rawResp = Buffer.GetString(respBuf, 0, respLen);
+                    ServerTest.Check(rawResp.StartsWith("HTTP/1.1 200 "), "live monitor /metrics 200");
+                    int bodyIdx = rawResp.IndexOf("\r\n\r\n");
+                    ServerTest.Check(bodyIdx > 0, "live monitor response body split");
+                    JsonDoc liveMetrics = JsonDoc.Parse(rawResp.Substring(bodyIdx + 4));
+                    ServerTest.Check(liveMetrics.GetBool("Healthy", false)
+                        && liveMetrics.GetBool("AccountService", false)
+                        && liveMetrics.GetInt("DirectoryRequests", 0) >= 1
+                        && liveMetrics.GetInt("AccountRequests", 0) == 2, "live monitor metrics counters");
+                } finally {
+                    Socket.Close(monClient);
+                }
+            }
+            Console.WriteLine("PASS local monitor & unified same-port UDP + HTTPS live roundtrip");
+        } finally {
+            ServerTest.CleanDir(dir);
+        }
+    }
+
+    static void Main() {
+        try {
+            ServerTest.TestArgon2IdVector();
+            ServerTest.TestAccountsAndLimits();
+            ServerTest.TestTlsManagement();
+            ServerTest.TestRelayAndDirectory();
+            ServerTest.TestMonitorAndLiveServer();
+            Console.WriteLine("PASS ServerTest complete");
+        } catch (Exception ex) {
+            Console.WriteLine("FAIL ServerTest: " + ex.Message);
+            Environment.Exit(1);
+        }
+    }
+}

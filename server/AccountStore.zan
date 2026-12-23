@@ -1,0 +1,679 @@
+// Migrated from accounts/store.go (SQLite account, session, device & binding persistence).
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Zan.Data.Sqlite;
+
+public class DeviceEntry {
+    public string id = "";
+    public string note = "";
+
+    public DeviceEntry(string deviceId, string deviceNote) {
+        id = deviceId;
+        note = deviceNote;
+    }
+}
+
+public class DeviceSnapshot {
+    public string id = "";
+    public string note = "";
+    public string presence = "";
+
+    public DeviceSnapshot(string deviceId, string deviceNote, string devicePresence) {
+        id = deviceId;
+        note = deviceNote;
+        presence = devicePresence;
+    }
+}
+
+[ThreadSafe]
+public class AccountStore : IDisposable {
+    public const int HistoryLimit = 100;
+
+    private object syncLock = new object();
+    private SqliteConnection? conn;
+    private bool closed;
+    private long lastSeenTick;
+
+    [DllImport("sqlite3", EntryPoint = "sqlite3_prepare_v3")]
+    private static extern int SqlitePrepareV3(nint db, string sql, int nByte, uint prepFlags, nint ppStmt, nint pzTail);
+
+    [DllImport("sqlite3")]
+    private static extern int sqlite3_step(nint stmt);
+
+    [DllImport("sqlite3")]
+    private static extern int sqlite3_finalize(nint stmt);
+
+    [DllImport("sqlite3")]
+    private static extern int sqlite3_bind_int64(nint stmt, int index, long val);
+
+    [DllImport("sqlite3")]
+    private static extern int sqlite3_bind_text(nint stmt, int index, string val, int nBytes, nint destructor);
+
+    [DllImport("sqlite3")]
+    private static extern int sqlite3_bind_null(nint stmt, int index);
+
+    [DllImport("sqlite3", EntryPoint = "sqlite3_bind_blob")]
+    private static extern int SqliteBindBlob(nint stmt, int index, nint data, int nBytes, nint destructor);
+
+    [DllImport("sqlite3")]
+    private static extern long sqlite3_column_int64(nint stmt, int col);
+
+    [DllImport("sqlite3")]
+    private static extern int sqlite3_column_bytes(nint stmt, int col);
+
+    [DllImport("sqlite3", EntryPoint = "sqlite3_column_blob")]
+    private static extern nint SqliteColumnBlob(nint stmt, int col);
+
+    [DllImport("sqlite3", EntryPoint = "sqlite3_column_text")]
+    private static extern nint sqlite3_column_text_ptr(nint stmt, int col);
+
+    [DllImport("sqlite3")]
+    private static extern int sqlite3_changes(nint db);
+
+    [DllImport("sqlite3")]
+    private static extern int sqlite3_busy_timeout(nint db, int ms);
+
+    private long NextSeenTick() {
+        long tick = DateTime.GetCurrentUnixMilliseconds() * 1000000L;
+        if (tick <= lastSeenTick) {
+            tick = lastSeenTick + 1L;
+        }
+        lastSeenTick = tick;
+        return tick;
+    }
+
+    private static nint Prepare(nint db, string sql) {
+        byte[] ppStmt = new byte[8];
+        int rc = AccountStore.SqlitePrepareV3(db, sql, sql.Length, 0U, (nint)ppStmt, (nint)0);
+        nint stmt = NativeMemory.At<nint>((nint)ppStmt, 0L);
+        if (rc != 0) {
+            if (stmt != (nint)0) { AccountStore.sqlite3_finalize(stmt); }
+            return (nint)0;
+        }
+        return stmt;
+    }
+
+    private static bool BindBlob(nint stmt, int index, byte[]? blob) {
+        if (blob == null) {
+            return AccountStore.sqlite3_bind_null(stmt, index) == 0;
+        }
+        byte[] b = blob!;
+        nint ptr = b.Length > 0 ? (nint)b : (nint)1;
+        return AccountStore.SqliteBindBlob(stmt, index, ptr, b.Length, (nint)(-1)) == 0;
+    }
+
+    private static bool BindText(nint stmt, int index, string text) {
+        return AccountStore.sqlite3_bind_text(stmt, index, text, text.Length, (nint)(-1)) == 0;
+    }
+
+    private static byte[] ReadBlob(nint stmt, int col) {
+        int len = AccountStore.sqlite3_column_bytes(stmt, col);
+        if (len <= 0) { return new byte[0]; }
+        nint ptr = AccountStore.SqliteColumnBlob(stmt, col);
+        if (ptr == (nint)0) { return new byte[0]; }
+        byte[] res = new byte[len];
+        NativeMemory.Copy((nint)res, ptr, len);
+        return res;
+    }
+
+    private static string ReadText(nint stmt, int col) {
+        int len = AccountStore.sqlite3_column_bytes(stmt, col);
+        if (len <= 0) { return ""; }
+        nint ptr = AccountStore.sqlite3_column_text_ptr(stmt, col);
+        if (ptr == (nint)0) { return ""; }
+        return NativeMemory.GetString(ptr, 0, len);
+    }
+
+    private static bool ExecSimple(SqliteConnection db, string sql) {
+        try {
+            db.Execute(sql);
+            return true;
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public static AccountStore? Open(string path, out string error) {
+        error = "";
+        SqliteConnection db = SqliteConnection.Open(path);
+        if (!db.IsConnected() || db.handle == (nint)0) {
+            error = db.GetError();
+            if (error == "") { error = "cannot open SQLite database " + path; }
+            db.Close();
+            return null;
+        }
+        AccountStore.sqlite3_busy_timeout(db.handle, 3000);
+        string[] schema = new string[] {
+            "PRAGMA busy_timeout=3000",
+            "CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, salt BLOB NOT NULL, argon2id_v1 BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS sessions(digest BLOB PRIMARY KEY, owner INTEGER NOT NULL, expires INTEGER NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS expiry ON sessions(expires)",
+            "CREATE TABLE IF NOT EXISTS devices(owner INTEGER NOT NULL, id TEXT NOT NULL, note TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(owner,id))",
+            "CREATE INDEX IF NOT EXISTS history ON devices(owner,seen DESC,id)",
+            "CREATE TABLE IF NOT EXISTS bindings(owner INTEGER NOT NULL, id TEXT NOT NULL, proof_digest BLOB NOT NULL, active_session BLOB, updated INTEGER NOT NULL, PRIMARY KEY(owner,id))",
+            "CREATE INDEX IF NOT EXISTS binding_session ON bindings(active_session)"
+        };
+        for (int i = 0; i < schema.Length; i++) {
+            if (!AccountStore.ExecSimple(db, schema[i])) {
+                error = db.GetError();
+                if (error == "") { error = "cannot initialize ZanDesk schema"; }
+                db.Close();
+                return null;
+            }
+        }
+        AccountStore store = new AccountStore();
+        store.conn = db;
+        return store;
+    }
+
+    public void Close() {
+        lock (syncLock) {
+            closed = true;
+            if (conn != null) {
+                conn!.Close();
+                conn = null;
+            }
+        }
+    }
+
+    public void Dispose() {
+        this.Close();
+    }
+
+    public bool ExecuteRaw(string sql) {
+        lock (syncLock) {
+            if (closed || conn == null || !conn!.IsConnected()) { return false; }
+            return AccountStore.ExecSimple(conn!, sql);
+        }
+    }
+
+    public bool CheckHealthy() {
+        lock (syncLock) {
+            if (closed || conn == null || !conn!.IsConnected() || conn!.handle == (nint)0) {
+                return false;
+            }
+            nint stmt = AccountStore.Prepare(conn!.handle, "SELECT count(*) FROM sqlite_schema WHERE name='users'");
+            if (stmt == (nint)0) { return false; }
+            try {
+                if (AccountStore.sqlite3_step(stmt) != 100) { return false; }
+                return AccountStore.sqlite3_column_int64(stmt, 0) == 1L;
+            } finally {
+                AccountStore.sqlite3_finalize(stmt);
+            }
+        }
+    }
+
+    public bool TryGetCredentials(string name, out long userId, out byte[] salt, out byte[] hash, out bool dbError) {
+        userId = 0L;
+        salt = new byte[0];
+        hash = new byte[0];
+        dbError = false;
+        lock (syncLock) {
+            if (closed || conn == null || !conn!.IsConnected() || conn!.handle == (nint)0) {
+                dbError = true;
+                return false;
+            }
+            nint stmt = AccountStore.Prepare(conn!.handle, "SELECT id,salt,argon2id_v1 FROM users WHERE name=?");
+            if (stmt == (nint)0) {
+                dbError = true;
+                return false;
+            }
+            try {
+                if (!AccountStore.BindText(stmt, 1, name)) {
+                    dbError = true;
+                    return false;
+                }
+                int step = AccountStore.sqlite3_step(stmt);
+                if (step == 100) {
+                    userId = AccountStore.sqlite3_column_int64(stmt, 0);
+                    salt = AccountStore.ReadBlob(stmt, 1);
+                    hash = AccountStore.ReadBlob(stmt, 2);
+                    return true;
+                }
+                if (step == 101) {
+                    return false;
+                }
+                dbError = true;
+                return false;
+            } finally {
+                AccountStore.sqlite3_finalize(stmt);
+            }
+        }
+    }
+
+    public long IssueSession(string name, long existingOwner, byte[] salt, byte[] hash, byte[] digest, out bool duplicateName, out bool dbError) {
+        duplicateName = false;
+        dbError = false;
+        lock (syncLock) {
+            if (closed || conn == null || !conn!.IsConnected() || conn!.handle == (nint)0) {
+                dbError = true;
+                return 0L;
+            }
+            SqliteConnection db = conn!;
+            nint h = db.handle;
+            if (!AccountStore.ExecSimple(db, "BEGIN IMMEDIATE TRANSACTION")) {
+                dbError = true;
+                return 0L;
+            }
+            bool committed = false;
+            try {
+                long owner = existingOwner;
+                if (owner == 0L) {
+                    nint insUser = AccountStore.Prepare(h, "INSERT INTO users(name,salt,argon2id_v1) VALUES(?,?,?) ON CONFLICT(name) DO NOTHING RETURNING id");
+                    if (insUser == (nint)0) { dbError = true; return 0L; }
+                    try {
+                        if (!AccountStore.BindText(insUser, 1, name)
+                            || !AccountStore.BindBlob(insUser, 2, salt)
+                            || !AccountStore.BindBlob(insUser, 3, hash)) {
+                            dbError = true;
+                            return 0L;
+                        }
+                        int step = AccountStore.sqlite3_step(insUser);
+                        if (step == 101) {
+                            duplicateName = true;
+                            return 0L;
+                        }
+                        if (step != 100) {
+                            dbError = true;
+                            return 0L;
+                        }
+                        owner = AccountStore.sqlite3_column_int64(insUser, 0);
+                    } finally {
+                        AccountStore.sqlite3_finalize(insUser);
+                    }
+                }
+
+                long nowSec = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+
+                // Detach expired session references from bindings before deleting expired sessions.
+                nint clrBind = AccountStore.Prepare(h, "UPDATE bindings SET active_session=NULL WHERE active_session IN (SELECT digest FROM sessions WHERE expires<=?)");
+                if (clrBind == (nint)0) { dbError = true; return 0L; }
+                try {
+                    if (AccountStore.sqlite3_bind_int64(clrBind, 1, nowSec) != 0 || AccountStore.sqlite3_step(clrBind) != 101) {
+                        dbError = true;
+                        return 0L;
+                    }
+                } finally {
+                    AccountStore.sqlite3_finalize(clrBind);
+                }
+
+                nint delExp = AccountStore.Prepare(h, "DELETE FROM sessions WHERE expires<=?");
+                if (delExp == (nint)0) { dbError = true; return 0L; }
+                try {
+                    if (AccountStore.sqlite3_bind_int64(delExp, 1, nowSec) != 0 || AccountStore.sqlite3_step(delExp) != 101) {
+                        dbError = true;
+                        return 0L;
+                    }
+                } finally {
+                    AccountStore.sqlite3_finalize(delExp);
+                }
+
+                nint insSess = AccountStore.Prepare(h, "INSERT INTO sessions(digest,owner,expires) VALUES(?,?,?)");
+                if (insSess == (nint)0) { dbError = true; return 0L; }
+                try {
+                    if (!AccountStore.BindBlob(insSess, 1, digest)
+                        || AccountStore.sqlite3_bind_int64(insSess, 2, owner) != 0
+                        || AccountStore.sqlite3_bind_int64(insSess, 3, nowSec + 86400L) != 0
+                        || AccountStore.sqlite3_step(insSess) != 101) {
+                        dbError = true;
+                        return 0L;
+                    }
+                } finally {
+                    AccountStore.sqlite3_finalize(insSess);
+                }
+
+                if (!AccountStore.ExecSimple(db, "COMMIT")) {
+                    dbError = true;
+                    return 0L;
+                }
+                committed = true;
+                return owner;
+            } finally {
+                if (!committed) {
+                    AccountStore.ExecSimple(db, "ROLLBACK");
+                }
+            }
+        }
+    }
+
+    public long ResolveOrLogoutSession(byte[] digest, bool logout, out bool notFound, out bool dbError) {
+        notFound = false;
+        dbError = false;
+        lock (syncLock) {
+            if (closed || conn == null || !conn!.IsConnected() || conn!.handle == (nint)0) {
+                dbError = true;
+                return 0L;
+            }
+            SqliteConnection db = conn!;
+            nint h = db.handle;
+            if (logout) {
+                if (!AccountStore.ExecSimple(db, "BEGIN IMMEDIATE TRANSACTION")) {
+                    dbError = true;
+                    return 0L;
+                }
+                bool committed = false;
+                try {
+                    nint clr = AccountStore.Prepare(h, "UPDATE bindings SET active_session=NULL WHERE active_session=?");
+                    if (clr == (nint)0) { dbError = true; return 0L; }
+                    try {
+                        if (!AccountStore.BindBlob(clr, 1, digest) || AccountStore.sqlite3_step(clr) != 101) {
+                            dbError = true;
+                            return 0L;
+                        }
+                    } finally {
+                        AccountStore.sqlite3_finalize(clr);
+                    }
+
+                    nint del = AccountStore.Prepare(h, "DELETE FROM sessions WHERE digest=?");
+                    if (del == (nint)0) { dbError = true; return 0L; }
+                    try {
+                        if (!AccountStore.BindBlob(del, 1, digest) || AccountStore.sqlite3_step(del) != 101) {
+                            dbError = true;
+                            return 0L;
+                        }
+                    } finally {
+                        AccountStore.sqlite3_finalize(del);
+                    }
+
+                    if (!AccountStore.ExecSimple(db, "COMMIT")) {
+                        dbError = true;
+                        return 0L;
+                    }
+                    committed = true;
+                    return 0L;
+                } finally {
+                    if (!committed) { AccountStore.ExecSimple(db, "ROLLBACK"); }
+                }
+            }
+
+            long nowSec = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+            nint sel = AccountStore.Prepare(h, "SELECT owner FROM sessions WHERE digest=? AND expires>?");
+            if (sel == (nint)0) {
+                dbError = true;
+                return 0L;
+            }
+            try {
+                if (!AccountStore.BindBlob(sel, 1, digest) || AccountStore.sqlite3_bind_int64(sel, 2, nowSec) != 0) {
+                    dbError = true;
+                    return 0L;
+                }
+                int step = AccountStore.sqlite3_step(sel);
+                if (step == 100) {
+                    return AccountStore.sqlite3_column_int64(sel, 0);
+                }
+                if (step == 101) {
+                    notFound = true;
+                    return 0L;
+                }
+                dbError = true;
+                return 0L;
+            } finally {
+                AccountStore.sqlite3_finalize(sel);
+            }
+        }
+    }
+
+    private static bool ExecOwnerId(nint h, string sql, long owner, string id) {
+        nint stmt = AccountStore.Prepare(h, sql);
+        if (stmt == (nint)0) { return false; }
+        try {
+            return AccountStore.sqlite3_bind_int64(stmt, 1, owner) == 0
+                && AccountStore.BindText(stmt, 2, id)
+                && AccountStore.sqlite3_step(stmt) == 101;
+        } finally {
+            AccountStore.sqlite3_finalize(stmt);
+        }
+    }
+
+    public List<DeviceSnapshot>? MutateAndSnapshot(long owner, string op, string id, string note,
+        byte[]? proofDigest, byte[]? sessionDigest, List<DeviceEntry>? imported, out int errorStatus) {
+        errorStatus = 0;
+        lock (syncLock) {
+            if (closed || conn == null || !conn!.IsConnected() || conn!.handle == (nint)0) {
+                errorStatus = 500;
+                return null;
+            }
+            SqliteConnection db = conn!;
+            nint h = db.handle;
+            if (!AccountStore.ExecSimple(db, "BEGIN IMMEDIATE TRANSACTION")) {
+                errorStatus = 500;
+                return null;
+            }
+            bool committed = false;
+            try {
+                long nowSec = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+
+                if (op == "bind" || op == "heartbeat") {
+                    if (proofDigest == null || sessionDigest == null) {
+                        errorStatus = 500;
+                        return null;
+                    }
+                    if (op == "bind") {
+                        long tick = this.NextSeenTick();
+                        nint insDev = AccountStore.Prepare(h, "INSERT INTO devices(owner,id,note,seen) VALUES(?,?,'',?) ON CONFLICT(owner,id) DO NOTHING");
+                        if (insDev == (nint)0) { errorStatus = 500; return null; }
+                        try {
+                            if (AccountStore.sqlite3_bind_int64(insDev, 1, owner) != 0
+                                || !AccountStore.BindText(insDev, 2, id)
+                                || AccountStore.sqlite3_bind_int64(insDev, 3, tick) != 0
+                                || AccountStore.sqlite3_step(insDev) != 101) {
+                                errorStatus = 500;
+                                return null;
+                            }
+                        } finally {
+                            AccountStore.sqlite3_finalize(insDev);
+                        }
+
+                        nint insBind = AccountStore.Prepare(h, "INSERT INTO bindings(owner,id,proof_digest,updated) SELECT ?,?,?,0 WHERE (SELECT COUNT(*) FROM bindings WHERE owner=?) < ? ON CONFLICT(owner,id) DO NOTHING");
+                        if (insBind == (nint)0) { errorStatus = 500; return null; }
+                        try {
+                            if (AccountStore.sqlite3_bind_int64(insBind, 1, owner) != 0
+                                || !AccountStore.BindText(insBind, 2, id)
+                                || !AccountStore.BindBlob(insBind, 3, proofDigest)
+                                || AccountStore.sqlite3_bind_int64(insBind, 4, owner) != 0
+                                || AccountStore.sqlite3_bind_int64(insBind, 5, (long)(AccountStore.HistoryLimit - 1)) != 0
+                                || AccountStore.sqlite3_step(insBind) != 101) {
+                                errorStatus = 500;
+                                return null;
+                            }
+                        } finally {
+                            AccountStore.sqlite3_finalize(insBind);
+                        }
+                    }
+
+                    nint updBind = AccountStore.Prepare(h, "UPDATE bindings SET active_session=?,updated=? WHERE owner=? AND id=? AND proof_digest=? AND EXISTS (SELECT 1 FROM sessions WHERE digest=? AND owner=? AND expires>?)");
+                    if (updBind == (nint)0) { errorStatus = 500; return null; }
+                    int changes = 0;
+                    try {
+                        if (!AccountStore.BindBlob(updBind, 1, sessionDigest)
+                            || AccountStore.sqlite3_bind_int64(updBind, 2, nowSec) != 0
+                            || AccountStore.sqlite3_bind_int64(updBind, 3, owner) != 0
+                            || !AccountStore.BindText(updBind, 4, id)
+                            || !AccountStore.BindBlob(updBind, 5, proofDigest)
+                            || !AccountStore.BindBlob(updBind, 6, sessionDigest)
+                            || AccountStore.sqlite3_bind_int64(updBind, 7, owner) != 0
+                            || AccountStore.sqlite3_bind_int64(updBind, 8, nowSec) != 0
+                            || AccountStore.sqlite3_step(updBind) != 101) {
+                            errorStatus = 500;
+                            return null;
+                        }
+                        changes = AccountStore.sqlite3_changes(h);
+                    } finally {
+                        AccountStore.sqlite3_finalize(updBind);
+                    }
+                    if (changes != 1) {
+                        errorStatus = 409;
+                        return null;
+                    }
+                } else if (op == "unbind") {
+                    if (!AccountStore.ExecOwnerId(h, "DELETE FROM bindings WHERE owner=? AND id=?", owner, id)) {
+                        errorStatus = 500;
+                        return null;
+                    }
+                } else if (op == "seen") {
+                    long tick = this.NextSeenTick();
+                    nint insSeen = AccountStore.Prepare(h, "INSERT INTO devices(owner,id,note,seen) VALUES(?,?,'',?) ON CONFLICT(owner,id) DO UPDATE SET seen=excluded.seen");
+                    if (insSeen == (nint)0) { errorStatus = 500; return null; }
+                    try {
+                        if (AccountStore.sqlite3_bind_int64(insSeen, 1, owner) != 0
+                            || !AccountStore.BindText(insSeen, 2, id)
+                            || AccountStore.sqlite3_bind_int64(insSeen, 3, tick) != 0
+                            || AccountStore.sqlite3_step(insSeen) != 101) {
+                            errorStatus = 500;
+                            return null;
+                        }
+                    } finally {
+                        AccountStore.sqlite3_finalize(insSeen);
+                    }
+                } else if (op == "edit") {
+                    nint updDev = AccountStore.Prepare(h, "UPDATE devices SET note=? WHERE owner=? AND id=?");
+                    if (updDev == (nint)0) { errorStatus = 500; return null; }
+                    int changes = 0;
+                    try {
+                        if (!AccountStore.BindText(updDev, 1, note)
+                            || AccountStore.sqlite3_bind_int64(updDev, 2, owner) != 0
+                            || !AccountStore.BindText(updDev, 3, id)
+                            || AccountStore.sqlite3_step(updDev) != 101) {
+                            errorStatus = 500;
+                            return null;
+                        }
+                        changes = AccountStore.sqlite3_changes(h);
+                    } finally {
+                        AccountStore.sqlite3_finalize(updDev);
+                    }
+                    if (changes == 0) {
+                        errorStatus = 404;
+                        return null;
+                    }
+                } else if (op == "delete") {
+                    if (!AccountStore.ExecOwnerId(h, "DELETE FROM bindings WHERE owner=? AND id=?", owner, id)
+                        || !AccountStore.ExecOwnerId(h, "DELETE FROM devices WHERE owner=? AND id=?", owner, id)) {
+                        errorStatus = 500;
+                        return null;
+                    }
+                } else if (op == "import") {
+                    long seedTick = this.NextSeenTick();
+                    long oldest = seedTick;
+                    nint minStmt = AccountStore.Prepare(h, "SELECT COALESCE(MIN(seen),?) FROM devices WHERE owner=?");
+                    if (minStmt == (nint)0) { errorStatus = 500; return null; }
+                    try {
+                        if (AccountStore.sqlite3_bind_int64(minStmt, 1, seedTick) != 0
+                            || AccountStore.sqlite3_bind_int64(minStmt, 2, owner) != 0
+                            || AccountStore.sqlite3_step(minStmt) != 100) {
+                            errorStatus = 500;
+                            return null;
+                        }
+                        oldest = AccountStore.sqlite3_column_int64(minStmt, 0);
+                    } finally {
+                        AccountStore.sqlite3_finalize(minStmt);
+                    }
+
+                    if (imported != null && imported!.Count > 0) {
+                        nint impStmt = AccountStore.Prepare(h, "INSERT INTO devices(owner,id,note,seen) VALUES(?,?,?,?) ON CONFLICT(owner,id) DO NOTHING");
+                        if (impStmt == (nint)0) { errorStatus = 500; return null; }
+                        try {
+                            for (int i = 0; i < imported!.Count; i++) {
+                                DeviceEntry entry = imported![i];
+                                nint oneStmt = i == 0 ? impStmt : AccountStore.Prepare(h, "INSERT INTO devices(owner,id,note,seen) VALUES(?,?,?,?) ON CONFLICT(owner,id) DO NOTHING");
+                                if (oneStmt == (nint)0) { errorStatus = 500; return null; }
+                                try {
+                                    if (AccountStore.sqlite3_bind_int64(oneStmt, 1, owner) != 0
+                                        || !AccountStore.BindText(oneStmt, 2, entry.id)
+                                        || !AccountStore.BindText(oneStmt, 3, entry.note)
+                                        || AccountStore.sqlite3_bind_int64(oneStmt, 4, oldest - (long)i - 1L) != 0
+                                        || AccountStore.sqlite3_step(oneStmt) != 101) {
+                                        errorStatus = 500;
+                                        return null;
+                                    }
+                                } finally {
+                                    if (i > 0) { AccountStore.sqlite3_finalize(oneStmt); }
+                                }
+                            }
+                        } finally {
+                            AccountStore.sqlite3_finalize(impStmt);
+                        }
+                    }
+                }
+
+                if (op == "import" || op == "seen" || op == "bind") {
+                    List<string>? excess = null;
+                    nint trimSel = AccountStore.Prepare(h, "SELECT d.id FROM devices d LEFT JOIN bindings b ON b.owner=d.owner AND b.id=d.id WHERE d.owner=? ORDER BY (b.id IS NOT NULL) DESC, d.seen DESC, d.id LIMIT -1 OFFSET ?");
+                    if (trimSel == (nint)0) { errorStatus = 500; return null; }
+                    try {
+                        if (AccountStore.sqlite3_bind_int64(trimSel, 1, owner) != 0
+                            || AccountStore.sqlite3_bind_int64(trimSel, 2, (long)AccountStore.HistoryLimit) != 0) {
+                            errorStatus = 500;
+                            return null;
+                        }
+                        int step = AccountStore.sqlite3_step(trimSel);
+                        while (step == 100) {
+                            if (excess == null) { excess = new List<string>(); }
+                            excess!.Add(AccountStore.ReadText(trimSel, 0));
+                            step = AccountStore.sqlite3_step(trimSel);
+                        }
+                        if (step != 101) {
+                            errorStatus = 500;
+                            return null;
+                        }
+                    } finally {
+                        AccountStore.sqlite3_finalize(trimSel);
+                    }
+                    if (excess != null) {
+                        for (int i = 0; i < excess!.Count; i++) {
+                            string exId = excess![i];
+                            if (!AccountStore.ExecOwnerId(h, "DELETE FROM bindings WHERE owner=? AND id=?", owner, exId)
+                                || !AccountStore.ExecOwnerId(h, "DELETE FROM devices WHERE owner=? AND id=?", owner, exId)) {
+                                errorStatus = 500;
+                                return null;
+                            }
+                        }
+                    }
+                }
+
+                long snapNowSec = DateTime.GetCurrentUnixMilliseconds() / 1000L;
+                List<DeviceSnapshot> result = new List<DeviceSnapshot>();
+                nint snapStmt = AccountStore.Prepare(h,
+                    "SELECT d.id, d.note, CASE WHEN b.id IS NULL THEN '' WHEN b.updated>? AND s.expires>? THEN 'online' ELSE 'offline' END "
+                    + "FROM devices d LEFT JOIN bindings b ON b.owner=d.owner AND b.id=d.id "
+                    + "LEFT JOIN sessions s ON s.digest=b.active_session AND s.owner=d.owner "
+                    + "WHERE d.owner=? ORDER BY d.seen DESC, d.id LIMIT ?");
+                if (snapStmt == (nint)0) { errorStatus = 500; return null; }
+                try {
+                    if (AccountStore.sqlite3_bind_int64(snapStmt, 1, snapNowSec - 90L) != 0
+                        || AccountStore.sqlite3_bind_int64(snapStmt, 2, snapNowSec) != 0
+                        || AccountStore.sqlite3_bind_int64(snapStmt, 3, owner) != 0
+                        || AccountStore.sqlite3_bind_int64(snapStmt, 4, (long)AccountStore.HistoryLimit) != 0) {
+                        errorStatus = 500;
+                        return null;
+                    }
+                    int step = AccountStore.sqlite3_step(snapStmt);
+                    while (step == 100) {
+                        string rowId = AccountStore.ReadText(snapStmt, 0);
+                        string rowNote = AccountStore.ReadText(snapStmt, 1);
+                        string rowPres = AccountStore.ReadText(snapStmt, 2);
+                        result.Add(new DeviceSnapshot(rowId, rowNote, rowPres));
+                        step = AccountStore.sqlite3_step(snapStmt);
+                    }
+                    if (step != 101) {
+                        errorStatus = 500;
+                        return null;
+                    }
+                } finally {
+                    AccountStore.sqlite3_finalize(snapStmt);
+                }
+
+                if (!AccountStore.ExecSimple(db, "COMMIT")) {
+                    errorStatus = 500;
+                    return null;
+                }
+                committed = true;
+                return result;
+            } finally {
+                if (!committed) {
+                    AccountStore.ExecSimple(db, "ROLLBACK");
+                }
+            }
+        }
+    }
+}

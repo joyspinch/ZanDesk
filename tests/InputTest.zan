@@ -9,7 +9,13 @@ using System.Text;
 class InputTest {
     public static void Main() {
         InputTest.Check(MacKeyMap.VirtualKey(323) == 8 && MacKeyMap.Flags(323) == 0x100000L && MacKeyMap.VirtualKey(342) == 9 &&
-            MacKeyMap.VirtualKey(345) == 6 && MacKeyMap.Flags(345) == 0x120000L && MacKeyMap.VirtualKey(337) == -1, "Mac command mapping");
+            MacKeyMap.VirtualKey(345) == 6 && MacKeyMap.Flags(345) == 0x120000L && MacKeyMap.VirtualKey(337) == -1 &&
+            MacKeyMap.VirtualKey(322) == -1 && MacKeyMap.VirtualKey(324) == 2 && MacKeyMap.VirtualKey(331) == 40 &&
+            MacKeyMap.VirtualKey(332) == 37 && MacKeyMap.VirtualKey(334) == 45 && MacKeyMap.VirtualKey(338) == 15 &&
+            MacKeyMap.VirtualKey(340) == 17 && MacKeyMap.VirtualKey(343) == 13 &&
+            MacKeyMap.VirtualKey(512 + 9) == 48 && MacKeyMap.Flags(512 + 9) == 0x020000L &&
+            MacKeyMap.VirtualKey(512 + 37) == 123 && MacKeyMap.Flags(512 + 37) == 0x020000L &&
+            MacKeyMap.VirtualKey(512 + 33) == -1, "Mac command and shift mapping");
         #if WINDOWS && ZANDESK_INPUT_TEST
         InputTest.ResetWindows();
         InputTest.TestValidation();
@@ -187,7 +193,22 @@ class InputTest {
             InputTest.WinKey(0, 0, key, 0, flags);
             InputTest.WinKey(0, 1, key, 0, flags | 2);
         }
-        string chords = "ACVXZYSF";
+        InputTest.ResetWindows();
+        InputTest.Check(MouseOutput.Press(0, 9999) && MouseOutput.IsHeld() && InputTest.counts[0] == 2, "Windows stream press");
+        InputTest.WinMouse(0, 0, 0x8001, 0, 65535, 0);
+        InputTest.WinMouse(0, 1, 2, 0, 0, 0);
+        InputTest.Check(MouseOutput.DragTo(9999, 0) && MouseOutput.IsHeld() && InputTest.counts[1] == 1, "Windows stream drag move");
+        InputTest.WinMouse(1, 0, 0xA001, 65535, 0, 0);
+        InputTest.Check(MouseOutput.Release(9999, 9999) && !MouseOutput.IsHeld() && InputTest.counts[2] == 2, "Windows stream release");
+        InputTest.WinMouse(2, 0, 0xA001, 65535, 65535, 0);
+        InputTest.WinMouse(2, 1, 4, 0, 0, 0);
+        InputTest.ResetWindows();
+        InputTest.Check(MouseOutput.Press(5000, 5000) && MouseOutput.IsHeld(), "Windows watchdog press");
+        MouseOutput.ReleaseHeld();
+        InputTest.Check(!MouseOutput.IsHeld() && InputTest.sends == 2 && InputTest.counts[1] == 1, "Windows watchdog release");
+        InputTest.WinMouse(1, 0, 4, 0, 0, 0);
+
+        string chords = "ACDFHKLNOPRSTVWXYZ";
         for (int i = 0; i < chords.Length; i++) {
             int letter = chords[i];
             InputTest.ResetWindows();
@@ -196,6 +217,17 @@ class InputTest {
             InputTest.WinKey(0, 1, letter, 0, 0);
             InputTest.WinKey(0, 2, letter, 0, 2);
             InputTest.WinKey(0, 3, 17, 0, 2);
+        }
+        int[] shiftNavs = new int[] { 9, 35, 36, 37, 38, 39, 40 };
+        for (int i = 0; i < shiftNavs.Length; i++) {
+            int nav = shiftNavs[i];
+            int extFlags = nav >= 35 ? 1 : 0;
+            InputTest.ResetWindows();
+            InputTest.Check(MouseOutput.Key(512 + nav) && InputTest.counts[0] == 4, "allowed Windows Shift nav");
+            InputTest.WinKey(0, 0, 16, 0, 0);
+            InputTest.WinKey(0, 1, nav, 0, extFlags);
+            InputTest.WinKey(0, 2, nav, 0, extFlags | 2);
+            InputTest.WinKey(0, 3, 16, 0, 2);
         }
         InputTest.ResetWindows();
         InputTest.prefix = 2;

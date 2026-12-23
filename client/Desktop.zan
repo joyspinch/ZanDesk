@@ -99,6 +99,7 @@ public partial class DeskDesktop : AppLoopParticipant {
     private Control header = new Control();
     private Control hostPermission = new Control();
     private Label hostPermissionNote = new Label();
+    private Button immersiveToggle = new Button();
     private Button toolsToggle = new Button();
     private Button pointerTab = new Button();
     private Button keyboardTab = new Button();
@@ -117,6 +118,7 @@ public partial class DeskDesktop : AppLoopParticipant {
     private Label pointerHint = new Label();
     private Label toolsNotice = new Label();
     private Input remoteText = new Input();
+    private bool immersive;
     private bool toolsOpen;
     private string toolPanel = "pointer";
     private string toolFeedback = "";
@@ -126,6 +128,7 @@ public partial class DeskDesktop : AppLoopParticipant {
     private int pointerX = DeskDesktop.PointerCenter;
     private int pointerY = DeskDesktop.PointerCenter;
     private bool dragArmed;
+    private bool liveDragging;
     private int dragX;
     private int dragY;
     private bool pressActive;
@@ -152,7 +155,7 @@ public partial class DeskDesktop : AppLoopParticipant {
 
 #if !ZANDESK_TAB_TEST
     public static void Main() {
-#if WINDOWS || (LINUX && !ANDROID)
+#if WINDOWS || MACOS || (LINUX && !ANDROID)
         // Release check runs before creating a window, profile or session.
         if (Environment.GetEnvironmentVariable("ZANDESK_CHECK_RESOURCES") == "1") {
             try {
@@ -306,6 +309,7 @@ public partial class DeskDesktop : AppLoopParticipant {
         handlers.Add("restore-default", this.RestoreDefault);
         handlers.Add("theme", this.ToggleTheme);
         handlers.Add("click-mode", this.ToggleClickMode);
+        handlers.Add("immersive-toggle", this.ToggleImmersive);
         handlers.Add("tools-toggle", this.ToggleTools);
         handlers.AddArg("tool-tab", this.SelectTool);
         handlers.AddArg("pointer-mode", this.SelectPointerMode);
@@ -318,6 +322,9 @@ public partial class DeskDesktop : AppLoopParticipant {
             throw new FileNotFoundException("缺少内嵌窗口设计稿：" + DeskDesktop.WindowDocument);
         }
         string markup = File.ReadAllText(DeskDesktop.WindowDocument);
+        if (markup == null || markup.Length == 0) {
+            throw new FileNotFoundException("内嵌窗口设计稿读取为空：" + DeskDesktop.WindowDocument);
+        }
 #if MACOS || IOS
         markup = markup.Replace("Ctrl+Y", "⌘⇧Z").Replace("Ctrl+", "⌘");
 #endif
@@ -396,6 +403,7 @@ public partial class DeskDesktop : AppLoopParticipant {
         header = root.Find("desk-header");
         hostPermission = root.Find("host-permission");
         hostPermissionNote = (Label)root.Find("host-permission-note");
+        immersiveToggle = (Button)root.Find("immersive-toggle");
         toolsToggle = (Button)root.Find("tools-toggle");
         pointerTab = (Button)root.Find("pointer-tab");
         keyboardTab = (Button)root.Find("keyboard-tab");
@@ -678,6 +686,7 @@ public partial class DeskDesktop : AppLoopParticipant {
             image.SetControllable(false);
             image.ClearFrame();
             filePath = ""; fileHint = ""; fileSession = 0;
+            immersive = false;
             toolsOpen = false; toolFeedback = ""; observedToolStatus = "";
             confirmQuickUntil = 0;
             if (serverSettings.Visible) { this.SetSettingsShown(false); }
@@ -686,7 +695,8 @@ public partial class DeskDesktop : AppLoopParticipant {
             previousState = -1;
         }
         int count = tabs.Count();
-        this.SetShown(document!.Find("session-tabs"), count > 0 && !devices.Opened());
+        bool hideTabsForImmersive = immersive && session.State() == DeskDesktop.Connected && !session.Host();
+        this.SetShown(document!.Find("session-tabs"), count > 0 && !devices.Opened() && !hideTabsForImmersive);
         if (count != shownCount) {
             shownCount = count;
             bool share = tabs.CanShare();
@@ -741,7 +751,7 @@ public partial class DeskDesktop : AppLoopParticipant {
     private void ToggleTheme() {
         if (window == null) { return; }
         bool dark = !window!.HostIsDark();
-        if (!window!.Skin.UseSkin(dark ? "obsidian" : Skin.DefaultName())) {
+        if (!window!.UseSkin(dark ? "obsidian" : Skin.DefaultName())) {
             window!.ApplyTheme(new Theme(dark), dark);
         }
         this.UpdateThemeLabel();
@@ -844,6 +854,19 @@ public partial class DeskDesktop : AppLoopParticipant {
         this.Refresh();
     }
 
+    private void ToggleImmersive() {
+        if (session.State() != DeskDesktop.Connected || session.Host()) { return; }
+        this.FlushTap();
+        immersive = !immersive;
+        if (immersive && toolsOpen) {
+            toolsOpen = false;
+            this.ClearRemoteText();
+            this.CancelPointerInput();
+            toolFeedback = "";
+        }
+        this.Refresh();
+    }
+
     private void ToggleTools() {
         if (!this.MayControl() && !this.MayUseClipboard()) { return; }
         this.FlushTap();
@@ -894,10 +917,14 @@ public partial class DeskDesktop : AppLoopParticipant {
 #if ANDROID
         twoFingers = false;
 #endif
+        if ((liveDragging || dragArmed) && this.MayUseInputTools()) {
+            session.ReleasePointer(pointerX, pointerY);
+        }
         if (window != null && window!.GetCapturedPointer() == image) { window!.ReleasePointerCapture(); }
         pressActive = false;
         pressMoved = false;
         heldRight = false;
+        liveDragging = false;
         holdDeadline = 0;
         tapDeadline = 0;
         dragArmed = false;
@@ -1080,13 +1107,12 @@ public partial class DeskDesktop : AppLoopParticipant {
         if (command == "drag") {
             if (dragArmed) {
                 dragArmed = false;
-                if (dragX != pointerX || dragY != pointerY) {
-                    this.ReportTool(session.Drag(dragX, dragY, pointerX, pointerY));
-                }
+                this.ReportTool(session.ReleasePointer(pointerX, pointerY));
             } else {
                 dragArmed = true;
                 dragX = pointerX;
                 dragY = pointerY;
+                this.ReportTool(session.PressPointer(pointerX, pointerY));
             }
             this.Refresh();
         } else if (dragArmed) {
@@ -1139,7 +1165,18 @@ public partial class DeskDesktop : AppLoopParticipant {
         lastY = e.y;
         if (x == pointerX && y == pointerY) { return; }
         this.PointAt(x, y);
-        if (trackpad && !dragArmed) { this.ReportTool(session.Move(x, y)); }
+        if (dragArmed) {
+            this.ReportTool(session.DragPointer(x, y));
+        } else if (trackpad) {
+            this.ReportTool(session.Move(x, y));
+        } else if (!DeskDesktop.MobileDevice() && !e.IsTouch()) {
+            if (!liveDragging) {
+                liveDragging = session.PressPointer(startX, startY);
+            }
+            if (liveDragging) {
+                this.ReportTool(session.DragPointer(x, y));
+            }
+        }
     }
 
     private void HandleImageInput(Control sender, RoutedEventArgs e) {
@@ -1223,7 +1260,11 @@ public partial class DeskDesktop : AppLoopParticipant {
             pressActive = false;
             holdDeadline = 0;
             if (window != null && window!.GetCapturedPointer() == image) { window!.ReleasePointerCapture(); }
-            if (heldRight || pressMoved) {
+            if (liveDragging) {
+                liveDragging = false;
+                this.ReportTool(session.ReleasePointer(pointerX, pointerY));
+                e.Handle();
+            } else if (heldRight || pressMoved) {
                 // 触屏另有起止按钮。系统多指切换可能投递一个合成抬起。
                 if (pressMoved && !trackpad && !dragArmed && !DeskDesktop.MobileDevice() && !e.IsTouch()
                         && (startX != pointerX || startY != pointerY)) {
@@ -1300,6 +1341,9 @@ public partial class DeskDesktop : AppLoopParticipant {
         this.SetShown(quality, !host && ready && session.QualityReady());
         if (!host && toolsOpen && ready) { DeskDesktop.SetText(quality, "切换画质 · " + session.Quality()); }
         this.SetShown(toggleControl, !suspended && host && session.CanControl() && !session.FileBusy());
+        this.SetShown(immersiveToggle, connected && !host);
+        DeskDesktop.SetText(immersiveToggle, immersive ? "退出沉浸" : "沉浸");
+        this.SetSelected(immersiveToggle, immersive);
         this.SetShown(toolsToggle, ready || legacy);
         this.SetShown(tools, toolsOpen && (ready || legacy));
         this.SetShown(toolTabs, enhanced);
@@ -1370,6 +1414,7 @@ public partial class DeskDesktop : AppLoopParticipant {
                 filePath = ""; fileHint = "";
                 this.ResetRemoteInput();
                 session.DismissClipboard();
+                immersive = false;
                 toolsOpen = false;
                 toolFeedback = "";
                 observedToolStatus = "";
@@ -1378,6 +1423,7 @@ public partial class DeskDesktop : AppLoopParticipant {
             document!.SwitchClass("desk-live", connected);
             window?.RequestRedraw();
         }
+        document!.SwitchClass("desk-immersive", connected && !host && immersive);
         string message = session.Status();
         string code = "";
         string password = "";

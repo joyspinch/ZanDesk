@@ -1,0 +1,649 @@
+// Migrated from accounts/tls.go, accounts/key_unix.go & accounts/key_windows.go.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Zan.Net.Tls;
+using Zan.Security.Cryptography;
+
+public class ManagedIpCert {
+    private object syncLock = new object();
+    private EcKey ecKey;
+    private uint ipv4Be;
+    private X509Certificate? currentLeaf;
+    private long currentNotBefore;
+    private long currentNotAfter;
+    private byte[]? currentSerial;
+
+    public ManagedIpCert(EcKey key, uint ipBe) {
+        ecKey = key;
+        ipv4Be = ipBe;
+    }
+
+    public EcKey PrivateKey() { return ecKey; }
+    public byte[]? CurrentSerial() { lock (syncLock) { return currentSerial; } }
+    public long CurrentNotAfter() { lock (syncLock) { return currentNotAfter; } }
+
+    public X509Certificate? Current(long nowUnixSec, out string error) {
+        error = "";
+        lock (syncLock) {
+            if (currentLeaf != null && nowUnixSec >= currentNotBefore && (nowUnixSec + 7L * 86400L) < currentNotAfter) {
+                return currentLeaf;
+            }
+            byte[] serial = new byte[16];
+            if (RandomNumberGenerator.Fill(serial, 16) != 16) {
+                error = "cannot generate certificate serial";
+                return null;
+            }
+            serial[0] = (byte)((serial[0] & 0x7F) | 0x01); // Ensure positive 16-byte DER INTEGER
+
+            long notBefore = nowUnixSec - 300L;
+            long notAfter = nowUnixSec + 30L * 86400L;
+            byte[]? der = ServerTls.BuildSelfSignedP256IpCertDer(ecKey, ipv4Be, serial, notBefore, notAfter);
+            if (der == null) {
+                error = "cannot encode X.509 IP certificate";
+                return null;
+            }
+            X509Certificate? parsed = X509Certificate.ParseForTls(der!, der!.Length);
+            if (parsed == null) {
+                error = "generated X.509 IP certificate failed self-verification";
+                return null;
+            }
+            currentLeaf = parsed;
+            currentNotBefore = notBefore;
+            currentNotAfter = notAfter;
+            currentSerial = serial;
+            return parsed;
+        }
+    }
+
+    public TlsContext? BuildTlsContext(long nowUnixSec, out string error) {
+        X509Certificate? leaf = this.Current(nowUnixSec, out error);
+        if (leaf == null) { return null; }
+        TlsContext ctx = new TlsContext();
+        ctx.server = true;
+        List<X509Certificate> chain = new List<X509Certificate>();
+        chain.Add(leaf!);
+        ctx.cachedChain = chain;
+        ctx.cachedCert = leaf!;
+        ctx.cachedEcKey = ecKey;
+        return ctx;
+    }
+}
+
+public class ServerTls {
+    public bool enabled;
+    public TlsContext? fixedContext;
+    public ManagedIpCert? managedCert;
+
+    #if WINDOWS
+    [DllImport("advapi32", EntryPoint = "OpenProcessToken")]
+    private static extern int WinOpenProcessToken(nint processHandle, uint desiredAccess, nint tokenHandleOut);
+    [DllImport("kernel32", EntryPoint = "GetCurrentProcess")]
+    private static extern nint WinGetCurrentProcess();
+    [DllImport("advapi32", EntryPoint = "GetTokenInformation")]
+    private static extern int WinGetTokenInformation(nint tokenHandle, int infoClass, nint tokenInfo, uint infoLen, nint returnLen);
+    [DllImport("advapi32", EntryPoint = "ConvertSidToStringSidW")]
+    private static extern int WinConvertSidToStringSidW(nint sid, nint strSidOut);
+    [DllImport("advapi32", EntryPoint = "ConvertStringSecurityDescriptorToSecurityDescriptorW")]
+    private static extern int WinConvertStringSdW(nint sddl, uint revision, nint sdOut, nint sdSizeOut);
+    [DllImport("kernel32", EntryPoint = "CreateFileW")]
+    private static extern nint WinCreateFileW(nint fileName, uint access, uint share, nint secAttrs, uint disposition, uint flags, nint templateFile);
+    [DllImport("kernel32", EntryPoint = "WriteFile")]
+    private static extern int WinWriteFile(nint hFile, nint buf, uint toWrite, nint writtenOut, nint overlapped);
+    [DllImport("kernel32", EntryPoint = "FlushFileBuffers")]
+    private static extern int WinFlushFileBuffers(nint hFile);
+    [DllImport("kernel32", EntryPoint = "CloseHandle")]
+    private static extern int WinCloseHandle(nint hObject);
+    [DllImport("kernel32", EntryPoint = "LocalFree")]
+    private static extern nint WinLocalFree(nint hMem);
+    [DllImport("advapi32", EntryPoint = "GetNamedSecurityInfoW")]
+    private static extern uint WinGetNamedSecurityInfoW(nint objName, int objType, uint secInfo, nint ppsidOwner, nint ppsidGroup, nint ppDacl, nint ppSacl, nint ppSecDesc);
+    [DllImport("advapi32", EntryPoint = "GetAce")]
+    private static extern int WinGetAce(nint acl, uint aceIndex, nint aceOut);
+    [DllImport("advapi32", EntryPoint = "EqualSid")]
+    private static extern int WinEqualSid(nint sid1, nint sid2);
+    [DllImport("advapi32", EntryPoint = "IsWellKnownSid")]
+    private static extern int WinIsWellKnownSid(nint sid, int wellKnownSidType);
+    #else
+    [DllImport("crt", EntryPoint = "open", Variadic = true)]
+    private static extern int PosixOpen(string path, int flags);
+    [DllImport("crt", EntryPoint = "write")]
+    private static extern nint PosixWrite(int fd, nint buf, ulong count);
+    [DllImport("crt", EntryPoint = "fsync")]
+    private static extern int PosixFsync(int fd);
+    [DllImport("crt", EntryPoint = "close")]
+    private static extern int PosixClose(int fd);
+    [DllImport("crt", EntryPoint = "chmod")]
+    private static extern int PosixChmod(string path, int mode);
+    [DllImport("crt", EntryPoint = "fchmod")]
+    private static extern int PosixFchmod(int fd, int mode);
+    #if (MACOS || IOS) && X86_64
+    [DllImport("crt", EntryPoint = "lstat$INODE64")]
+    private static extern int PosixLstat(string path, nint statBuf);
+    #else
+    [DllImport("crt", EntryPoint = "lstat")]
+    private static extern int PosixLstat(string path, nint statBuf);
+    #endif
+    #endif
+
+    public TlsContext? ActiveContext(out string error) {
+        error = "";
+        if (!enabled) { return null; }
+        if (fixedContext != null) { return fixedContext; }
+        if (managedCert != null) {
+            return managedCert!.BuildTlsContext(DateTime.GetCurrentUnixMilliseconds() / 1000L, out error);
+        }
+        error = "TLS context unavailable";
+        return null;
+    }
+
+    public static bool EnsurePrivateDirectory(string dir) {
+        try {
+            if (!Directory.Exists(dir)) {
+                Directory.CreateDirectoryRecursive(dir);
+            }
+            #if !WINDOWS
+            ServerTls.PosixChmod(dir, 448); // 0700
+            #endif
+            return Directory.Exists(dir);
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public static bool EnsurePrivateDbFile(string path) {
+        try {
+            if (Directory.Exists(path)) { return false; }
+            if (!File.Exists(path)) {
+                byte[] empty = new byte[0];
+                if (!ServerTls.WriteExclusivePrivateFile(path, empty) && !File.Exists(path)) {
+                    return false;
+                }
+            }
+            #if !WINDOWS
+            ServerTls.PosixChmod(path, 384); // 0600
+            #endif
+            return File.Exists(path);
+        } catch (Exception) {
+            return false;
+        }
+    }
+
+    public static bool IsRegularAndPrivateKeyFile(string path) {
+        #if WINDOWS
+        nint tokBox = NativeMemory.Alloc(64);
+        if (tokBox == (nint)0) { return false; }
+        nint token = (nint)0;
+        nint sd = (nint)0;
+        nint widePath = (nint)0;
+        try {
+            NativeMemory.Fill(tokBox, 0, 64);
+            if (ServerTls.WinOpenProcessToken(ServerTls.WinGetCurrentProcess(), 8U, tokBox) == 0) { return false; }
+            token = NativeMemory.At<nint>(tokBox, 0L);
+            byte[] userBuf = new byte[256];
+            if (ServerTls.WinGetTokenInformation(token, 1, (nint)userBuf, 256U, tokBox + (nint)8) == 0) { return false; }
+            nint userSid = NativeMemory.At<nint>((nint)userBuf, 0L);
+            if (userSid == (nint)0 || !File.Exists(path) || Directory.Exists(path)) { return false; }
+
+            widePath = Marshal.StringToHGlobalUni(path);
+            if (widePath == (nint)0) { return false; }
+            nint pDaclOut = tokBox + (nint)16;
+            nint pSdOut = tokBox + (nint)24;
+            if (ServerTls.WinGetNamedSecurityInfoW(widePath, 1, 4U, (nint)0, (nint)0, pDaclOut, (nint)0, pSdOut) != 0U) {
+                return false;
+            }
+            sd = NativeMemory.At<nint>(pSdOut, 0L);
+            nint dacl = NativeMemory.At<nint>(pDaclOut, 0L);
+            if (dacl == (nint)0) { return false; }
+            int aceCount = (int)NativeMemory.At<ushort>(dacl + (nint)4, 0L) & 0xFFFF;
+            nint acePtrOut = tokBox + (nint)32;
+            for (int i = 0; i < aceCount; i++) {
+                if (ServerTls.WinGetAce(dacl, (uint)i, acePtrOut) == 0) { return false; }
+                nint ace = NativeMemory.At<nint>(acePtrOut, 0L);
+                if (ace == (nint)0) { return false; }
+                int aceType = NativeMemory.At<byte>(ace, 0L) & 255;
+                if (aceType != 0) { return false; }
+                nint aceSid = ace + (nint)8;
+                if (ServerTls.WinEqualSid(aceSid, userSid) == 0 && ServerTls.WinIsWellKnownSid(aceSid, 22) == 0) {
+                    return false;
+                }
+            }
+            return true;
+        } finally {
+            if (widePath != (nint)0) { Marshal.FreeHGlobal(widePath); }
+            if (sd != (nint)0) { ServerTls.WinLocalFree(sd); }
+            if (token != (nint)0) { ServerTls.WinCloseHandle(token); }
+            NativeMemory.Free(tokBox);
+        }
+        #else
+        byte[] statBuf = new byte[256];
+        if (ServerTls.PosixLstat(path, (nint)statBuf) != 0) { return false; }
+        int mode = 0;
+        #if MACOS || IOS
+        mode = (int)NativeMemory.At<ushort>((nint)statBuf + (nint)4, 0L) & 0xFFFF;
+        #elif ARM64
+        mode = NativeMemory.At<int>((nint)statBuf + (nint)16, 0L);
+        #else
+        mode = NativeMemory.At<int>((nint)statBuf + (nint)24, 0L);
+        #endif
+        bool isRegular = (mode & 0xF000) == 0x8000;
+        bool isPrivate = (mode & 63) == 0;
+        return isRegular && isPrivate;
+        #endif
+    }
+
+    public static bool WriteExclusivePrivateFile(string path, byte[] content) {
+        #if WINDOWS
+        nint scratch = NativeMemory.Alloc(96);
+        if (scratch == (nint)0) { return false; }
+        nint token = (nint)0;
+        nint strSid = (nint)0;
+        nint sd = (nint)0;
+        nint wideSddl = (nint)0;
+        nint widePath = (nint)0;
+        nint hFile = (nint)(-1);
+        try {
+            NativeMemory.Fill(scratch, 0, 96);
+            if (ServerTls.WinOpenProcessToken(ServerTls.WinGetCurrentProcess(), 8U, scratch) == 0) { return false; }
+            token = NativeMemory.At<nint>(scratch, 0L);
+            byte[] userBuf = new byte[256];
+            if (ServerTls.WinGetTokenInformation(token, 1, (nint)userBuf, 256U, scratch + (nint)8) == 0) { return false; }
+            nint userSid = NativeMemory.At<nint>((nint)userBuf, 0L);
+            if (ServerTls.WinConvertSidToStringSidW(userSid, scratch + (nint)16) == 0) { return false; }
+            strSid = NativeMemory.At<nint>(scratch + (nint)16, 0L);
+            string? sidText = Marshal.PtrToStringUni(strSid);
+            if (sidText == null || sidText! == "") { return false; }
+            string sddl = "D:P(A;;FA;;;SY)(A;;FA;;;" + sidText! + ")";
+            wideSddl = Marshal.StringToHGlobalUni(sddl);
+            if (ServerTls.WinConvertStringSdW(wideSddl, 1U, scratch + (nint)24, scratch + (nint)32) == 0) { return false; }
+            sd = NativeMemory.At<nint>(scratch + (nint)24, 0L);
+
+            nint sa = scratch + (nint)40;
+            int saSize = sizeof(nint) == 8 ? 24 : 12;
+            NativeMemory.At<int>(sa, 0L) = saSize;
+            NativeMemory.At<nint>(sa + (nint)sizeof(nint), 0L) = sd;
+            NativeMemory.At<int>(sa + (nint)(2 * sizeof(nint)), 0L) = 0;
+
+            widePath = Marshal.StringToHGlobalUni(path);
+            hFile = ServerTls.WinCreateFileW(widePath, 0x40000000U, 0U, sa, 1U, 0x80U, (nint)0);
+            if (hFile == (nint)(-1) || hFile == (nint)0) { return false; }
+            nint writtenPtr = scratch + (nint)72;
+            if (ServerTls.WinWriteFile(hFile, (nint)content, (uint)content.Length, writtenPtr, (nint)0) == 0) { return false; }
+            if (NativeMemory.At<int>(writtenPtr, 0L) != content.Length) { return false; }
+            ServerTls.WinFlushFileBuffers(hFile);
+            ServerTls.WinCloseHandle(hFile);
+            hFile = (nint)(-1);
+            return ServerTls.IsRegularAndPrivateKeyFile(path);
+        } finally {
+            if (hFile != (nint)(-1) && hFile != (nint)0) { ServerTls.WinCloseHandle(hFile); }
+            if (widePath != (nint)0) { Marshal.FreeHGlobal(widePath); }
+            if (wideSddl != (nint)0) { Marshal.FreeHGlobal(wideSddl); }
+            if (sd != (nint)0) { ServerTls.WinLocalFree(sd); }
+            if (strSid != (nint)0) { ServerTls.WinLocalFree(strSid); }
+            if (token != (nint)0) { ServerTls.WinCloseHandle(token); }
+            NativeMemory.Free(scratch);
+        }
+        #else
+        #if MACOS || IOS
+        int openFlags = 0x0A01;
+        #else
+        int openFlags = 0x00C1;
+        #endif
+        int fd = ServerTls.PosixOpen(path, openFlags, 384);
+        if (fd < 0) { return false; }
+        bool ok = false;
+        try {
+            if (ServerTls.PosixFchmod(fd, 384) != 0) { return false; }
+            int pos = 0;
+            while (pos < content.Length) {
+                nint w = ServerTls.PosixWrite(fd, (nint)content + (nint)pos, (ulong)(content.Length - pos));
+                if (w <= 0) { return false; }
+                pos += (int)w;
+            }
+            ServerTls.PosixFsync(fd);
+            ok = true;
+        } finally {
+            ServerTls.PosixClose(fd);
+        }
+        return ok && ServerTls.IsRegularAndPrivateKeyFile(path);
+        #endif
+    }
+
+    public static string EncodePkcs8P256Pem(byte[] d32, byte[] pub65) {
+        byte[] bitStrPayload = new byte[1 + pub65.Length];
+        bitStrPayload[0] = 0;
+        Buffer.BlockCopy(pub65, 0, bitStrPayload, 1, pub65.Length);
+
+        List<byte[]> sec1Parts = new List<byte[]>();
+        sec1Parts.Add(new byte[] { 0x02, 0x01, 0x01 });
+        sec1Parts.Add(ServerTls.WrapDerTlv(0x04, d32));
+        sec1Parts.Add(ServerTls.WrapDerTlv(0xA1, ServerTls.WrapDerTlv(0x03, bitStrPayload)));
+        byte[] sec1 = ServerTls.WrapDerTlv(0x30, ServerTls.ConcatBytes(sec1Parts));
+
+        byte[] algId = new byte[] {
+            0x30, 0x13,
+            0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+            0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07
+        };
+        List<byte[]> pkcs8Parts = new List<byte[]>();
+        pkcs8Parts.Add(new byte[] { 0x02, 0x01, 0x00 });
+        pkcs8Parts.Add(algId);
+        pkcs8Parts.Add(ServerTls.WrapDerTlv(0x04, sec1));
+        byte[] pkcs8 = ServerTls.WrapDerTlv(0x30, ServerTls.ConcatBytes(pkcs8Parts));
+
+        string b64 = Base64.Encode(Buffer.GetString(pkcs8, 0, pkcs8.Length), pkcs8.Length);
+        StringBuilder sb = new StringBuilder();
+        sb.Append("-----BEGIN PRIVATE KEY-----\n");
+        for (int pos = 0; pos < b64.Length; pos += 64) {
+            int chunk = b64.Length - pos;
+            if (chunk > 64) { chunk = 64; }
+            sb.Append(b64.Substring(pos, chunk)).Append("\n");
+        }
+        sb.Append("-----END PRIVATE KEY-----\n");
+        return sb.ToString();
+    }
+
+    private static byte[] WrapDerTlv(int tag, byte[] content) {
+        int len = content.Length;
+        int hdrLen = len < 128 ? 2 : (len < 256 ? 3 : 4);
+        byte[] outBytes = new byte[hdrLen + len];
+        outBytes[0] = (byte)tag;
+        if (len < 128) {
+            outBytes[1] = (byte)len;
+        } else if (len < 256) {
+            outBytes[1] = 0x81;
+            outBytes[2] = (byte)len;
+        } else {
+            outBytes[1] = 0x82;
+            outBytes[2] = (byte)((len >> 8) & 255);
+            outBytes[3] = (byte)(len & 255);
+        }
+        if (len > 0) {
+            Buffer.BlockCopy(content, 0, outBytes, hdrLen, len);
+        }
+        return outBytes;
+    }
+
+    private static byte[] ConcatBytes(List<byte[]> parts) {
+        int total = 0;
+        for (int i = 0; i < parts.Count; i++) { total += parts[i].Length; }
+        byte[] res = new byte[total];
+        int pos = 0;
+        for (int i = 0; i < parts.Count; i++) {
+            byte[] p = parts[i];
+            if (p.Length > 0) {
+                Buffer.BlockCopy(p, 0, res, pos, p.Length);
+                pos += p.Length;
+            }
+        }
+        return res;
+    }
+
+    private static string Pad2(int v) {
+        return v < 10 ? ("0" + Convert.ToString(v)) : Convert.ToString(v);
+    }
+
+    private static byte[] EncodeAsn1Time(long unixSec) {
+        DateTime dt = DateTime.FromUnixSeconds(unixSec);
+        int y = dt.year;
+        string body;
+        int tag;
+        if (y >= 1950 && y <= 2049) {
+            tag = 23; // UTCTime
+            body = ServerTls.Pad2(y % 100) + ServerTls.Pad2(dt.month) + ServerTls.Pad2(dt.day)
+                + ServerTls.Pad2(dt.hour) + ServerTls.Pad2(dt.minute) + ServerTls.Pad2(dt.second) + "Z";
+        } else {
+            tag = 24; // GeneralizedTime
+            body = Convert.ToString(y) + ServerTls.Pad2(dt.month) + ServerTls.Pad2(dt.day)
+                + ServerTls.Pad2(dt.hour) + ServerTls.Pad2(dt.minute) + ServerTls.Pad2(dt.second) + "Z";
+        }
+        return ServerTls.WrapDerTlv(tag, Encoding.GetBytes(body));
+    }
+
+    public static byte[]? BuildSelfSignedP256IpCertDer(EcKey ecKey, uint ipv4Be, byte[] serialPos, long notBeforeSec, long notAfterSec) {
+        byte[]? pub65 = ecKey.PublicKey();
+        if (pub65 == null || pub65!.Length != 65) { return null; }
+
+        byte[] verField = new byte[] { 0xA0, 0x03, 0x02, 0x01, 0x02 };
+
+        int sOff = 0;
+        while (sOff < serialPos.Length - 1 && serialPos[sOff] == 0 && (serialPos[sOff + 1] & 0x80) == 0) {
+            sOff++;
+        }
+        bool needZeroPad = (serialPos[sOff] & 0x80) != 0;
+        int sBodyLen = (serialPos.Length - sOff) + (needZeroPad ? 1 : 0);
+        byte[] sBody = new byte[sBodyLen];
+        if (needZeroPad) {
+            sBody[0] = 0;
+            Buffer.BlockCopy(serialPos, sOff, sBody, 1, serialPos.Length - sOff);
+        } else {
+            Buffer.BlockCopy(serialPos, sOff, sBody, 0, serialPos.Length - sOff);
+        }
+        byte[] serialField = ServerTls.WrapDerTlv(0x02, sBody);
+
+        byte[] sigAlgField = new byte[] { 0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 };
+
+        byte[] cnBytes = Encoding.GetBytes("ZanDesk");
+        List<byte[]> atvParts = new List<byte[]>();
+        atvParts.Add(new byte[] { 0x06, 0x03, 0x55, 0x04, 0x03 });
+        atvParts.Add(ServerTls.WrapDerTlv(0x0C, cnBytes));
+        byte[] atvSeq = ServerTls.WrapDerTlv(0x30, ServerTls.ConcatBytes(atvParts));
+        byte[] rdnSet = ServerTls.WrapDerTlv(0x31, atvSeq);
+        byte[] nameSeq = ServerTls.WrapDerTlv(0x30, rdnSet);
+
+        List<byte[]> valParts = new List<byte[]>();
+        valParts.Add(ServerTls.EncodeAsn1Time(notBeforeSec));
+        valParts.Add(ServerTls.EncodeAsn1Time(notAfterSec));
+        byte[] validityField = ServerTls.WrapDerTlv(0x30, ServerTls.ConcatBytes(valParts));
+
+        byte[] spkiAlg = new byte[] {
+            0x30, 0x13,
+            0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+            0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07
+        };
+        byte[] spkiBitPayload = new byte[66];
+        spkiBitPayload[0] = 0;
+        Buffer.BlockCopy(pub65!, 0, spkiBitPayload, 1, 65);
+        List<byte[]> spkiParts = new List<byte[]>();
+        spkiParts.Add(spkiAlg);
+        spkiParts.Add(ServerTls.WrapDerTlv(0x03, spkiBitPayload));
+        byte[] spkiField = ServerTls.WrapDerTlv(0x30, ServerTls.ConcatBytes(spkiParts));
+
+        byte[] extKeyUsage = new byte[] {
+            0x30, 0x0E,
+            0x06, 0x03, 0x55, 0x1D, 0x0F,
+            0x01, 0x01, 0xFF,
+            0x04, 0x04, 0x03, 0x02, 0x07, 0x80
+        };
+        byte[] extEku = new byte[] {
+            0x30, 0x13,
+            0x06, 0x03, 0x55, 0x1D, 0x25,
+            0x04, 0x0C, 0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01
+        };
+        byte[] extSan = new byte[] {
+            0x30, 0x0F,
+            0x06, 0x03, 0x55, 0x1D, 0x11,
+            0x04, 0x08, 0x30, 0x06, 0x87, 0x04,
+            (byte)((ipv4Be >> 24) & 255U),
+            (byte)((ipv4Be >> 16) & 255U),
+            (byte)((ipv4Be >> 8) & 255U),
+            (byte)(ipv4Be & 255U)
+        };
+        List<byte[]> extList = new List<byte[]>();
+        extList.Add(extKeyUsage);
+        extList.Add(extEku);
+        extList.Add(extSan);
+        byte[] extSeq = ServerTls.WrapDerTlv(0x30, ServerTls.ConcatBytes(extList));
+        byte[] extExplicit = ServerTls.WrapDerTlv(0xA3, extSeq);
+
+        List<byte[]> tbsParts = new List<byte[]>();
+        tbsParts.Add(verField);
+        tbsParts.Add(serialField);
+        tbsParts.Add(sigAlgField);
+        tbsParts.Add(nameSeq);
+        tbsParts.Add(validityField);
+        tbsParts.Add(nameSeq);
+        tbsParts.Add(spkiField);
+        tbsParts.Add(extExplicit);
+        byte[] tbsDer = ServerTls.WrapDerTlv(0x30, ServerTls.ConcatBytes(tbsParts));
+
+        byte[]? sigDer = ecKey.SignSha256Det(Buffer.GetString(tbsDer, 0, tbsDer.Length), tbsDer.Length);
+        if (sigDer == null || sigDer!.Length < 8) { return null; }
+        byte[] sigBitsPayload = new byte[1 + sigDer!.Length];
+        sigBitsPayload[0] = 0;
+        Buffer.BlockCopy(sigDer!, 0, sigBitsPayload, 1, sigDer!.Length);
+
+        List<byte[]> certParts = new List<byte[]>();
+        certParts.Add(tbsDer);
+        certParts.Add(sigAlgField);
+        certParts.Add(ServerTls.WrapDerTlv(0x03, sigBitsPayload));
+        return ServerTls.WrapDerTlv(0x30, ServerTls.ConcatBytes(certParts));
+    }
+
+    private static bool StrictPkcs8HeaderOnly(string pem) {
+        string trimmed = pem.Trim();
+        if (!trimmed.StartsWith("-----BEGIN PRIVATE KEY-----") || !trimmed.EndsWith("-----END PRIVATE KEY-----")) {
+            return false;
+        }
+        int second = trimmed.IndexOf("-----BEGIN ", 10);
+        return second < 0;
+    }
+
+    private static EcKey? LoadOrCreateIdentity(string keyPath, string infoPath, out string error) {
+        error = "";
+        bool keyExists = File.Exists(keyPath) || Directory.Exists(keyPath);
+        if (!keyExists) {
+            if (File.Exists(infoPath) || Directory.Exists(infoPath)) {
+                error = "missing tls-key.pem; restore the server key before restarting";
+                return null;
+            }
+            byte[] d32 = new byte[32];
+            byte[]? pub65 = null;
+            for (int attempt = 0; attempt < 16; attempt++) {
+                if (RandomNumberGenerator.Fill(d32, 32) != 32) {
+                    error = "cannot generate P-256 server key";
+                    return null;
+                }
+                pub65 = Ecdsa.PublicKeyOf(d32);
+                if (pub65 != null) { break; }
+            }
+            if (pub65 == null) {
+                error = "cannot derive P-256 public key";
+                return null;
+            }
+            string pem = ServerTls.EncodePkcs8P256Pem(d32, pub65!);
+            NativeMemory.Fill((nint)d32, 0, 32);
+            byte[] pemBytes = Encoding.GetBytes(pem);
+            if (!ServerTls.WriteExclusivePrivateFile(keyPath, pemBytes)) {
+                error = "cannot protect tls-key.pem on this filesystem";
+                return null;
+            }
+            EcKey? created = EcKey.FromPrivatePem(pem);
+            if (created == null) {
+                error = "generated tls-key.pem failed verification";
+                return null;
+            }
+            return created;
+        }
+
+        if (!ServerTls.IsRegularAndPrivateKeyFile(keyPath)) {
+            error = "tls-key.pem must be a private regular file (0600 on Linux)";
+            return null;
+        }
+        string rawPem = "";
+        try { rawPem = File.ReadAllText(keyPath); }
+        catch (Exception ex) { error = ex.Message; return null; }
+        if (!ServerTls.StrictPkcs8HeaderOnly(rawPem)) {
+            error = "invalid tls-key.pem";
+            return null;
+        }
+        EcKey? loaded = EcKey.FromPrivatePem(rawPem);
+        if (loaded == null) {
+            error = "invalid tls-key.pem";
+            return null;
+        }
+        return loaded;
+    }
+
+    private static bool PublishConnectionCode(string dataDir, string infoPath, string code, out string error) {
+        error = "";
+        byte[] rand = new byte[8];
+        RandomNumberGenerator.Fill(rand, 8);
+        string tmpPath = Path.Combine(dataDir, "connection-" + Convert.ToHexString(rand, 0, 8) + ".tmp");
+        try {
+            File.WriteAllText(tmpPath, code + "\n");
+            if (File.Exists(infoPath)) {
+                File.Delete(infoPath);
+            }
+            File.Move(tmpPath, infoPath);
+            return true;
+        } catch (Exception ex) {
+            try { if (File.Exists(tmpPath)) { File.Delete(tmpPath); } } catch (Exception) {}
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    public static ServerTls? Setup(string baseDir, ServerSettings cfg, out string error) {
+        error = "";
+        string certPath = Path.Combine(baseDir, "fullchain.pem");
+        string keyPath = Path.Combine(baseDir, "privkey.pem");
+        bool hasCert = File.Exists(certPath) || Directory.Exists(certPath);
+        bool hasKey = File.Exists(keyPath) || Directory.Exists(keyPath);
+        if (hasCert || hasKey) {
+            if (!File.Exists(certPath) || !File.Exists(keyPath) || Directory.Exists(certPath) || Directory.Exists(keyPath)) {
+                error = "incomplete TLS certificate pair";
+                return null;
+            }
+            TlsContext? ctx = TlsContext.CreateServer(certPath, keyPath);
+            if (ctx == null || ctx!.cachedCert == null || !ctx!.cachedCert.PublicKeyMatches(ctx!.cachedKey, ctx!.cachedEcKey)) {
+                error = "invalid fullchain.pem or privkey.pem";
+                return null;
+            }
+            ServerTls provisioned = new ServerTls();
+            provisioned.enabled = true;
+            provisioned.fixedContext = ctx;
+            return provisioned;
+        }
+
+        if (cfg.tlsIP == "") {
+            ServerTls disabled = new ServerTls();
+            disabled.enabled = false;
+            return disabled;
+        }
+
+        uint ipBe = 0U;
+        if (!ServerSettings.ParseStrictIpv4(cfg.tlsIP, out ipBe)) {
+            error = "invalid tlsIP";
+            return null;
+        }
+        string dataDir = Path.Combine(baseDir, "data");
+        if (!ServerTls.EnsurePrivateDirectory(dataDir)) {
+            error = "cannot create private data directory";
+            return null;
+        }
+        string tlsKeyPath = Path.Combine(dataDir, "tls-key.pem");
+        string infoPath = Path.Combine(dataDir, "connection.txt");
+        EcKey? privateKey = ServerTls.LoadOrCreateIdentity(tlsKeyPath, infoPath, out error);
+        if (privateKey == null) {
+            return null;
+        }
+        ManagedIpCert managed = new ManagedIpCert(privateKey!, ipBe);
+        X509Certificate? leaf = managed.Current(DateTime.GetCurrentUnixMilliseconds() / 1000L, out error);
+        if (leaf == null) {
+            return null;
+        }
+        string pin = leaf!.SpkiSha256Pin();
+        string code = cfg.tlsIP + ":" + Convert.ToString(cfg.port) + "#" + pin;
+        if (!ServerTls.PublishConnectionCode(dataDir, infoPath, code, out error)) {
+            return null;
+        }
+        Console.ErrorWriteLine("HTTPS client setup (verify out of band) " + code + "  [" + infoPath + "]");
+        ServerTls result = new ServerTls();
+        result.enabled = true;
+        result.managedCert = managed;
+        return result;
+    }
+}

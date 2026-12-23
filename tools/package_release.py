@@ -98,8 +98,8 @@ def git_files(revision, names):
 
 
 def source_files(revision):
-    names = {'config/app.json', 'config/server.json', 'README.md', 'VERSION', '.go-version',
-             'zan-sdk.lock.json', 'platforms.lock.json', 'accounts/go.sum', *client_payload.SOURCE_FILES}
+    names = {'config/app.json', 'config/server.json', 'README.md', 'VERSION',
+             'zan-sdk.lock.json', 'platforms.lock.json', *client_payload.SOURCE_FILES}
     source = git_files(revision, names)
     platforms = json.loads(source['platforms.lock.json'])
     if 'toolchainSHA256' in platforms.get('android', {}):
@@ -175,15 +175,14 @@ def check_server(data, program, target, common, meta, source=None):
     info = json.loads(files[DEPS])
     require(all(files[k] == v for k, v in common.items())
             and info['revision'] == meta['revision'] and info['version'] == meta['version']
-            and info['target'] == target + '/amd64' and info['go'] == meta['go']
-            and info['noticesSHA256'] == digest(files[NOTICES]) and info['modules'],
+            and info['target'] == target + '/amd64'
+            and digest(encode(info['sdk'])) == meta['sdkSHA256']
+            and info['noticesSHA256'] == digest(files[NOTICES]) and info['availablePackages'],
             'inconsistent server package')
     check_amd64(files[program], target == 'windows')
     if source is not None:
-        require(files['config/app.json'] == source['config/server.json'], 'inconsistent server package')
-        locked = set(source['accounts/go.sum'].decode().splitlines())
-        require(all(f"{m['path']} {m['version']} {m['sum']}" in locked
-                    for m in info['modules']), 'server dependency mismatch')
+        require(files['config/app.json'] == source['config/server.json']
+                and info['sdk'] == json.loads(source['zan-sdk.lock.json']), 'inconsistent server package')
     return files['config/app.json']
 
 
@@ -201,7 +200,7 @@ def assemble(matrix):
     require(re.fullmatch(r'\d+\.\d+\.\d+', version), 'invalid release version')
     sdk = json.loads(source['zan-sdk.lock.json'])
     meta = dict(schema=1, channel='preview', revision=revision, version=version,
-                sdkSHA256=digest(encode(sdk)), go='go' + source['.go-version'].decode().strip())
+                sdkSHA256=digest(encode(sdk)))
     files = checked_inputs(matrix / 'client/artifacts', set(DESKTOP.values()) | MOBILE_MAC | SIDE)
     server_names = {os: f'ZanDeskServer-{version}-{revision[:12]}-{os}-amd64.zip'
                     for os in ('windows', 'linux')}
@@ -209,8 +208,7 @@ def assemble(matrix):
     deps = json.loads(files[DEPS])
     platforms = json.loads(source['platforms.lock.json'])
     require(deps['revision'] == revision and deps['sdk'] == sdk and deps['availablePackages']
-            and client['sdkSHA256'] == meta['sdkSHA256'] and server['go'] == meta['go']
-            and client.get('go', meta['go']) == meta['go']  # Older clients did not record test Go.
+            and client['sdkSHA256'] == meta['sdkSHA256'] and server['sdkSHA256'] == meta['sdkSHA256']
             and deps['noticesSHA256'] == digest(files[NOTICES])
             and json.loads(files['platforms.lock.json']) == platforms,
             'build metadata or toolchain mismatch')

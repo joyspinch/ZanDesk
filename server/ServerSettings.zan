@@ -1,0 +1,253 @@
+// Migrated from accounts/main.go (settings & loadSettings).
+using System;
+using System.IO;
+using Zan.Json;
+
+public class ServerSettings {
+    public int monitorPort;
+    public bool disableRelay;
+    public string host = "";
+    public int port;
+    public string tlsIP = "";
+    public int maxRooms;
+    public int requestsPerSecond;
+    public int inviteSeconds;
+    public int pairSeconds;
+
+    public static ServerSettings Defaults() {
+        ServerSettings cfg = new ServerSettings();
+        cfg.host = "127.0.0.1";
+        cfg.port = 8765;
+        cfg.maxRooms = 1024;
+        cfg.requestsPerSecond = 4000;
+        cfg.inviteSeconds = 300;
+        cfg.pairSeconds = 20;
+        return cfg;
+    }
+
+    public static bool ParseStrictIpv4(string text, out uint ipv4Be) {
+        ipv4Be = 0U;
+        if (text == null || text.Length < 7 || text.Length > 15) { return false; }
+        int part = 0;
+        int val = 0;
+        int digits = 0;
+        uint acc = 0U;
+        for (int i = 0; i < text.Length; i++) {
+            int c = text[i] & 255;
+            if (c >= '0' && c <= '9') {
+                if (digits == 1 && val == 0) { return false; }
+                digits++;
+                if (digits > 3) { return false; }
+                val = val * 10 + (c - '0');
+                if (val > 255) { return false; }
+            } else if (c == '.') {
+                if (digits == 0 || part >= 3) { return false; }
+                acc = (acc << 8) | (uint)val;
+                part++;
+                val = 0;
+                digits = 0;
+            } else {
+                return false;
+            }
+        }
+        if (part != 3 || digits == 0) { return false; }
+        ipv4Be = (acc << 8) | (uint)val;
+        return true;
+    }
+
+    public static string FormatIpv4(uint ipv4Be) {
+        return Convert.ToString((int)((ipv4Be >> 24) & 255U)) + "."
+            + Convert.ToString((int)((ipv4Be >> 16) & 255U)) + "."
+            + Convert.ToString((int)((ipv4Be >> 8) & 255U)) + "."
+            + Convert.ToString((int)(ipv4Be & 255U));
+    }
+
+    // Mirrors Go netip.Addr.IsGlobalUnicast() || ip.IsLoopback() for IPv4.
+    public static bool IsClientFacingIpv4(string text) {
+        uint ip = 0U;
+        if (!ServerSettings.ParseStrictIpv4(text, out ip)) { return false; }
+        uint b0 = (ip >> 24) & 255U;
+        uint b1 = (ip >> 16) & 255U;
+        if (b0 == 127U) { return true; } // Loopback 127.0.0.0/8
+        if (b0 == 0U) { return false; }  // 0.0.0.0/8 unspecified / this-network
+        if (b0 >= 224U) { return false; } // Multicast 224/4 & reserved/broadcast 240/4 (incl 255.255.255.255)
+        if (b0 == 169U && b1 == 254U) { return false; } // Link-local unicast 169.254.0.0/16
+        return true;
+    }
+
+    private static int RawKind(JsonDoc doc, int slot) {
+        if (slot < 0 || slot >= doc.slotCount) { return -1; }
+        return (int)(doc.slots[slot].a & 255L);
+    }
+
+    private static bool ReadIntField(JsonDoc doc, string name, out int value, out bool typeMismatch) {
+        value = 0;
+        typeMismatch = false;
+        int slot = doc.Get(0, name);
+        if (slot < 0) { return true; }
+        int rk = ServerSettings.RawKind(doc, slot);
+        if (rk == 0) { return true; }
+        if (rk != 2) {
+            typeMismatch = true;
+            return false;
+        }
+        long raw = doc.slots[slot].b;
+        if (raw < -2147483648L || raw > 2147483647L) {
+            typeMismatch = true;
+            return false;
+        }
+        value = (int)raw;
+        return true;
+    }
+
+    private static bool ReadBoolField(JsonDoc doc, string name, out bool value, out bool typeMismatch) {
+        value = false;
+        typeMismatch = false;
+        int slot = doc.Get(0, name);
+        if (slot < 0) { return true; }
+        int rk = ServerSettings.RawKind(doc, slot);
+        if (rk == 0) { return true; }
+        if (rk == 1) { value = true; return true; }
+        if (rk == 6) { value = false; return true; }
+        typeMismatch = true;
+        return false;
+    }
+
+    private static bool ReadStringField(JsonDoc doc, string name, out string value, out bool typeMismatch) {
+        value = "";
+        typeMismatch = false;
+        int slot = doc.Get(0, name);
+        if (slot < 0) { return true; }
+        int rk = ServerSettings.RawKind(doc, slot);
+        if (rk == 0) { return true; }
+        if (rk != 3) {
+            typeMismatch = true;
+            return false;
+        }
+        value = doc.StrAt(slot, "");
+        return true;
+    }
+
+    private static string CheckBounded(string name, int val, int max) {
+        if (val < 1 || val > max) {
+            return "Invalid config: " + name + " must be between 1 and " + Convert.ToString(max);
+        }
+        return "";
+    }
+
+    public static ServerSettings? ParseJson(string jsonText, out string error) {
+        error = "";
+        if (jsonText == null) {
+            error = "Malformed JSON";
+            return null;
+        }
+        JsonDoc? parsed = null;
+        try {
+            parsed = JsonDoc.Parse(jsonText);
+        } catch (Exception) {
+            error = "Malformed JSON";
+            return null;
+        }
+        if (parsed == null || ServerSettings.RawKind(parsed!, 0) != 5) {
+            error = "Invalid bind address";
+            return null;
+        }
+        JsonDoc doc = parsed!;
+        ServerSettings cfg = new ServerSettings();
+        bool bad = false;
+
+        if (!ServerSettings.ReadIntField(doc, "monitorPort", out cfg.monitorPort, out bad) && bad) {
+            error = "Invalid config: monitorPort"; return null;
+        }
+        if (!ServerSettings.ReadBoolField(doc, "disableRelay", out cfg.disableRelay, out bad) && bad) {
+            error = "Invalid config: disableRelay"; return null;
+        }
+        if (!ServerSettings.ReadStringField(doc, "host", out cfg.host, out bad) && bad) {
+            error = "Invalid bind address"; return null;
+        }
+        if (!ServerSettings.ReadIntField(doc, "port", out cfg.port, out bad) && bad) {
+            error = "Invalid config: port"; return null;
+        }
+        if (!ServerSettings.ReadStringField(doc, "tlsIP", out cfg.tlsIP, out bad) && bad) {
+            error = "Invalid config: tlsIP"; return null;
+        }
+        if (!ServerSettings.ReadIntField(doc, "maxRooms", out cfg.maxRooms, out bad) && bad) {
+            error = "Invalid config: maxRooms"; return null;
+        }
+        if (!ServerSettings.ReadIntField(doc, "requestsPerSecond", out cfg.requestsPerSecond, out bad) && bad) {
+            error = "Invalid config: requestsPerSecond"; return null;
+        }
+        if (!ServerSettings.ReadIntField(doc, "inviteSeconds", out cfg.inviteSeconds, out bad) && bad) {
+            error = "Invalid config: inviteSeconds"; return null;
+        }
+        if (!ServerSettings.ReadIntField(doc, "pairSeconds", out cfg.pairSeconds, out bad) && bad) {
+            error = "Invalid config: pairSeconds"; return null;
+        }
+
+        if (cfg.monitorPort < 0 || cfg.monitorPort > 65535 || (cfg.monitorPort != 0 && cfg.monitorPort == cfg.port)) {
+            error = "Invalid config: monitorPort";
+            return null;
+        }
+        uint dummyIp = 0U;
+        if (!ServerSettings.ParseStrictIpv4(cfg.host, out dummyIp)) {
+            error = "Invalid bind address";
+            return null;
+        }
+        if (cfg.tlsIP != "" && !ServerSettings.IsClientFacingIpv4(cfg.tlsIP)) {
+            error = "Invalid config: tlsIP must be a client-facing IPv4 address";
+            return null;
+        }
+        error = ServerSettings.CheckBounded("port", cfg.port, 65535);
+        if (error != "") { return null; }
+        error = ServerSettings.CheckBounded("maxRooms", cfg.maxRooms, 65536);
+        if (error != "") { return null; }
+        error = ServerSettings.CheckBounded("requestsPerSecond", cfg.requestsPerSecond, 100000);
+        if (error != "") { return null; }
+        error = ServerSettings.CheckBounded("inviteSeconds", cfg.inviteSeconds, 3600);
+        if (error != "") { return null; }
+        error = ServerSettings.CheckBounded("pairSeconds", cfg.pairSeconds, 60);
+        if (error != "") { return null; }
+        return cfg;
+    }
+
+    public static ServerSettings? Load(string exeDir, out string baseDir, out string error) {
+        baseDir = exeDir;
+        error = "";
+        string cwd = "";
+        try { cwd = Directory.GetCurrentDirectory(); }
+        catch (Exception ex) { error = ex.Message; return null; }
+
+        string[] dirs = new string[] { cwd, exeDir };
+        string[] names = new string[] { "server.json", "app.json" };
+        for (int d = 0; d < 2; d++) {
+            string dir = dirs[d];
+            if (dir == "") { continue; }
+            for (int n = 0; n < 2; n++) {
+                string path = Path.Combine(Path.Combine(dir, "config"), names[n]);
+                if (Directory.Exists(path)) {
+                    baseDir = dir;
+                    error = "Configuration " + path + ": path is a directory";
+                    return null;
+                }
+                if (!File.Exists(path)) { continue; }
+                baseDir = dir;
+                string data = "";
+                try {
+                    data = File.ReadAllText(path);
+                } catch (Exception ex) {
+                    error = "Configuration " + path + ": " + ex.Message;
+                    return null;
+                }
+                string parseErr = "";
+                ServerSettings? cfg = ServerSettings.ParseJson(data, out parseErr);
+                if (cfg == null) {
+                    error = "Configuration " + path + ": " + parseErr;
+                    return null;
+                }
+                return cfg;
+            }
+        }
+        baseDir = exeDir;
+        return ServerSettings.Defaults();
+    }
+}

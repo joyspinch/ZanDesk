@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Zan.Drawing;
 using Zan.Drawing.Imaging;
 using Zan.Drawing.Imaging.Codecs;
@@ -19,10 +20,17 @@ public partial class Frames : IDisposable {
     public const int MaskH264 = 2;
     public const int MaskHevc = 4;
 
+    // Extended v2.1 transport & codec feature bits carried in MediaCaps upper bits.
+    public const int CapFec = 1 << 16;
+    public const int CapScrollDelta = 1 << 17;
+    public const int CapLanUpgrade = 1 << 18;
+
     public const int StripHeight = 32;
+    private const int TileWidth = 64;
     public const int EnvelopeBytes = 14;
     public const int FlagKeyframe = 1;
     public const int FlagDelta = 2;
+    public const int FlagScrollDelta = 4;
 
     private static byte[] JfifHeader = new byte[14] {
         74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0
@@ -94,14 +102,39 @@ public partial class Frames : IDisposable {
     public int Encodes;
     public int Keyframes;
     public int DeltaFrames;
+    public int ScrollFrames;
 
-    // Stateful v2 dirty-strip reference & hardware video state.
+    // Stateful v2 dirty-strip reference, scroll motion estimator & hardware video state.
     private const int MaxStrips = 68;
     private const int MaxBands = 36;
+    private const int MaxRows = 1088;
+    private const int MaxScrollDy = 540;
+    private const int HashTableSize = 2048;
+
+    private bool allowScrollDelta = true;
     private ImageBuffer? referenceImage;
+    private ImageBuffer? scrollPrediction;
+    private int referenceFrameId;
+    private int lastScrollFrameId;
+    private int consecutiveScrolls;
     private int[] stripChangedAt = new int[68];
+    private bool[] stripDirtyNow = new bool[68];
+    private int[] stripMinCol = new int[68];
+    private int[] stripMaxCol = new int[68];
+    private int[] bandX = new int[36];
     private int[] bandY = new int[36];
+    private int[] bandW = new int[36];
     private int[] bandH = new int[36];
+    private ulong[] refRowHash = new ulong[1088];
+    private ulong[] curRowHash = new ulong[1088];
+    private bool[] refRowEdge = new bool[1088];
+    private bool[] curRowEdge = new bool[1088];
+    private ulong[] hashSlotKey = new ulong[2048];
+    private int[] hashSlotCount = new int[2048];
+    private int[] hashRow0 = new int[2048];
+    private int[] hashRow1 = new int[2048];
+    private int[] hashRow2 = new int[2048];
+    private int[] dyVotes = new int[1081];
     private int lastKeyframeId;
     private int activeEncodeMode = -1;
     private int activeEncodeCodec;
@@ -112,6 +145,10 @@ public partial class Frames : IDisposable {
     private int canvasAppliedId;
     private int lastVideoFrameId;
 
+    public void SetScrollDeltaEnabled(bool enabled) {
+        allowScrollDelta = enabled;
+    }
+
     public void Discard() {
         pixels = null;
         lastJpeg = null;
@@ -119,7 +156,11 @@ public partial class Frames : IDisposable {
         cachedHeight = 0;
         cachedMode = 0;
         if (referenceImage != null) { referenceImage!.Dispose(); referenceImage = null; }
+        if (scrollPrediction != null) { scrollPrediction!.Dispose(); scrollPrediction = null; }
         for (int i = 0; i < Frames.MaxStrips; i++) { stripChangedAt[i] = 0; }
+        referenceFrameId = 0;
+        lastScrollFrameId = 0;
+        consecutiveScrolls = 0;
         lastKeyframeId = 0;
         activeEncodeMode = -1;
         activeEncodeCodec = 0;
@@ -196,7 +237,7 @@ public partial class Frames : IDisposable {
     }
 
     // Negotiated v2 capture + encode entry point. Falls back seamlessly across
-    // DXGI -> persistent GDI and Hardware H.264/HEVC -> ACK-driven DirtyStrip.
+    // DXGI -> persistent GDI and Hardware H.264/HEVC -> ACK-driven DirtyStrip (+ ScrollDelta).
     public byte[]? CaptureStream(int mode, int codec, int frameId, int ackedFrameId, bool forceKey, out bool unchanged) {
         unchanged = false;
         if (codec <= Frames.CodecLegacy || mode <= 0) {
@@ -242,6 +283,7 @@ public partial class Frames : IDisposable {
         int strips = (height + Frames.StripHeight - 1) / Frames.StripHeight;
         if (strips > Frames.MaxStrips) { strips = Frames.MaxStrips; }
         int maxId = lastKeyframeId;
+        if (lastScrollFrameId > maxId) { maxId = lastScrollFrameId; }
         for (int i = 0; i < strips; i++) {
             if (stripChangedAt[i] > maxId) { maxId = stripChangedAt[i]; }
         }
@@ -321,11 +363,14 @@ public partial class Frames : IDisposable {
             if (referenceImage!.IsEmpty) { referenceImage!.Dispose(); referenceImage = null; return null; }
         }
         NativeMemory.Copy(referenceImage!.Pixels, work.Pixels, totalBytes);
+        referenceFrameId = frameId;
         activeEncodeCodec = codec;
         activeEncodeMode = mode;
         Encodes++;
         if (isKeyframe || needIdr) {
             lastKeyframeId = frameId;
+            lastScrollFrameId = 0;
+            consecutiveScrolls = 0;
             Keyframes++;
             int strips = (work.Height + Frames.StripHeight - 1) / Frames.StripHeight;
             for (int i = 0; i < strips && i < Frames.MaxStrips; i++) { stripChangedAt[i] = frameId; }
@@ -349,25 +394,25 @@ public partial class Frames : IDisposable {
         if (strips < 1 || strips > Frames.MaxStrips) { return null; }
 
         bool reset = forceKey || referenceImage == null || activeEncodeMode != mode || activeEncodeCodec != Frames.CodecDirtyStrip
-            || referenceImage!.Width != w || referenceImage!.Height != h || lastKeyframeId <= 0 || ackedFrameId < lastKeyframeId;
+            || referenceImage!.Width != w || referenceImage!.Height != h || lastKeyframeId <= 0
+            || ackedFrameId < lastKeyframeId || ackedFrameId < lastScrollFrameId;
 
         if (reset) {
             return this.EmitDirtyKeyframe(work, mode, frameId, strips);
         }
 
-        int changedNow = 0;
+        // Phase 1: Diff strips without mutating referenceImage yet so scroll estimation can inspect the prior frame.
         int pendingStrips = 0;
+        int changedNow = 0;
         for (int s = 0; s < strips; s++) {
             int y = s * Frames.StripHeight;
             int sh = Math.Min(Frames.StripHeight, h - y);
             int byteOffset = y * work.Stride;
             int byteCount = sh * work.Stride;
-            if (NativeMemory.Compare(work.Pixels + (nint)byteOffset, referenceImage!.Pixels + (nint)byteOffset, byteCount) != 0) {
-                NativeMemory.Copy(referenceImage!.Pixels + (nint)byteOffset, work.Pixels + (nint)byteOffset, byteCount);
-                stripChangedAt[s] = frameId;
-                changedNow++;
-            }
-            if (stripChangedAt[s] > ackedFrameId) {
+            bool dirty = NativeMemory.Compare(work.Pixels + (nint)byteOffset, referenceImage!.Pixels + (nint)byteOffset, byteCount) != 0;
+            stripDirtyNow[s] = dirty;
+            if (dirty) { changedNow++; }
+            if (dirty || stripChangedAt[s] > ackedFrameId) {
                 pendingStrips++;
             }
         }
@@ -376,9 +421,33 @@ public partial class Frames : IDisposable {
             unchanged = true;
             return null;
         }
-        // Coalescing more than half the screen is more expensive than a clean keyframe reset.
+
+        // When more than half the screen changed (typical full-page scroll) and the viewer has ACKed
+        // our exact referenceImage state, attempt O(H) vertical scroll motion compensation before keyframe fallback.
         if (pendingStrips * 2 > strips) {
+            if (allowScrollDelta && ackedFrameId == referenceFrameId && consecutiveScrolls < 24
+                && w >= 128 && h >= 128 && h <= Frames.MaxRows) {
+                byte[]? scrolled = this.TryCompressScrollDelta(work, frameId, strips);
+                if (scrolled != null) {
+                    return scrolled;
+                }
+            }
             return this.EmitDirtyKeyframe(work, mode, frameId, strips);
+        }
+
+        // Commit modified strips into referenceImage now that we chose normal strip delta encoding.
+        for (int s = 0; s < strips; s++) {
+            if (stripDirtyNow[s]) {
+                int y = s * Frames.StripHeight;
+                int sh = Math.Min(Frames.StripHeight, h - y);
+                int byteOffset = y * work.Stride;
+                int byteCount = sh * work.Stride;
+                NativeMemory.Copy(referenceImage!.Pixels + (nint)byteOffset, work.Pixels + (nint)byteOffset, byteCount);
+                stripChangedAt[s] = frameId;
+            }
+        }
+        if (changedNow > 0) {
+            referenceFrameId = frameId;
         }
 
         List<byte[]> bands = new List<byte[]>();
@@ -426,6 +495,249 @@ public partial class Frames : IDisposable {
         return packet;
     }
 
+    private static int ComputeRowEdgeFingerprints(ImageBuffer img, ulong[] hashes, bool[] isEdge) {
+        int w = img.Width;
+        int h = img.Height;
+        int stride = img.Stride;
+        nint basePtr = img.Pixels;
+        // Sample 16 64-bit pixel pairs across the central 60% content zone so stationary sidebars/scrollbars don't mask scroll vectors.
+        int xStart = w / 5;
+        int xSpan = (w * 3) / 5;
+        int stepPixels = Math.Max(2, xSpan / 16);
+        ulong prevRaw = 0UL;
+        bool prevUniform = true;
+        int edgeCount = 0;
+        for (int y = 0; y < h; y++) {
+            nint row = basePtr + (nint)(y * stride);
+            ulong first = NativeMemory.At<ulong>(row + (nint)(xStart * 4), 0L);
+            bool allSame = true;
+            ulong raw = 14695981039346656037UL;
+            for (int s = 0; s < 16; s++) {
+                int px = xStart + s * stepPixels;
+                if (px + 2 > w) { px = w - 2; }
+                ulong val = NativeMemory.At<ulong>(row + (nint)(px * 4), 0L);
+                if (val != first) { allSame = false; }
+                raw = (raw ^ val) * 1099511628211UL;
+            }
+            // Vote on vertical transition edges involving at least one textured row so multi-pixel tall bars don't self-cancel.
+            bool edge = y > 0 && raw != prevRaw && (!allSame || !prevUniform);
+            isEdge[y] = edge;
+            if (edge) {
+                ulong pair = (prevRaw ^ (raw * 11400714819323198485UL));
+                pair ^= pair >> 33;
+                hashes[y] = pair;
+                edgeCount++;
+            } else {
+                hashes[y] = 0UL;
+            }
+            prevRaw = raw;
+            prevUniform = allSame;
+        }
+        return edgeCount;
+    }
+
+    private int DetectVerticalScrollDy(ImageBuffer prev, ImageBuffer curr) {
+        int h = curr.Height;
+        int maxDy = Math.Min(Frames.MaxScrollDy, (h * 3) / 4);
+        if (maxDy < 4) { return 0; }
+        int refEdges = Frames.ComputeRowEdgeFingerprints(prev, refRowHash, refRowEdge);
+        int curEdges = Frames.ComputeRowEdgeFingerprints(curr, curRowHash, curRowEdge);
+        if (refEdges < 6 || curEdges < 6) { return 0; }
+
+        for (int i = 0; i < Frames.HashTableSize; i++) { hashSlotCount[i] = 0; }
+        for (int ry = 1; ry < h; ry++) {
+            if (!refRowEdge[ry]) { continue; }
+            ulong key = refRowHash[ry];
+            int slot = (int)(key & (ulong)(Frames.HashTableSize - 1));
+            int cnt = hashSlotCount[slot];
+            if (cnt == 0) {
+                hashSlotKey[slot] = key;
+                hashRow0[slot] = ry;
+                hashSlotCount[slot] = 1;
+            } else if (hashSlotKey[slot] == key) {
+                if (cnt == 1) { hashRow1[slot] = ry; hashSlotCount[slot] = 2; }
+                else if (cnt == 2) { hashRow2[slot] = ry; hashSlotCount[slot] = 3; }
+                else { hashSlotCount[slot] = 4; } // >3 repeats (e.g. uniform grid lines): suppress voting
+            }
+        }
+
+        int voteLen = maxDy * 2 + 1;
+        for (int i = 0; i < voteLen; i++) { dyVotes[i] = 0; }
+
+        int bestDy = 0;
+        int bestVotes = 0;
+        for (int cy = 1; cy < h; cy++) {
+            if (!curRowEdge[cy]) { continue; }
+            ulong key = curRowHash[cy];
+            int slot = (int)(key & (ulong)(Frames.HashTableSize - 1));
+            int cnt = hashSlotCount[slot];
+            if (cnt >= 1 && cnt <= 3 && hashSlotKey[slot] == key) {
+                for (int k = 0; k < cnt; k++) {
+                    int ry = k == 0 ? hashRow0[slot] : (k == 1 ? hashRow1[slot] : hashRow2[slot]);
+                    int dy = cy - ry;
+                    if (dy != 0 && dy >= -maxDy && dy <= maxDy) {
+                        int idx = dy + maxDy;
+                        int v = dyVotes[idx] + 1;
+                        dyVotes[idx] = v;
+                        if (v > bestVotes || (v == bestVotes && Math.Abs(dy) < Math.Abs(bestDy))) {
+                            bestVotes = v;
+                            bestDy = dy;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestDy == 0 || bestVotes < 6 || bestVotes * 5 < curEdges) {
+            return 0;
+        }
+        return bestDy;
+    }
+
+    private static void ShiftVerticalInto(ImageBuffer src, ImageBuffer dst, int dy) {
+        int h = src.Height;
+        int stride = src.Stride;
+        if (dy < 0) {
+            int shift = -dy;
+            int copyRows = h - shift;
+            if (copyRows > 0) {
+                NativeMemory.Copy(dst.Pixels, src.Pixels + (nint)(shift * stride), copyRows * stride);
+            }
+            if (shift > 0) {
+                NativeMemory.Copy(dst.Pixels + (nint)(copyRows * stride), src.Pixels + (nint)(copyRows * stride), shift * stride);
+            }
+        } else {
+            int copyRows = h - dy;
+            if (copyRows > 0) {
+                NativeMemory.Copy(dst.Pixels + (nint)(dy * stride), src.Pixels, copyRows * stride);
+            }
+            if (dy > 0) {
+                NativeMemory.Copy(dst.Pixels, src.Pixels, dy * stride);
+            }
+        }
+    }
+
+    private byte[]? TryCompressScrollDelta(ImageBuffer work, int frameId, int strips) {
+        int dy = this.DetectVerticalScrollDy(referenceImage!, work);
+        if (dy == 0) { return null; }
+
+        int w = work.Width;
+        int h = work.Height;
+        if (scrollPrediction == null || scrollPrediction!.Width != w || scrollPrediction!.Height != h) {
+            if (scrollPrediction != null) { scrollPrediction!.Dispose(); }
+            scrollPrediction = new ImageBuffer(w, h);
+            if (scrollPrediction!.IsEmpty) { scrollPrediction!.Dispose(); scrollPrediction = null; return null; }
+        }
+        Frames.ShiftVerticalInto(referenceImage!, scrollPrediction!, dy);
+
+        int cols = (w + Frames.TileWidth - 1) / Frames.TileWidth;
+        int totalTiles = cols * strips;
+        int dirtyTiles = 0;
+        int stride = work.Stride;
+
+        for (int s = 0; s < strips; s++) {
+            int y0 = s * Frames.StripHeight;
+            int sh = Math.Min(Frames.StripHeight, h - y0);
+            int minC = cols;
+            int maxC = -1;
+            for (int c = 0; c < cols; c++) {
+                int x0 = c * Frames.TileWidth;
+                int twBytes = Math.Min(Frames.TileWidth, w - x0) * 4;
+                bool tileDiff = false;
+                for (int r = 0; r < sh; r++) {
+                    nint off = (nint)((y0 + r) * stride + x0 * 4);
+                    if (NativeMemory.Compare(work.Pixels + off, scrollPrediction!.Pixels + off, twBytes) != 0) {
+                        tileDiff = true;
+                        break;
+                    }
+                }
+                if (tileDiff) {
+                    dirtyTiles++;
+                    if (c < minC) { minC = c; }
+                    if (c > maxC) { maxC = c; }
+                }
+            }
+            stripMinCol[s] = minC;
+            stripMaxCol[s] = maxC;
+        }
+
+        // Scroll prediction only wins if at least half of all 2D screen tiles matched cleanly.
+        if (dirtyTiles * 2 > totalTiles) {
+            return null;
+        }
+
+        List<byte[]> rects = new List<byte[]>();
+        int rectCount = 0;
+        int payloadBytes = 2; // 2-byte signed dy header
+        int cursor = 0;
+        while (cursor < strips) {
+            if (stripMaxCol[cursor] < 0) {
+                cursor++;
+                continue;
+            }
+            int startS = cursor;
+            int cMin = stripMinCol[cursor];
+            int cMax = stripMaxCol[cursor];
+            cursor++;
+            while (cursor < strips && stripMaxCol[cursor] >= 0) {
+                int nextMin = Math.Min(cMin, stripMinCol[cursor]);
+                int nextMax = Math.Max(cMax, stripMaxCol[cursor]);
+                int curWidthCols = (cMax - cMin + 1) + (stripMaxCol[cursor] - stripMinCol[cursor] + 1);
+                // Merge adjacent strips when their horizontal dirty spans are similar (avoiding huge clean middle gaps).
+                if ((nextMax - nextMin + 1) > curWidthCols + 4) {
+                    break;
+                }
+                cMin = nextMin;
+                cMax = nextMax;
+                cursor++;
+            }
+            int rx = cMin * Frames.TileWidth;
+            int ry = startS * Frames.StripHeight;
+            int rw = Math.Min((cMax + 1) * Frames.TileWidth, w) - rx;
+            int rh = Math.Min(cursor * Frames.StripHeight, h) - ry;
+            byte[]? rectJpeg = Frames.EncodeRect(work, rx, ry, rw, rh);
+            if (rectJpeg == null || rectCount >= Frames.MaxBands) {
+                return null;
+            }
+            payloadBytes += 12 + rectJpeg!.Length;
+            if (payloadBytes > Frames.MaxDeltaBytes) {
+                return null;
+            }
+            bandX[rectCount] = rx;
+            bandY[rectCount] = ry;
+            bandW[rectCount] = rw;
+            bandH[rectCount] = rh;
+            rects.Add(rectJpeg!);
+            rectCount++;
+        }
+
+        int baseId = referenceFrameId;
+        NativeMemory.Copy(referenceImage!.Pixels, work.Pixels, h * stride);
+        referenceFrameId = frameId;
+        lastScrollFrameId = frameId;
+        consecutiveScrolls++;
+
+        byte[] packet = new byte[Frames.EnvelopeBytes + payloadBytes];
+        Frames.WriteEnvelope(packet, Frames.CodecDirtyStrip, Frames.FlagScrollDelta, rectCount, w, h, baseId);
+        int pos = Frames.EnvelopeBytes;
+        Frames.WriteBe16(packet, pos, dy & 0xFFFF);
+        pos += 2;
+        for (int i = 0; i < rectCount; i++) {
+            byte[] jpg = rects[i];
+            Frames.WriteBe16(packet, pos, bandX[i]);
+            Frames.WriteBe16(packet, pos + 2, bandY[i]);
+            Frames.WriteBe16(packet, pos + 4, bandW[i]);
+            Frames.WriteBe16(packet, pos + 6, bandH[i]);
+            Frames.WriteBe32(packet, pos + 8, jpg.Length);
+            NativeMemory.Copy((nint)packet + (nint)(pos + 12), (nint)jpg, jpg.Length);
+            pos += 12 + jpg.Length;
+        }
+        Encodes++;
+        DeltaFrames++;
+        ScrollFrames++;
+        return packet;
+    }
+
     private byte[]? EmitDirtyKeyframe(ImageBuffer work, int mode, int frameId, int strips) {
         byte[]? fullJpeg = Frames.EncodeWithinLimit(work, Frames.MaxV2Bytes - Frames.EnvelopeBytes, 80);
         if (fullJpeg == null) {
@@ -446,6 +758,9 @@ public partial class Frames : IDisposable {
         activeEncodeMode = mode;
         activeEncodeCodec = Frames.CodecDirtyStrip;
         lastKeyframeId = frameId;
+        referenceFrameId = frameId;
+        lastScrollFrameId = 0;
+        consecutiveScrolls = 0;
         for (int i = 0; i < strips; i++) { stripChangedAt[i] = frameId; }
 
         byte[] packet = new byte[Frames.EnvelopeBytes + fullJpeg!.Length];
@@ -457,9 +772,13 @@ public partial class Frames : IDisposable {
     }
 
     private static byte[]? EncodeBand(ImageBuffer full, int y, int height) {
-        using (ImageBuffer band = full.Crop(0, y, full.Width, height)) {
-            if (band.IsEmpty) { return null; }
-            return Frames.EncodeWithinLimit(band, Frames.MaxDeltaBytes, 80);
+        return Frames.EncodeRect(full, 0, y, full.Width, height);
+    }
+
+    private static byte[]? EncodeRect(ImageBuffer full, int x, int y, int width, int height) {
+        using (ImageBuffer rect = full.Crop(x, y, width, height)) {
+            if (rect.IsEmpty) { return null; }
+            return Frames.EncodeWithinLimit(rect, Frames.MaxDeltaBytes, 80);
         }
     }
 
@@ -474,18 +793,24 @@ public partial class Frames : IDisposable {
 
     public ImageBuffer? DecodeStream(byte[]? data, int frameId, out bool requestPli) {
         requestPli = false;
-        if (data == null || data!.Length < 4) { return null; }
+        if (data == null) { return null; }
+        return this.DecodeStream(data, data!.Length, frameId, out requestPli);
+    }
+
+    public ImageBuffer? DecodeStream(byte[]? data, int dataLength, int frameId, out bool requestPli) {
+        requestPli = false;
+        if (data == null || dataLength < 4 || dataLength > data!.Length) { return null; }
         byte[] packet = data!;
         // Unwrapped v1 baseline JFIF frame from legacy peers or fallback.
         if ((packet[0] & 255) == 0xFF && (packet[1] & 255) == 0xD8) {
-            ImageBuffer? legacy = Frames.Decode(packet);
+            ImageBuffer? legacy = Frames.DecodeBounded(packet, dataLength);
             if (legacy != null) {
                 this.StoreDecodeCanvas(legacy!, frameId, true);
             }
             return legacy;
         }
 
-        if (packet.Length <= Frames.EnvelopeBytes || packet.Length > Frames.MaxV2Bytes
+        if (dataLength <= Frames.EnvelopeBytes || dataLength > Frames.MaxV2Bytes
             || packet[0] != 90 || packet[1] != 68 || packet[2] != 2) {
             return null;
         }
@@ -501,23 +826,92 @@ public partial class Frames : IDisposable {
         }
 
         if (codec == Frames.CodecDirtyStrip) {
-            return this.DecodeDirtyStripPacket(packet, frameId, flags, regions, width, height, baseId, out requestPli);
+            return this.DecodeDirtyStripPacket(packet, dataLength, frameId, flags, regions, width, height, baseId, out requestPli);
         }
         if (codec == Frames.CodecH264 || codec == Frames.CodecHevc) {
-            return this.DecodeHardwarePacket(packet, frameId, codec, flags, width, height, out requestPli);
+            return this.DecodeHardwarePacket(packet, dataLength, frameId, codec, flags, width, height, out requestPli);
         }
         return null;
     }
 
-    private ImageBuffer? DecodeDirtyStripPacket(byte[] packet, int frameId, int flags, int regions,
+    private static void ShiftCanvasInPlace(ImageBuffer canvas, int dy) {
+        int h = canvas.Height;
+        int stride = canvas.Stride;
+        if (dy < 0) {
+            int shift = -dy;
+            int copyRows = h - shift;
+            if (copyRows > 0) {
+                // NativeMemory.Copy uses memmove semantics (overlap-safe).
+                NativeMemory.Copy(canvas.Pixels, canvas.Pixels + (nint)(shift * stride), copyRows * stride);
+            }
+        } else if (dy > 0) {
+            int copyRows = h - dy;
+            if (copyRows > 0) {
+                NativeMemory.Copy(canvas.Pixels + (nint)(dy * stride), canvas.Pixels, copyRows * stride);
+            }
+        }
+    }
+
+    private ImageBuffer? DecodeDirtyStripPacket(byte[] packet, int packetLen, int frameId, int flags, int regions,
         int width, int height, int baseId, out bool requestPli) {
         requestPli = false;
         if (flags == Frames.FlagKeyframe) {
             if (regions != 0) { return null; }
-            ImageBuffer? full = Frames.DecodeJpegSlice(packet, Frames.EnvelopeBytes, packet.Length - Frames.EnvelopeBytes, width, height);
+            ImageBuffer? full = Frames.DecodeJpegSlice(packet, Frames.EnvelopeBytes, packetLen - Frames.EnvelopeBytes, width, height);
             if (full == null) { requestPli = true; return null; }
             this.StoreDecodeCanvas(full!, frameId, true);
             return full;
+        }
+        if (flags == Frames.FlagScrollDelta) {
+            if (regions > Frames.MaxBands || packetLen < Frames.EnvelopeBytes + 2) { return null; }
+            // Scroll delta requires an exact base frame match so shifts never accumulate on a stale frame.
+            if (decodeCanvas == null || decodeCanvas!.Width != width || decodeCanvas!.Height != height
+                || canvasKeyframeId <= 0 || baseId <= 0 || canvasAppliedId != baseId) {
+                requestPli = true;
+                return null;
+            }
+            int dy = (int)(short)Frames.ReadBe16(packet, Frames.EnvelopeBytes);
+            if (dy == 0 || dy <= -height || dy >= height) { return null; }
+            int pos = Frames.EnvelopeBytes + 2;
+            // Validate packet layout before mutating decodeCanvas.
+            int scanPos = pos;
+            for (int i = 0; i < regions; i++) {
+                if (scanPos + 12 > packetLen) { return null; }
+                int rx = Frames.ReadBe16(packet, scanPos);
+                int ry = Frames.ReadBe16(packet, scanPos + 2);
+                int rw = Frames.ReadBe16(packet, scanPos + 4);
+                int rh = Frames.ReadBe16(packet, scanPos + 6);
+                int rlen = Frames.ReadBe32(packet, scanPos + 8);
+                scanPos += 12;
+                if (rx < 0 || ry < 0 || rw < 1 || rh < 1 || rx + rw > width || ry + rh > height
+                    || rlen < 4 || scanPos + rlen > packetLen) {
+                    return null;
+                }
+                scanPos += rlen;
+            }
+            if (scanPos != packetLen) { return null; }
+
+            Frames.ShiftCanvasInPlace(decodeCanvas!, dy);
+            for (int i = 0; i < regions; i++) {
+                int rx = Frames.ReadBe16(packet, pos);
+                int ry = Frames.ReadBe16(packet, pos + 2);
+                int rw = Frames.ReadBe16(packet, pos + 4);
+                int rh = Frames.ReadBe16(packet, pos + 6);
+                int rlen = Frames.ReadBe32(packet, pos + 8);
+                pos += 12;
+                ImageBuffer? patch = Frames.DecodeJpegSlice(packet, pos, rlen, rw, rh);
+                if (patch == null) {
+                    canvasKeyframeId = 0;
+                    requestPli = true;
+                    return null;
+                }
+                using (patch!) {
+                    decodeCanvas!.Blit(patch!, rx, ry, false);
+                }
+                pos += rlen;
+            }
+            canvasAppliedId = frameId;
+            return Frames.CloneBuffer(decodeCanvas!);
         }
         if (flags != Frames.FlagDelta || regions < 1 || regions > 68) {
             return null;
@@ -528,29 +922,29 @@ public partial class Frames : IDisposable {
             return null;
         }
 
-        int pos = Frames.EnvelopeBytes;
+        int dpos = Frames.EnvelopeBytes;
         for (int i = 0; i < regions; i++) {
-            if (pos + 8 > packet.Length) { return null; }
-            int y = Frames.ReadBe16(packet, pos);
-            int bh = Frames.ReadBe16(packet, pos + 2);
-            int len = Frames.ReadBe32(packet, pos + 4);
-            pos += 8;
-            if (y < 0 || bh < 1 || y + bh > height || len < 4 || pos + len > packet.Length) {
+            if (dpos + 8 > packetLen) { return null; }
+            int y = Frames.ReadBe16(packet, dpos);
+            int bh = Frames.ReadBe16(packet, dpos + 2);
+            int len = Frames.ReadBe32(packet, dpos + 4);
+            dpos += 8;
+            if (y < 0 || bh < 1 || y + bh > height || len < 4 || dpos + len > packetLen) {
                 return null;
             }
-            ImageBuffer? band = Frames.DecodeJpegSlice(packet, pos, len, width, bh);
+            ImageBuffer? band = Frames.DecodeJpegSlice(packet, dpos, len, width, bh);
             if (band == null) { return null; }
             using (band!) {
                 decodeCanvas!.Blit(band!, 0, y, false);
             }
-            pos += len;
+            dpos += len;
         }
-        if (pos != packet.Length) { return null; }
+        if (dpos != packetLen) { return null; }
         if (frameId > canvasAppliedId) { canvasAppliedId = frameId; }
         return Frames.CloneBuffer(decodeCanvas!);
     }
 
-    private ImageBuffer? DecodeHardwarePacket(byte[] packet, int frameId, int codec, int flags,
+    private ImageBuffer? DecodeHardwarePacket(byte[] packet, int packetLen, int frameId, int codec, int flags,
         int width, int height, out bool requestPli) {
         requestPli = false;
         if ((width & 1) != 0 || (height & 1) != 0) { return null; }
@@ -562,9 +956,9 @@ public partial class Frames : IDisposable {
         }
         ImageBuffer? decoded = null;
         #if WINDOWS
-        decoded = this.DecodeWindowsHardware(packet, Frames.EnvelopeBytes, packet.Length - Frames.EnvelopeBytes, codec, width, height, isKeyframe);
+        decoded = this.DecodeWindowsHardware(packet, Frames.EnvelopeBytes, packetLen - Frames.EnvelopeBytes, codec, width, height, isKeyframe);
         #elif MACOS || IOS
-        decoded = this.DecodeAppleHardware(packet, Frames.EnvelopeBytes, packet.Length - Frames.EnvelopeBytes, codec, width, height, isKeyframe);
+        decoded = this.DecodeAppleHardware(packet, Frames.EnvelopeBytes, packetLen - Frames.EnvelopeBytes, codec, width, height, isKeyframe);
         #endif
         if (decoded == null) {
             requestPli = true;
@@ -631,15 +1025,19 @@ public partial class Frames : IDisposable {
         }
     }
 
-    // The caller owns the returned buffer and must Dispose it.
     public static ImageBuffer? Decode(byte[]? data) {
-        if (data == null || data!.Length < 4 || data!.Length > Frames.MaxBytes) return null;
-        byte[] src = data!;
+        if (data == null) return null;
+        return Frames.DecodeBounded(data!, data!.Length);
+    }
+
+    // The caller owns the returned buffer and must Dispose it.
+    private static ImageBuffer? DecodeBounded(byte[] src, int length) {
+        if (src == null || length < 4 || length > Frames.MaxBytes || length > src.Length) return null;
         ImageBuffer? image = null;
         try {
             // Validate and decode the same bytes even when the caller shares its input buffer.
-            byte[] jpeg = new byte[src.Length];
-            NativeMemory.Copy((nint)jpeg, (nint)src, src.Length);
+            byte[] jpeg = new byte[length];
+            NativeMemory.Copy((nint)jpeg, (nint)src, length);
             int width = 0;
             int height = 0;
             if (!Frames.ReadFrame(jpeg, out width, out height)) return null;
@@ -657,7 +1055,7 @@ public partial class Frames : IDisposable {
         }
     }
 
-    // Fixed-point BT.601 studio-range BGRA (Zan ImageBuffer 0xAARRGGBB little-endian = B,G,R,A)
+    // Word-batched fixed-point BT.601 studio-range BGRA (0xAARRGGBB little-endian = B,G,R,A)
     // to NV12 conversion for hardware video encoders (WMF / VideoToolbox).
     public static bool BgraToNv12(ImageBuffer src, nint dstY, int yStride, nint dstUv, int uvStride) {
         if (src == null || src.IsEmpty || dstY == 0 || dstUv == 0
@@ -674,87 +1072,105 @@ public partial class Frames : IDisposable {
             nint yRow1 = yRow0 + (nint)yStride;
             nint uvRow = dstUv + (nint)((y >> 1) * uvStride);
             for (int x = 0; x < w; x += 2) {
-                int o0 = x * 4;
-                int o1 = o0 + 4;
-                int b00 = NativeMemory.At<byte>(sRow0, (long)o0) & 255;
-                int g00 = NativeMemory.At<byte>(sRow0, (long)(o0 + 1)) & 255;
-                int r00 = NativeMemory.At<byte>(sRow0, (long)(o0 + 2)) & 255;
+                nint byteOff = (nint)(x << 2);
+                ulong pair0 = NativeMemory.At<ulong>(sRow0 + byteOff, 0L);
+                ulong pair1 = NativeMemory.At<ulong>(sRow1 + byteOff, 0L);
 
-                int b01 = NativeMemory.At<byte>(sRow0, (long)o1) & 255;
-                int g01 = NativeMemory.At<byte>(sRow0, (long)(o1 + 1)) & 255;
-                int r01 = NativeMemory.At<byte>(sRow0, (long)(o1 + 2)) & 255;
+                int b00 = (int)(pair0 & 255UL);
+                int g00 = (int)((pair0 >> 8) & 255UL);
+                int r00 = (int)((pair0 >> 16) & 255UL);
 
-                int b10 = NativeMemory.At<byte>(sRow1, (long)o0) & 255;
-                int g10 = NativeMemory.At<byte>(sRow1, (long)(o0 + 1)) & 255;
-                int r10 = NativeMemory.At<byte>(sRow1, (long)(o0 + 2)) & 255;
+                int b01 = (int)((pair0 >> 32) & 255UL);
+                int g01 = (int)((pair0 >> 40) & 255UL);
+                int r01 = (int)((pair0 >> 48) & 255UL);
 
-                int b11 = NativeMemory.At<byte>(sRow1, (long)o1) & 255;
-                int g11 = NativeMemory.At<byte>(sRow1, (long)(o1 + 1)) & 255;
-                int r11 = NativeMemory.At<byte>(sRow1, (long)(o1 + 2)) & 255;
+                int b10 = (int)(pair1 & 255UL);
+                int g10 = (int)((pair1 >> 8) & 255UL);
+                int r10 = (int)((pair1 >> 16) & 255UL);
 
-                int l00 = ((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16;
-                int l01 = ((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16;
-                int l10 = ((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16;
-                int l11 = ((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16;
+                int b11 = (int)((pair1 >> 32) & 255UL);
+                int g11 = (int)((pair1 >> 40) & 255UL);
+                int r11 = (int)((pair1 >> 48) & 255UL);
 
-                NativeMemory.At<byte>(yRow0, (long)x) = (byte)Math.Clamp(l00, 16, 235);
-                NativeMemory.At<byte>(yRow0, (long)(x + 1)) = (byte)Math.Clamp(l01, 16, 235);
-                NativeMemory.At<byte>(yRow1, (long)x) = (byte)Math.Clamp(l10, 16, 235);
-                NativeMemory.At<byte>(yRow1, (long)(x + 1)) = (byte)Math.Clamp(l11, 16, 235);
+                int l00 = Math.Clamp(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16, 16, 235);
+                int l01 = Math.Clamp(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16, 16, 235);
+                int l10 = Math.Clamp(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16, 16, 235);
+                int l11 = Math.Clamp(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16, 16, 235);
+
+                nint xOff = (nint)x;
+                NativeMemory.At<ushort>(yRow0 + xOff, 0L) = (ushort)(l00 | (l01 << 8));
+                NativeMemory.At<ushort>(yRow1 + xOff, 0L) = (ushort)(l10 | (l11 << 8));
 
                 int rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
                 int gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
                 int bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
-                int u = ((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128;
-                int v = ((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128;
-                NativeMemory.At<byte>(uvRow, (long)x) = (byte)Math.Clamp(u, 16, 240);
-                NativeMemory.At<byte>(uvRow, (long)(x + 1)) = (byte)Math.Clamp(v, 16, 240);
+                int u = Math.Clamp(((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128, 16, 240);
+                int v = Math.Clamp(((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128, 16, 240);
+                NativeMemory.At<ushort>(uvRow + xOff, 0L) = (ushort)(u | (v << 8));
             }
         }
         return true;
     }
 
+    // 64-bit two-pixel-per-store NV12 to BGRA conversion into raw destination memory.
+    public static bool Nv12ToBgraInto(nint srcY, int yStride, nint srcUv, int uvStride,
+        nint dstPixels, int dstStride, int width, int height) {
+        if (srcY == 0 || srcUv == 0 || dstPixels == 0 || width < 2 || height < 2
+            || (width & 1) != 0 || (height & 1) != 0
+            || yStride < width || uvStride < width || dstStride < width * 4) { return false; }
+        for (int y = 0; y < height; y += 2) {
+            nint yRow0 = srcY + (nint)(y * yStride);
+            nint yRow1 = yRow0 + (nint)yStride;
+            nint uvRow = srcUv + (nint)((y >> 1) * uvStride);
+            nint dRow0 = dstPixels + (nint)(y * dstStride);
+            nint dRow1 = dRow0 + (nint)dstStride;
+            for (int x = 0; x < width; x += 2) {
+                nint xOff = (nint)x;
+                int uvPair = NativeMemory.At<ushort>(uvRow + xOff, 0L) & 0xFFFF;
+                int u = (uvPair & 255) - 128;
+                int v = (uvPair >> 8) - 128;
+                int cr = 409 * v + 128;
+                int cg = -100 * u - 208 * v + 128;
+                int cb = 516 * u + 128;
+
+                int yPair0 = NativeMemory.At<ushort>(yRow0 + xOff, 0L) & 0xFFFF;
+                int yPair1 = NativeMemory.At<ushort>(yRow1 + xOff, 0L) & 0xFFFF;
+
+                uint px00 = Frames.PackYuvPixel((yPair0 & 255) - 16, cr, cg, cb);
+                uint px01 = Frames.PackYuvPixel((yPair0 >> 8) - 16, cr, cg, cb);
+                uint px10 = Frames.PackYuvPixel((yPair1 & 255) - 16, cr, cg, cb);
+                uint px11 = Frames.PackYuvPixel((yPair1 >> 8) - 16, cr, cg, cb);
+
+                nint dstOff = (nint)(x << 2);
+                NativeMemory.At<ulong>(dRow0 + dstOff, 0L) = (ulong)px00 | ((ulong)px01 << 32);
+                NativeMemory.At<ulong>(dRow1 + dstOff, 0L) = (ulong)px10 | ((ulong)px11 << 32);
+            }
+        }
+        return true;
+    }
+
+    // 64-bit two-pixel-per-store NV12 to BGRA conversion.
     public static ImageBuffer? Nv12ToBgra(nint srcY, int yStride, nint srcUv, int uvStride, int width, int height) {
         if (srcY == 0 || srcUv == 0 || width < 2 || height < 2 || (width & 1) != 0 || (height & 1) != 0
             || yStride < width || uvStride < width) { return null; }
         ImageBuffer dst = new ImageBuffer(width, height);
         if (dst.IsEmpty) { return null; }
-        int dstStride = dst.Stride;
-        nint dp = dst.Pixels;
-        for (int y = 0; y < height; y += 2) {
-            nint yRow0 = srcY + (nint)(y * yStride);
-            nint yRow1 = yRow0 + (nint)yStride;
-            nint uvRow = srcUv + (nint)((y >> 1) * uvStride);
-            nint dRow0 = dp + (nint)(y * dstStride);
-            nint dRow1 = dRow0 + (nint)dstStride;
-            for (int x = 0; x < width; x += 2) {
-                int u = (NativeMemory.At<byte>(uvRow, (long)x) & 255) - 128;
-                int v = (NativeMemory.At<byte>(uvRow, (long)(x + 1)) & 255) - 128;
-                int cr = 409 * v + 128;
-                int cg = -100 * u - 208 * v + 128;
-                int cb = 516 * u + 128;
-
-                Frames.WriteYuvPixel(dRow0, x * 4, (NativeMemory.At<byte>(yRow0, (long)x) & 255) - 16, cr, cg, cb);
-                Frames.WriteYuvPixel(dRow0, (x + 1) * 4, (NativeMemory.At<byte>(yRow0, (long)(x + 1)) & 255) - 16, cr, cg, cb);
-                Frames.WriteYuvPixel(dRow1, x * 4, (NativeMemory.At<byte>(yRow1, (long)x) & 255) - 16, cr, cg, cb);
-                Frames.WriteYuvPixel(dRow1, (x + 1) * 4, (NativeMemory.At<byte>(yRow1, (long)(x + 1)) & 255) - 16, cr, cg, cb);
-            }
+        if (!Frames.Nv12ToBgraInto(srcY, yStride, srcUv, uvStride, dst.Pixels, dst.Stride, width, height)) {
+            dst.Dispose();
+            return null;
         }
         return dst;
     }
 
-    private static void WriteYuvPixel(nint row, int byteOffset, int c, int cr, int cg, int cb) {
-        int yScaled = c < 0 ? 0 : (298 * c);
+    private static uint PackYuvPixel(int c, int cr, int cg, int cb) {
+        int yScaled = c <= 0 ? 0 : (298 * c);
         int r = (yScaled + cr) >> 8;
         int g = (yScaled + cg) >> 8;
         int b = (yScaled + cb) >> 8;
         if (r < 0) { r = 0; } else if (r > 255) { r = 255; }
         if (g < 0) { g = 0; } else if (g > 255) { g = 255; }
         if (b < 0) { b = 0; } else if (b > 255) { b = 255; }
-        NativeMemory.At<byte>(row, (long)byteOffset) = (byte)b;
-        NativeMemory.At<byte>(row, (long)(byteOffset + 1)) = (byte)g;
-        NativeMemory.At<byte>(row, (long)(byteOffset + 2)) = (byte)r;
-        NativeMemory.At<byte>(row, (long)(byteOffset + 3)) = 255;
+        return 0xFF000000U | ((uint)r << 16) | ((uint)g << 8) | (uint)b;
     }
 
     private static void WriteEnvelope(byte[] packet, int codec, int flags, int regions, int width, int height, int baseId) {

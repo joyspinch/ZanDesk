@@ -193,11 +193,14 @@ class SessionTest {
             SessionTest.Check(AssistTools.Shortcut(k, 1, false) == expected && AssistTools.Shortcut(k, 9, true) == expected &&
                 AssistTools.Shortcut(k, 17, true) == expected && AssistTools.Shortcut(k, 0, false) == 0 && AssistTools.Shortcut(k, 5, false) == 0, "Shortcut normalization");
         }
-        SessionTest.Check(AssistTools.Shortcut(90, 11, true) == 345 && AssistTools.Shortcut(67, 8, false) == 0, "Redo and system hotkey");
+        SessionTest.Check(AssistTools.Shortcut(90, 11, true) == 345 && AssistTools.Shortcut(67, 8, false) == 0 &&
+            AssistTools.Shortcut(84, 1, false) == 340 && AssistTools.Shortcut(87, 1, false) == 343 &&
+            AssistTools.Shortcut(66, 1, false) == 0 && AssistTools.Shortcut(81, 1, false) == 0, "Redo, productivity shortcuts and rejected hotkeys");
         SessionTest.Check(AssistTools.PhysicalKey(13, 0, false, false) == 13 && AssistTools.PhysicalKey(13, 0, false, true) == 0 &&
             AssistTools.PhysicalKey(32, 0, false, false) == 0 && AssistTools.PhysicalKey(67, 0, false, false) == 0 &&
             AssistTools.PhysicalKey(37, 0, true, true) == 0 && AssistTools.PhysicalKey(37, 0, true, false) == 37 &&
-            AssistTools.PhysicalKey(67, 9, true, false) == 323 && AssistTools.PhysicalKey(67, 1, false, false) == 323, "IME and physical keys");
+            AssistTools.PhysicalKey(37, 2, false, false) == 549 && AssistTools.PhysicalKey(9, 2, false, false) == 521 &&
+            AssistTools.PhysicalKey(67, 9, true, false) == 323 && AssistTools.PhysicalKey(67, 1, false, false) == 323, "IME, Shift selection and physical keys");
         SessionTest.Check(AssistTools.Committed(0x4E2D, 0, false) == "中" && AssistTools.Committed(0x1F642, 0, true) == "🙂" &&
             AssistTools.Committed(32, 0, false) == " " && AssistTools.Committed(13, 0, false) == "" && AssistTools.Committed(8, 0, true) == "" &&
             AssistTools.Committed(0xD800, 0, false) == "" && AssistTools.Committed(99, 9, true) == "" && AssistTools.Committed(67, 1, false) == "" &&
@@ -329,6 +332,14 @@ class SessionTest {
             SessionTest.Check(host.SendClipboard("end"), "Clipboard after re-grant");
             for (int i = 0; i < 200 && guest.IncomingClipboard() == ""; i++) { Thread.Sleep(10); }
             SessionTest.Check(guest.IncomingClipboard() == "end" && File.ReadAllText("events") == "MDUSGCTE", "Stale input on re-grant");
+            // Exercise live streaming drag + Shift selection + automatic watchdog button release on control revocation.
+            SessionTest.Check(guest.PressPointer(100, 100) && guest.DragPointer(200, 200) && guest.DragPointer(300, 300) &&
+                guest.ReleasePointer(400, 400) && guest.Key(549) && guest.PressPointer(500, 500), "Streaming drag and Shift selection submit");
+            for (int i = 0; i < 200 && !File.ReadAllText("events").EndsWith("CP"); i++) { Thread.Sleep(10); }
+            SessionTest.Check(MouseOutput.held, "Remote button held before revocation");
+            host.ToggleControl();
+            SessionTest.WaitControl(guest, false);
+            SessionTest.Check(!MouseOutput.held && File.ReadAllText("events").EndsWith("CPW"), "Watchdog released held button on revoke");
             guest.Stop();
             SessionTest.WaitState(host, 0);
             SessionTest.WaitStopped(host);

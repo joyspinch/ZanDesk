@@ -1,0 +1,144 @@
+// Migrated from accounts/relay.go (relayBudget, relayPair & room.route).
+using System;
+
+public class RelayBudget {
+    public long nextMs;
+    public int bytes;
+    public int packets;
+
+    public void Reset() {
+        nextMs = 0L;
+        bytes = 0;
+        packets = 0;
+    }
+
+    public bool Allow(long nowMs, int n, int byteLimit, int packetLimit) {
+        if (nextMs == 0L || nowMs >= nextMs) {
+            nextMs = nowMs + 1000L;
+            bytes = 0;
+            packets = 0;
+        }
+        if (bytes + n > byteLimit || packets >= packetLimit) {
+            return false;
+        }
+        bytes += n;
+        packets++;
+        return true;
+    }
+}
+
+public class RelayPair {
+    public byte[] ticket0 = new byte[16];
+    public byte[] ticket1 = new byte[16];
+    public long issued0Ms;
+    public long issued1Ms;
+    public long seen0Ms;
+    public long seen1Ms;
+    public long limitMs;
+    public RelayBudget budget = new RelayBudget();
+}
+
+public class DirectoryRoom {
+    public const int RelayHeader = 36;
+    public const int GlobalByteLimit = 16777216; // 16 MiB/s
+    public const int GlobalPacketLimit = 24000;
+    public const int PairByteLimit = 2097152;    // 2 MiB/s
+    public const int PairPacketLimit = 2500;
+    public const long MaxRelayDurationMs = 1800000L; // 30 minutes
+    public const long ActiveWindowMs = 12000L;       // 12 seconds
+    public const long TicketThrottleMs = 300L;       // 300 ms
+
+    public long tagHi;
+    public long tagLo;
+    public long hostEndpoint;  // packed ((long)ipv4Be << 16) | portU16, 0 = unset
+    public long guestEndpoint; // packed ((long)ipv4Be << 16) | portU16, 0 = unset
+    public long expiresMs;
+    public RelayPair? relay;
+
+    public static long PackEndpoint(uint ipv4Be, int port) {
+        if (port <= 0 || port > 65535) { return 0L; }
+        return (((long)ipv4Be & 0xFFFFFFFFL) << 16) | (long)(port & 0xFFFF);
+    }
+
+    public static uint UnpackIpv4(long endpoint) {
+        return (uint)((endpoint >> 16) & 0xFFFFFFFFL);
+    }
+
+    public static int UnpackPort(long endpoint) {
+        return (int)(endpoint & 0xFFFFL);
+    }
+
+    private static bool ConstantTimeTicketEquals(byte[] packet, int offset, byte[] expected) {
+        int diff = 0;
+        for (int i = 0; i < 16; i++) {
+            diff |= (packet[offset + i] & 255) ^ (expected[i] & 255);
+        }
+        return diff == 0;
+    }
+
+    // Mutates packet[3] and packet[20..36] in place and returns packed destination endpoint (0 = drop).
+    public long RouteRelay(byte[] packet, int len, long srcEndpoint, long nowMs, RelayBudget globalBudget) {
+        if (srcEndpoint == 0L || (srcEndpoint != hostEndpoint && srcEndpoint != guestEndpoint)) {
+            return 0L;
+        }
+        bool fromGuest = srcEndpoint == guestEndpoint;
+        long dstEndpoint = fromGuest ? hostEndpoint : guestEndpoint;
+        bool isRequest = (packet[3] & 255) == 1 && len == DirectoryRoom.RelayHeader;
+        if (isRequest && relay == null) {
+            RelayPair created = new RelayPair();
+            created.limitMs = nowMs + DirectoryRoom.MaxRelayDurationMs;
+            relay = created;
+        }
+        RelayPair? pair = relay;
+        if (pair == null || nowMs >= pair!.limitMs) {
+            return 0L;
+        }
+        RelayPair p = pair!;
+        byte[] fromTicket = fromGuest ? p.ticket1 : p.ticket0;
+        byte[] toTicket = fromGuest ? p.ticket0 : p.ticket1;
+        long fromIssued = fromGuest ? p.issued1Ms : p.issued0Ms;
+        long toSeen = fromGuest ? p.seen0Ms : p.seen1Ms;
+
+        if (isRequest) {
+            if (fromIssued != 0L && (nowMs - fromIssued) < DirectoryRoom.TicketThrottleMs) {
+                return 0L;
+            }
+            if (!globalBudget.Allow(nowMs, len, DirectoryRoom.GlobalByteLimit, DirectoryRoom.GlobalPacketLimit)) {
+                return 0L;
+            }
+            if (fromIssued == 0L) {
+                if (RandomNumberGenerator.Fill(fromTicket, 16) != 16) { return 0L; }
+            }
+            if (fromGuest) { p.issued1Ms = nowMs; }
+            else { p.issued0Ms = nowMs; }
+            packet[3] = 2;
+            Buffer.BlockCopy(fromTicket, 0, packet, 20, 16);
+            return srcEndpoint;
+        }
+
+        if ((packet[3] & 255) != 3
+            || len < DirectoryRoom.RelayHeader + 45
+            || len > DirectoryRoom.RelayHeader + 1145
+            || fromIssued == 0L
+            || !DirectoryRoom.ConstantTimeTicketEquals(packet, 20, fromTicket)) {
+            return 0L;
+        }
+        if (!p.budget.Allow(nowMs, len, DirectoryRoom.PairByteLimit, DirectoryRoom.PairPacketLimit)
+            || !globalBudget.Allow(nowMs, len, DirectoryRoom.GlobalByteLimit, DirectoryRoom.GlobalPacketLimit)) {
+            return 0L;
+        }
+        if (fromGuest) { p.seen1Ms = nowMs; }
+        else { p.seen0Ms = nowMs; }
+
+        if (toSeen == 0L || (nowMs - toSeen) > DirectoryRoom.ActiveWindowMs) {
+            return 0L;
+        }
+        long until = toSeen + DirectoryRoom.ActiveWindowMs;
+        if (until > p.limitMs) { until = p.limitMs; }
+        if (until > expiresMs) { expiresMs = until; }
+
+        packet[3] = 4;
+        Buffer.BlockCopy(toTicket, 0, packet, 20, 16);
+        return dstEndpoint;
+    }
+}

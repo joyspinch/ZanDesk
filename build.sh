@@ -1,20 +1,50 @@
 #!/usr/bin/env bash
 set -eu
+if [[ "$(uname -s)" == Darwin* ]]; then
+  for brew_bin in "${HOME}/.homebrew/bin" /opt/homebrew/bin /usr/local/bin; do
+    if [[ -d "${brew_bin}" ]]; then
+      export PATH="${brew_bin}:${PATH}"
+      break
+    fi
+  done
+  for llvm_dir in "${HOME}/.homebrew/opt/llvm/lib" /opt/homebrew/opt/llvm/lib /usr/local/opt/llvm/lib; do
+    if [[ -f "${llvm_dir}/libLLVM.dylib" ]]; then
+      export DYLD_LIBRARY_PATH="${llvm_dir}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+      break
+    fi
+  done
+fi
 cd "$(dirname "$0")"
-compiler=${ZANC:-zanc2}
+if [[ -n ${ZANC:-} ]]; then
+    compiler=$ZANC
+elif command -v zanc >/dev/null 2>&1; then
+    compiler=zanc
+elif [[ -x ../zan-lang/build/zanc ]]; then
+    compiler=../zan-lang/build/zanc
+else
+    compiler=zanc2
+fi
 python=${PYTHON:-python3}
 out=${OUT_DIR:-build/release}
 flags=(--publish -Oz --strip)
+compiler_bin=$(command -v "$compiler" 2>/dev/null || printf '%s' "$compiler")
+compiler_dir=$(cd "$(dirname "$compiler_bin")" 2>/dev/null && pwd || printf '')
+pkg_flags=()
+if [[ -n ${ZAN_PKG_DIR:-} ]]; then
+    pkg_flags=(--pkg-dir "$ZAN_PKG_DIR")
+elif [[ -z ${ZAN_STDLIB_DIR:-} && -d ../zan-packages-split && ! -d "${compiler_dir}/packages/Zan.Gui" && ! -d "${compiler_dir}/../packages/Zan.Gui" ]]; then
+    pkg_flags=(--pkg-dir ../zan-packages-split)
+fi
 suffix=
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) suffix=.exe;; esac
 if [[ ${1:-desktop} == test || ${1:-desktop} == test-tabs || ${1:-desktop} == test-accounts ]]; then
     out=build/test
-    flags=(-O0)
+    flags=(--publish -O0)
     if [[ -n "$suffix" ]]; then flags+=(--icon icons/ZanDesk.ico); fi
 fi
 mkdir -p "$out"
 compile() {
-    "$compiler" --auto-stdlib "${flags[@]}" "$@"
+    "$compiler" ${pkg_flags[@]+"${pkg_flags[@]}"} --auto-stdlib "${flags[@]}" "$@"
 }
 window_assets=(
     --embed VERSION=desk-version.txt --embed client/DeskWindow.html=desk-window.html
@@ -29,7 +59,11 @@ client() {
         helper/MouseOutput.zan "${window_assets[@]}" --embed config/app.json=client-defaults.json "$@"
 }
 server() {
-    (cd accounts && go build -trimpath -ldflags="-s -w" -o "../$out/ZanDeskServer$suffix" .)
+    compile --link-mode static server/*.zan -o "$out/ZanDeskServer$suffix"
+}
+server_tests() {
+    compile --link-mode static -D SERVER_TEST server/*.zan tests/ServerTest.zan -o "$out/ServerTest$suffix"
+    "$out/ServerTest$suffix"
 }
 test_phase() {
     printf 'ZANDESK_TEST_PHASE=%s\n' "$1"
@@ -39,8 +73,8 @@ case "${1:-desktop}" in
     test-accounts)
         test_phase build-server
         server
-        test_phase go-tests
-        (cd accounts && go test ./...)
+        test_phase server-tests
+        server_tests
         test_phase build-devices
         compile client/Pairing.zan client/DeviceStore.zan client/DeviceRequest.zan tests/DeviceTest.zan -o "$out/DeviceTest$suffix"
         test_phase devices
@@ -51,7 +85,7 @@ case "${1:-desktop}" in
         else client -o "$out/ZanDesk"
         fi ;;
     linux-objects)
-        "$compiler" --target linux-x64 --precompile-runtime "$out/rtlinux"
+        "$compiler" ${pkg_flags[@]+"${pkg_flags[@]}"} --target linux-x64 --precompile-runtime "$out/rtlinux"
         client --no-pkg-gen --target linux-x64 -c -o "$out/gui.o" ;;
     android|android-x64)
         arch=arm64
@@ -70,7 +104,7 @@ case "${1:-desktop}" in
         client --target "$1" -o "build/ZanDesk-$1-bin"
         "$python" -I tools/package_apple.py "$1" "build/ZanDesk-$1-bin" "$out/ZanDesk-$1.zip" ;;
     benchmark)
-        "$compiler" --auto-stdlib -Oz --strip client/Frames*.zan tests/CodecBenchmark.zan -o "$out/CodecBenchmark$suffix"
+        "$compiler" ${pkg_flags[@]+"${pkg_flags[@]}"} --auto-stdlib -Oz --strip client/Frames*.zan tests/CodecBenchmark.zan -o "$out/CodecBenchmark$suffix"
         "$out/CodecBenchmark$suffix" ;;
     test|test-tabs)
         if [[ $1 == test-tabs && -z "$suffix" ]]; then
@@ -80,8 +114,8 @@ case "${1:-desktop}" in
         test_phase build-server
         server
         if [[ $1 == test ]]; then
-            test_phase go-tests
-            (cd accounts && go test ./...)
+            test_phase server-tests
+            server_tests
         fi
         if [[ -n "$suffix" ]]; then
             if [[ $1 == test ]]; then

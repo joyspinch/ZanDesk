@@ -75,6 +75,7 @@
         .desk-secret button { color: var(--primary-ink); }
         .desk-actions { flex-wrap: wrap; }
         .desk-root.desk-live { padding: var(--space-s); gap: var(--space-s); }
+        .desk-root.desk-immersive { padding: 4px; gap: 4px; }
         .desk-viewer { width: 100%; gap: var(--space-s); }
         .desk-toolbar {
             background: var(--bg-primary);
@@ -110,6 +111,7 @@
         }
         @media (min-width: 640px) {
             .desk-root.desk-live { padding: var(--space-m); }
+            .desk-root.desk-immersive { padding: 4px; gap: 4px; }
             .desk-pointer-layout { flex-direction: row; flex-wrap: wrap; }
             .desk-key-scroll { height: 64px; }
             .desk-root { padding: var(--space-xl); gap: var(--space-l); }
@@ -429,6 +431,7 @@
     <flex id="viewer" class="desk-column desk-viewer desk-fill">
         <flex class="desk-row desk-actions desk-tool-row">
             <label id="viewer-hint" class="desk-caption desk-toolbar-label desk-fill"></label>
+            <button id="immersive-toggle" class="small text desk-tool" data-on-click="immersive-toggle">沉浸</button>
             <button id="tools-toggle" class="small text desk-tool" data-on-click="tools-toggle">展开工具</button>
             <button id="stop-viewer" class="small error desk-tool" data-on-click="stop-session">结束协助</button>
         </flex>
@@ -479,6 +482,17 @@
                         <button class="small text desk-tool" data-on-click="remote-key" data-arg="345">重做 · Ctrl+Y</button>
                         <button class="small text desk-tool" data-on-click="remote-key" data-arg="339">保存 · Ctrl+S</button>
                         <button class="small text desk-tool" data-on-click="remote-key" data-arg="326">查找 · Ctrl+F</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="328">替换 · Ctrl+H</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="340">新标签 · Ctrl+T</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="343">关标签 · Ctrl+W</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="338">刷新 · Ctrl+R</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="332">地址栏 · Ctrl+L</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="334">新建 · Ctrl+N</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="335">打开 · Ctrl+O</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="549">选左 · Shift+←</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="551">选右 · Shift+→</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="548">选行首 · Shift+Home</button>
+                        <button class="small text desk-tool" data-on-click="remote-key" data-arg="547">选行尾 · Shift+End</button>
                         <button class="small text desk-tool" data-on-click="remote-key" data-arg="37">左</button>
                         <button class="small text desk-tool" data-on-click="remote-key" data-arg="38">上</button>
                         <button class="small text desk-tool" data-on-click="remote-key" data-arg="40">下</button>

@@ -149,9 +149,9 @@ Mac 作为共享端时，首次发起邀请按系统提示允许屏幕录制。�
 
 ## 网络与安全边界
 
-- `accounts/directory.go` 在统一服务端内负责 UDP 地址登记。固定 20 字节请求含协议版本、角色和 `SHA-256("ZanDesk/2/" + 设备 ID)` 的前 16 字节。支持共享端登记或续租（1）、协助端加入（2）、原共享端注销（6）。回复等待（3）、对端 IPv4 与端口（4）、找不到邀请（5）或号码已占用（7）。注销无回复。
+- `server/DirectoryService.zan` 在统一服务端内负责 UDP 地址登记。固定 20 字节请求含协议版本、角色和 `SHA-256("ZanDesk/2/" + 设备 ID)` 的前 16 字节。支持共享端登记或续租（1）、协助端加入（2）、原共享端注销（6）。回复等待（3）、对端 IPv4 与端口（4）、找不到邀请（5）或号码已占用（7）。注销无回复。
 - `client/PeerLink.zan` 优先复用登记套接字直连，对同一 IP 下的端口变化重试。约 2 秒未完成验证时，向同一服务端请求中继。双方可互通后固定会话路线。正在直连的会话不会在掉线后自动切到中继。若网络完全禁止 UDP，常规连接和中继都可能失败。局域网模式不使用中继。
-- `accounts/relay.go` 默认启用，可在服务端配置增加 `"disableRelay": true` 关闭。中继仅在已配对的两个地址间转发公开握手参数及端到端密文，服务端可见端点地址、包大小和时间。两端各自使用 16 字节随机票据确认回程，双向活动窗口 12 秒，最长 30 分钟。每对每秒上限 2 MiB、2500 包，全局每秒上限 16 MiB、24000 包。中继会占用服务器带宽。
+- `server/RelayRouter.zan` 默认启用，可在服务端配置增加 `"disableRelay": true` 关闭。中继仅在已配对的两个地址间转发公开握手参数及端到端密文，服务端可见端点地址、包大小和时间。两端各自使用 16 字节随机票据确认回程，双向活动窗口 12 秒，最长 30 分钟。每对每秒上限 2 MiB、2500 包，全局每秒上限 16 MiB、24000 包。中继会占用服务器带宽。
 - 设备 ID 仅用于定位，控制密码用于验证连接。`client/Pairing.zan` 基于 SRP-6a 使用 RFC 5054 的 2048 位组、SHA-256 和每次连接新生成的随机参数。客户端用 HKDF 派生双向密钥，用 AES-256-GCM 认证加密会话数据包。控制消息按序号丢弃迟到或重复包，键鼠操作须匹配当次授权。`client/AssistTools.zan` 给新版输入和剪贴板分片分别设置确认与有限重试，接收端按请求编号去重。画面乱序重组，只保留最新一帧，画面分片未实现丢包重传和拥塞控制。
 - 登记服务能看到摘要和网络地址，收不到控制密码。8 位设备 ID的摘要不能保证号码保密。6 位密码只适合有人值守的场景，不能替代人工核实身份和本机批准。UDP 登记报文未加密，配对服务没有服务器身份认证。HTTPS 负责账号和记录同步。协议尚未经独立安全审计，未做公网压力和多种 NAT 兼容测试。
 
@@ -170,11 +170,11 @@ python -I tools/database.py restore private/snapshot.db private/recovered.db
 
 ## 服务端离线构建
 
-在仓库根目录运行 `python -I tools/release_server.py --out build/server-run-01`，可从当前 Git 提交单独构建 Windows 和 Linux 的 amd64 服务端。`--target windows` 或 `--target linux` 可限定平台。每次使用新输出目录，未提交改动不会进入源码快照。需要 Git、Python 3.11 和 `.go-version` 指定的 Go 工具链，预先备好 `accounts/go.sum` 对应的模块缓存。当前本地基线为 Go 1.26.8，正式发布前仍需对照官方维护公告确认补丁版本。
+在仓库根目录运行 `python -I tools/release_server.py --out build/server-run-01`，可从当前 Git 提交单独构建 Windows 和 Linux 的 amd64 纯 Zan 服务端。`--target windows` 或 `--target linux` 可限定平台。每次使用新输出目录，未提交改动不会进入源码快照。需要 Git、Python 3.11 和与客户端共享的 Zan SDK（`ZANDESK_SDK` 快照或 `ZANC` 编译器）。
 
-服务端发布、Windows 客户端发布回归和基线回退测试使用同一 Go 版本。可直接安装该版本，或使用支持工具链选择的 Go 启动器及已验证的本地工具链缓存。脚本关闭模块代理、工作区和 CGO，限定校验数据来自本地缓存。工具链或校验数据缺失时停止，保留 `status.json` 记录发布失败阶段。运行 `python -I tests/release_server.py` 检查同机两次独立构建的哈希、失败隔离、旧产物保护及本机回环监控。
+服务端发布与客户端发布共用同一套 Zan 编译器、运行库与官方包（`Zan.Data.Sqlite`、`Zan.Net`、`Zan.Security`、`Zan.Json`），以 `--publish --link-mode static -Oz --strip` 生成零外部动态库依赖的静态单文件程序。工具链或回归失败时停止，保留 `status.json` 记录发布失败阶段。运行 `python -I tests/release_server.py` 检查同机两次独立构建的哈希、失败隔离、旧产物保护及本机回环监控。
 
-全部目标通过后生成 `packages/SHA256SUMS` 和未签名的 ZIP。每个包附带 `DEPENDENCIES.json` 及 `THIRD-PARTY-NOTICES.txt`。`modules` 中的版本和模块摘要与 `go.sum`、二进制构建信息核对。`goPackages` 和各模块的 `packages` 来自目标平台的编译依赖图。`goVendor` 单列 Go 自带的第三方模块版本。`noticeFiles` 记录包目录至所属根目录之间的许可和声明文件，包含相对路径和统一换行符后的 SHA-256。仍需人工复核源文件内的单独声明、生成代码及适用许可义务。
+全部目标通过后生成 `packages/SHA256SUMS` 和未签名的 ZIP。每个包附带 `DEPENDENCIES.json` 及 `THIRD-PARTY-NOTICES.txt`。`compilerInputs` 来自同次编译的 `--emit-deps`，记录标准库、官方包与项目源码分组摘要；`availablePackages` 与 `noticeFiles` 记录包清单和许可声明文件的相对路径及统一换行符后的 SHA-256。仍需人工复核源文件内的单独声明、生成代码及适用许可义务。
 
 ## 客户端构建环境
 
@@ -191,7 +191,7 @@ python -I tools/release_client.py --target android --out build/android-run-01
 
 快照保存在 `build/zan-0.2.22/sdk`，其他位置可通过 `ZANDESK_SDK` 指定。运行库、加速库、标准库和 Apple 链接文件取自锁定的 Git 提交。编译器、GUI 生成器、LLVM、MinGW 与 Zan 包按实际文件哈希校验。准备和构建均要求新输出目录。升级时可使用 `--candidate` 在独立目录生成候选锁，经比对及回归后更新仓库锁。保留旧快照供回退，禁止将私有工具链装入应用包。
 
-`tests/client_compatibility.py` 需要本地 Git 包含 `828aab8` 和当前 HEAD，以及已缓存的锁定 SDK、Go 工具链和模块。它分别编译两个提交的会话代码和服务端，在 `127.0.0.1` 上用合成画面和模拟输入测试局域网直连、旧中继、新中继三条线路。每条线路交换新旧共享端和查看端角色，分别验证拒绝与同意，共 12 组。中继测试关闭双向直连路径，检查双方实际线路。验证范围包括默认仅观看、单独授权、模拟点击、撤权、恢复观看和结束。新版共享端还会验证暂停期间停止采集。
+`tests/client_compatibility.py` 需要本地 Git 包含 `828aab8` 和当前 HEAD，以及已缓存的锁定 Zan SDK（若基线提交仍含旧版服务端则可通过 `--baseline-server` 传入预编译基线二进制或自动回退）。它分别编译两个提交的会话代码和服务端，在 `127.0.0.1` 上用合成画面和模拟输入测试局域网直连、旧中继、新中继三条线路。每条线路交换新旧共享端和查看端角色，分别验证拒绝与同意，共 12 组。中继测试关闭双向直连路径，检查双方实际线路。验证范围包括默认仅观看、单独授权、模拟点击、撤权、恢复观看和结束。新版共享端还会验证暂停期间停止采集。
 
 请与 `build.sh test` 错开运行，两者均占用回环 UDP 47001。可追加 `--report build/compatibility.json`，全部通过后写入新文件，记录版本、测试组合和丢弃的直连包数量。已有报告不会被覆盖。移动端、实际桌面、公网线路及安装包升级另行验收。
 
@@ -264,11 +264,11 @@ python -I tools/package_release.py build/matrix/run-01 --out build/offline/run-0
 python -I tools/package_release.py build/offline/run-01/packages/ZanDesk-full.zip --restore-sha256 '已记录的64位摘要' --out build/offline/restore-01
 ```
 
-运行 `python -I -O tests/package_release.py` 验证合包与恢复。将 `ZANDESK_TEST_ROLLBACK` 设为 `1` 后运行 `python -I tests/release_server.py`，可用本地 Git 基线 `828aab8`、已缓存的 Go 依赖、临时数据库和回环端口，验证旧版启动、升级读取、旧版从备份副本启动以及恢复时清除会话。没有 Go 的测试主机可用 `python -I tests/server_rollback.py 新程序路径 --baseline 基线程序路径`，两份程序均应在本地核验，Git 仓库须包含上述基线提交。生产切换仍需独立验证配置、备份和升级期间新增数据的处理方案。
+运行 `python -I -O tests/package_release.py` 验证合包与恢复。将 `ZANDESK_TEST_ROLLBACK` 设为 `1`（并传入已核验的 `--baseline` 旧版服务端二进制）后运行 `python -I tests/release_server.py` 或直接运行 `python -I tests/server_rollback.py 新程序路径 [--baseline 基线程序路径]`，可在临时数据库和回环端口上验证跨版本升级读取、备份副本启动以及恢复时清除会话。生产切换仍需独立验证配置、备份和升级期间新增数据的处理方案。
 
 ## Windows 发布
 
-在已提交的干净工作区，按前文准备 Go、模块缓存及客户端快照，安装 Git for Windows、Python 3.11、Pillow、cryptography 和 Windows SDK。运行 `pwsh -NoProfile -File tools/release_windows.ps1` 可生成带版本号和提交号的预览包，输出在 `build/windows`。脚本使用上述离线构建生成服务端和依赖清单，运行数据库、账号和会话回归，检查可执行文件版本、压缩包内容、MSIX 及校验清单。相同版本和提交重复构建时输出到独立目录。开发时直接运行 `build.sh` 仍使用 `ZANC`，不执行快照校验。
+在已提交的干净工作区，按前文准备 Zan SDK 快照，安装 Git for Windows、Python 3.11、Pillow 和 Windows SDK。运行 `pwsh -NoProfile -File tools/release_windows.ps1` 可生成带版本号和提交号的预览包，输出在 `build/windows`。脚本使用上述纯 Zan 离线构建生成服务端和依赖清单，运行数据库、账号和会话回归，检查可执行文件版本、压缩包内容、MSIX 及校验清单。相同版本和提交重复构建时输出到独立目录。开发时直接运行 `build.sh` 仍使用 `ZANC`，不执行快照校验。
 
 可先运行 `python -I tools/package_msix.py --check-tools`。Windows 发布在编译前和打包时检查 `platforms.lock.json`，要求 Python 3.11.9、Pillow 12.1.0、zlib 1.3.1，以及默认安装目录下的 Windows SDK `10.0.26100.0/x64`。MakeAppx 和三个配套 DLL 的文件版本须为 `10.0.26100.8249`，同时核对这四个文件及三份程序集清单的 SHA-256。更新 SDK 后需复核工具版本、摘要及重复打包结果，再更新锁文件。
 
@@ -278,7 +278,7 @@ python -I tools/package_release.py build/offline/run-01/packages/ZanDesk-full.zi
 
 ## 构建与回归
 
-在仓库根目录使用 Bash 和带 Zan.Gui、Zan.Gui.Markup、Zan.Drawing、Zan.Security、Zan.Net、Zan.Desktop、Zan.Json 的 Zan SDK。统一服务端入口在 `accounts/server.go`，由 Go 编译。根目录 `zan.proj` 和 `src/main.zan` 保留旧版纯 UDP 实现。发布请使用 `bash build.sh server`。
+在仓库根目录使用 Bash 和带 Zan.Gui、Zan.Gui.Markup、Zan.Drawing、Zan.Security、Zan.Net、Zan.Data.Sqlite、Zan.Desktop、Zan.Json 的 Zan SDK。客户端与统一服务端均采用 100% 纯 Zan 实现，统一服务端入口在 `server/ServerMain.zan`（由根目录 `zan.proj` 及 `bash build.sh server` 统一管理）。
 
 ```bash
 export ZANC=../zan-lang/build/zanc2.exe
@@ -315,7 +315,7 @@ Linux 客户端包在 Ubuntu 24.04 x64 构建，要求 glibc 2.38 及以上、�
 
 Linux 本机构建使用支持 `-Oz` 的新版 `zanc2`、`python3` 和 `--link-mode shared --no-pkg-gen`。旧版 Linux 编译器使用 `-Os` 时实测在创建控件阶段崩溃，不能用来打发布包。Windows 工具链默认的 Linux 静态交叉链接产物不能加载 X11 共享库。跨平台构建请按前文运行 `--target linux`，内部通过 `bash build.sh linux-objects` 和 `tools/linux_client.py` 完成编译、链接和验证。
 
-`bash build.sh server` 需要 Go 1.24 或更高版本。`bash build.sh test-accounts` 还需要 Python 的 `cryptography` 包，在临时目录中用回环 HTTPS 证书测试设备列表、登录同步和证书校验。
+`bash build.sh server` 使用 `zanc2 --publish --link-mode static -Oz --strip` 直接静态编译纯 Zan 统一服务端（内嵌 SQLite，无外部动态库依赖）。`bash build.sh test-accounts` 先运行纯 Zan `ServerTest` 与 `DeviceTest`，再在临时目录中用回环 HTTPS 证书测试设备列表、登录同步和证书校验（Python `cryptography` 可选，缺省自动回退系统 `openssl` 与内置 DER 解析）。
 
 `bash build.sh test` 在 `build/test/` 重编统一服务端和 `-O0` 客户端测试，运行合成 JPEG 编解码、UDP 端点隔离、邀请续租与注销、固定 ID 重连、同号校验、随机密码轮换、旧密码失效、四种模拟丢包回退、输入法提交和功能键映射、连续 5 次验证失败停用、重新邀请、停服直连、乱序重组、丢确认重试、重复输入去重、双向剪贴板、文件确认和拒收、固定密码、局域网发现及手动直连、键鼠授权与撤销测试。Windows 另用 `ZANDESK_INPUT_TEST` 编译适配器的模拟系统调用测试。需要 Python 3 标准库。测试使用临时目录、回环端口、模拟输入和合成像素，不采集用户桌面。
 

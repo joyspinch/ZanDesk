@@ -7,13 +7,13 @@
 # Account service runtime data
 accounts.db*
 privkey.pem
-/accounts/accounts
-/accounts/accounts.exe
 
 /data/
 ZanDesk.db*
 fullchain.pem
-
 tls-key.pem
-/accounts/data/
+
 .zan-cache/
+tools/__pycache__/
+tests/__pycache__/
+*.DS_Store

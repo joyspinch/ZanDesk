@@ -1,0 +1,396 @@
+// Pure Zan RFC 9106 Argon2id (v=0x13) & RFC 7693 BLAKE2b implementation.
+// Bit-exact with golang.org/x/crypto/argon2.IDKey; uses NativeMemory for the 64 MiB arena.
+using System;
+using System.Runtime.InteropServices;
+
+public class Argon2Id {
+    private static ulong[] blakeIv = new ulong[] {
+        0x6a09e667f3bcc908UL, 0xbb67ae8584caa73bUL,
+        0x3c6ef372fe94f82bUL, 0xa54ff53a5f1d36f1UL,
+        0x510e527fade682d1UL, 0x9b05688c2b3e6c1fUL,
+        0x1f83d9abfb41bd6bUL, 0x5be0cd19137e2179UL
+    };
+
+    private static byte[] blakeSigma = new byte[] {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+        11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+        7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+        9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+        2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+        12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+        13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+        6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+        10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0
+    };
+
+    private static ulong Ror64(ulong x, int bits) {
+        return (x >> bits) | (x << (64 - bits));
+    }
+
+    private static ulong ReadLe64(byte[] b, int off) {
+        return ((ulong)(b[off] & 255))
+            | ((ulong)(b[off + 1] & 255) << 8)
+            | ((ulong)(b[off + 2] & 255) << 16)
+            | ((ulong)(b[off + 3] & 255) << 24)
+            | ((ulong)(b[off + 4] & 255) << 32)
+            | ((ulong)(b[off + 5] & 255) << 40)
+            | ((ulong)(b[off + 6] & 255) << 48)
+            | ((ulong)(b[off + 7] & 255) << 56);
+    }
+
+    private static void WriteLe64(byte[] b, int off, ulong v) {
+        b[off] = (byte)(v & 255UL);
+        b[off + 1] = (byte)((v >> 8) & 255UL);
+        b[off + 2] = (byte)((v >> 16) & 255UL);
+        b[off + 3] = (byte)((v >> 24) & 255UL);
+        b[off + 4] = (byte)((v >> 32) & 255UL);
+        b[off + 5] = (byte)((v >> 40) & 255UL);
+        b[off + 6] = (byte)((v >> 48) & 255UL);
+        b[off + 7] = (byte)((v >> 56) & 255UL);
+    }
+
+    private static void WriteLe32(byte[] b, int off, int v) {
+        b[off] = (byte)(v & 255);
+        b[off + 1] = (byte)((v >> 8) & 255);
+        b[off + 2] = (byte)((v >> 16) & 255);
+        b[off + 3] = (byte)((v >> 24) & 255);
+    }
+
+    private static void BlakeG(ulong[] v, int a, int b, int c, int d, ulong x, ulong y) {
+        v[a] = v[a] + v[b] + x;
+        v[d] = Argon2Id.Ror64(v[d] ^ v[a], 32);
+        v[c] = v[c] + v[d];
+        v[b] = Argon2Id.Ror64(v[b] ^ v[c], 24);
+        v[a] = v[a] + v[b] + y;
+        v[d] = Argon2Id.Ror64(v[d] ^ v[a], 16);
+        v[c] = v[c] + v[d];
+        v[b] = Argon2Id.Ror64(v[b] ^ v[c], 63);
+    }
+
+    private static void BlakeCompress(ulong[] h, byte[] block, ulong t0, bool isLast, ulong[] v, ulong[] m) {
+        for (int i = 0; i < 16; i++) {
+            m[i] = Argon2Id.ReadLe64(block, i * 8);
+        }
+        for (int i = 0; i < 8; i++) {
+            v[i] = h[i];
+            v[i + 8] = Argon2Id.blakeIv[i];
+        }
+        v[12] = v[12] ^ t0;
+        if (isLast) {
+            v[14] = ~v[14];
+        }
+        for (int r = 0; r < 12; r++) {
+            int sBase = (r % 10) * 16;
+            Argon2Id.BlakeG(v, 0, 4, 8, 12, m[Argon2Id.blakeSigma[sBase + 0]], m[Argon2Id.blakeSigma[sBase + 1]]);
+            Argon2Id.BlakeG(v, 1, 5, 9, 13, m[Argon2Id.blakeSigma[sBase + 2]], m[Argon2Id.blakeSigma[sBase + 3]]);
+            Argon2Id.BlakeG(v, 2, 6, 10, 14, m[Argon2Id.blakeSigma[sBase + 4]], m[Argon2Id.blakeSigma[sBase + 5]]);
+            Argon2Id.BlakeG(v, 3, 7, 11, 15, m[Argon2Id.blakeSigma[sBase + 6]], m[Argon2Id.blakeSigma[sBase + 7]]);
+            Argon2Id.BlakeG(v, 0, 5, 10, 15, m[Argon2Id.blakeSigma[sBase + 8]], m[Argon2Id.blakeSigma[sBase + 9]]);
+            Argon2Id.BlakeG(v, 1, 6, 11, 12, m[Argon2Id.blakeSigma[sBase + 10]], m[Argon2Id.blakeSigma[sBase + 11]]);
+            Argon2Id.BlakeG(v, 2, 7, 8, 13, m[Argon2Id.blakeSigma[sBase + 12]], m[Argon2Id.blakeSigma[sBase + 13]]);
+            Argon2Id.BlakeG(v, 3, 4, 9, 14, m[Argon2Id.blakeSigma[sBase + 14]], m[Argon2Id.blakeSigma[sBase + 15]]);
+        }
+        for (int i = 0; i < 8; i++) {
+            h[i] = h[i] ^ v[i] ^ v[i + 8];
+        }
+    }
+
+    public static void Blake2b(byte[] input, int inLen, byte[] output, int outOff, int outLen) {
+        ulong[] h = new ulong[8];
+        for (int i = 0; i < 8; i++) { h[i] = Argon2Id.blakeIv[i]; }
+        h[0] = h[0] ^ 0x01010000UL ^ (ulong)outLen;
+
+        byte[] block = new byte[128];
+        ulong[] v = new ulong[16];
+        ulong[] m = new ulong[16];
+        int pos = 0;
+        ulong total = 0UL;
+
+        if (inLen > 128) {
+            while (inLen - pos > 128) {
+                Buffer.BlockCopy(input, pos, block, 0, 128);
+                total += 128UL;
+                Argon2Id.BlakeCompress(h, block, total, false, v, m);
+                pos += 128;
+            }
+        }
+        NativeMemory.Fill((nint)block, 0, 128);
+        int rem = inLen - pos;
+        if (rem > 0) {
+            Buffer.BlockCopy(input, pos, block, 0, rem);
+        }
+        total += (ulong)rem;
+        Argon2Id.BlakeCompress(h, block, total, true, v, m);
+
+        byte[] full = new byte[64];
+        for (int i = 0; i < 8; i++) {
+            Argon2Id.WriteLe64(full, i * 8, h[i]);
+        }
+        Buffer.BlockCopy(full, 0, output, outOff, outLen);
+    }
+
+    // RFC 9106 §3.2 variable-length hash function H'(tagLen, X).
+    private static void HashPrime(byte[] message, int msgLen, byte[] dst, int tagLen) {
+        byte[] prefixed = new byte[4 + msgLen];
+        Argon2Id.WriteLe32(prefixed, 0, tagLen);
+        if (msgLen > 0) {
+            Buffer.BlockCopy(message, 0, prefixed, 4, msgLen);
+        }
+        if (tagLen <= 64) {
+            Argon2Id.Blake2b(prefixed, prefixed.Length, dst, 0, tagLen);
+            return;
+        }
+        int r = (tagLen + 31) / 32 - 2;
+        byte[] vi = new byte[64];
+        byte[] nextVi = new byte[64];
+        Argon2Id.Blake2b(prefixed, prefixed.Length, vi, 0, 64);
+        Buffer.BlockCopy(vi, 0, dst, 0, 32);
+        for (int i = 2; i <= r; i++) {
+            Argon2Id.Blake2b(vi, 64, nextVi, 0, 64);
+            Buffer.BlockCopy(nextVi, 0, vi, 0, 64);
+            Buffer.BlockCopy(vi, 0, dst, (i - 1) * 32, 32);
+        }
+        int rem = tagLen - 32 * r;
+        Argon2Id.Blake2b(vi, 64, dst, r * 32, rem);
+    }
+
+    private static ulong FBlaMka(ulong x, ulong y) {
+        ulong m = (x & 0xFFFFFFFFUL) * (y & 0xFFFFFFFFUL);
+        return x + y + (m << 1);
+    }
+
+    private static void Gb(nint qPtr, int a, int b, int c, int d) {
+        ulong va = NativeMemory.At<ulong>(qPtr, (long)a);
+        ulong vb = NativeMemory.At<ulong>(qPtr, (long)b);
+        ulong vc = NativeMemory.At<ulong>(qPtr, (long)c);
+        ulong vd = NativeMemory.At<ulong>(qPtr, (long)d);
+
+        va = Argon2Id.FBlaMka(va, vb);
+        vd = Argon2Id.Ror64(vd ^ va, 32);
+        vc = Argon2Id.FBlaMka(vc, vd);
+        vb = Argon2Id.Ror64(vb ^ vc, 24);
+        va = Argon2Id.FBlaMka(va, vb);
+        vd = Argon2Id.Ror64(vd ^ va, 16);
+        vc = Argon2Id.FBlaMka(vc, vd);
+        vb = Argon2Id.Ror64(vb ^ vc, 63);
+
+        NativeMemory.At<ulong>(qPtr, (long)a) = va;
+        NativeMemory.At<ulong>(qPtr, (long)b) = vb;
+        NativeMemory.At<ulong>(qPtr, (long)c) = vc;
+        NativeMemory.At<ulong>(qPtr, (long)d) = vd;
+    }
+
+    private static void Permute16(nint qPtr,
+        int i0, int i1, int i2, int i3, int i4, int i5, int i6, int i7,
+        int i8, int i9, int i10, int i11, int i12, int i13, int i14, int i15) {
+        Argon2Id.Gb(qPtr, i0, i4, i8, i12);
+        Argon2Id.Gb(qPtr, i1, i5, i9, i13);
+        Argon2Id.Gb(qPtr, i2, i6, i10, i14);
+        Argon2Id.Gb(qPtr, i3, i7, i11, i15);
+        Argon2Id.Gb(qPtr, i0, i5, i10, i15);
+        Argon2Id.Gb(qPtr, i1, i6, i11, i12);
+        Argon2Id.Gb(qPtr, i2, i7, i8, i13);
+        Argon2Id.Gb(qPtr, i3, i4, i9, i14);
+    }
+
+    // G_block(X, Y): writes X ^ Y ^ P(X ^ Y) to dstPtr (or XORs into dstPtr if xorOverwrite == true).
+    private static void FillBlock(nint xPtr, nint yPtr, nint dstPtr, bool xorOverwrite, nint rScratch, nint qScratch) {
+        for (long i = 0L; i < 128L; i++) {
+            ulong v = NativeMemory.At<ulong>(xPtr, i) ^ NativeMemory.At<ulong>(yPtr, i);
+            NativeMemory.At<ulong>(rScratch, i) = v;
+            NativeMemory.At<ulong>(qScratch, i) = v;
+        }
+        for (int row = 0; row < 8; row++) {
+            int b = row * 16;
+            Argon2Id.Permute16(qScratch,
+                b + 0, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7,
+                b + 8, b + 9, b + 10, b + 11, b + 12, b + 13, b + 14, b + 15);
+        }
+        for (int col = 0; col < 8; col++) {
+            int c = col * 2;
+            Argon2Id.Permute16(qScratch,
+                c, c + 1, 16 + c, 16 + c + 1, 32 + c, 32 + c + 1, 48 + c, 48 + c + 1,
+                64 + c, 64 + c + 1, 80 + c, 80 + c + 1, 96 + c, 96 + c + 1, 112 + c, 112 + c + 1);
+        }
+        if (xorOverwrite) {
+            for (long i = 0L; i < 128L; i++) {
+                NativeMemory.At<ulong>(dstPtr, i) = NativeMemory.At<ulong>(dstPtr, i)
+                    ^ NativeMemory.At<ulong>(rScratch, i)
+                    ^ NativeMemory.At<ulong>(qScratch, i);
+            }
+        } else {
+            for (long i = 0L; i < 128L; i++) {
+                NativeMemory.At<ulong>(dstPtr, i) = NativeMemory.At<ulong>(rScratch, i)
+                    ^ NativeMemory.At<ulong>(qScratch, i);
+            }
+        }
+    }
+
+    private static void NextAddresses(nint zeroPtr, nint inputPtr, nint addrPtr, nint tmpPtr, nint rScratch, nint qScratch) {
+        NativeMemory.At<ulong>(inputPtr, 6L) = NativeMemory.At<ulong>(inputPtr, 6L) + 1UL;
+        Argon2Id.FillBlock(zeroPtr, inputPtr, tmpPtr, false, rScratch, qScratch);
+        Argon2Id.FillBlock(zeroPtr, tmpPtr, addrPtr, false, rScratch, qScratch);
+    }
+
+    public static byte[] DeriveKey(byte[] password, byte[] salt, int timeCost, int memoryKiB, int lanes, int tagLen) {
+        return Argon2Id.DeriveKeyWithSecretAndAd(password, salt, null, null, timeCost, memoryKiB, lanes, tagLen);
+    }
+
+    public static byte[] DeriveKeyWithSecretAndAd(byte[]? password, byte[]? salt, byte[]? secret, byte[]? ad,
+        int timeCost, int memoryKiB, int lanes, int tagLen) {
+        int pwdLen = password != null ? password!.Length : 0;
+        int saltLen = salt != null ? salt!.Length : 0;
+        int secLen = secret != null ? secret!.Length : 0;
+        int adLen = ad != null ? ad!.Length : 0;
+        if (timeCost < 1 || lanes < 1 || tagLen < 4 || saltLen < 8) {
+            throw new ArgumentException("Invalid Argon2id parameters");
+        }
+        int minMem = 8 * lanes;
+        int effMem = memoryKiB < minMem ? minMem : memoryKiB;
+        int segmentLength = effMem / (4 * lanes);
+        int q = segmentLength * 4;
+        int mPrime = q * lanes;
+
+        // 1. Compute H_0 (64 bytes).
+        int h0InLen = 40 + pwdLen + saltLen + secLen + adLen;
+        byte[] h0Input = new byte[h0InLen];
+        Argon2Id.WriteLe32(h0Input, 0, lanes);
+        Argon2Id.WriteLe32(h0Input, 4, tagLen);
+        Argon2Id.WriteLe32(h0Input, 8, effMem);
+        Argon2Id.WriteLe32(h0Input, 12, timeCost);
+        Argon2Id.WriteLe32(h0Input, 16, 0x13); // Version 19
+        Argon2Id.WriteLe32(h0Input, 20, 2);    // Type 2 = Argon2id
+        int cursor = 24;
+        Argon2Id.WriteLe32(h0Input, cursor, pwdLen); cursor += 4;
+        if (pwdLen > 0) { Buffer.BlockCopy(password!, 0, h0Input, cursor, pwdLen); cursor += pwdLen; }
+        Argon2Id.WriteLe32(h0Input, cursor, saltLen); cursor += 4;
+        if (saltLen > 0) { Buffer.BlockCopy(salt!, 0, h0Input, cursor, saltLen); cursor += saltLen; }
+        Argon2Id.WriteLe32(h0Input, cursor, secLen); cursor += 4;
+        if (secLen > 0) { Buffer.BlockCopy(secret!, 0, h0Input, cursor, secLen); cursor += secLen; }
+        Argon2Id.WriteLe32(h0Input, cursor, adLen); cursor += 4;
+        if (adLen > 0) { Buffer.BlockCopy(ad!, 0, h0Input, cursor, adLen); cursor += adLen; }
+
+        byte[] h0Plus8 = new byte[72];
+        Argon2Id.Blake2b(h0Input, h0InLen, h0Plus8, 0, 64);
+        NativeMemory.Fill((nint)h0Input, 0, h0InLen);
+
+        // 2. Allocate contiguous native block matrix (mPrime * 1024 bytes) + 6 * 1024 scratch blocks.
+        long arenaBytes = ((long)mPrime + 6L) * 1024L;
+        nint arena = NativeMemory.Alloc((int)arenaBytes);
+        if (arena == (nint)0) { throw new Exception("Argon2id memory allocation failed"); }
+        try {
+            nint scratchBase = arena + (nint)((long)mPrime * 1024L);
+            nint zeroBlock = scratchBase;
+            nint inputBlock = scratchBase + (nint)1024;
+            nint addrBlock = scratchBase + (nint)2048;
+            nint tmpBlock = scratchBase + (nint)3072;
+            nint rScratch = scratchBase + (nint)4096;
+            nint qScratch = scratchBase + (nint)5120;
+            NativeMemory.Fill(zeroBlock, 0, 1024);
+
+            byte[] initBlockBytes = new byte[1024];
+            for (int l = 0; l < lanes; l++) {
+                for (int col = 0; col < 2; col++) {
+                    Argon2Id.WriteLe32(h0Plus8, 64, col);
+                    Argon2Id.WriteLe32(h0Plus8, 68, l);
+                    Argon2Id.HashPrime(h0Plus8, 72, initBlockBytes, 1024);
+                    nint dst = arena + (nint)(((long)(l * q + col)) * 1024L);
+                    NativeMemory.Copy(dst, (nint)initBlockBytes, 1024);
+                }
+            }
+            NativeMemory.Fill((nint)initBlockBytes, 0, 1024);
+            NativeMemory.Fill((nint)h0Plus8, 0, 72);
+
+            // 3. Iterate passes & slices.
+            for (int pass = 0; pass < timeCost; pass++) {
+                bool xorOverwrite = pass > 0;
+                for (int slice = 0; slice < 4; slice++) {
+                    bool dataIndependent = pass == 0 && slice < 2;
+                    for (int lane = 0; lane < lanes; lane++) {
+                        int firstIdx = (pass == 0 && slice == 0) ? 2 : 0;
+                        if (dataIndependent) {
+                            NativeMemory.Fill(inputBlock, 0, 1024);
+                            NativeMemory.At<ulong>(inputBlock, 0L) = (ulong)pass;
+                            NativeMemory.At<ulong>(inputBlock, 1L) = (ulong)lane;
+                            NativeMemory.At<ulong>(inputBlock, 2L) = (ulong)slice;
+                            NativeMemory.At<ulong>(inputBlock, 3L) = (ulong)mPrime;
+                            NativeMemory.At<ulong>(inputBlock, 4L) = (ulong)timeCost;
+                            NativeMemory.At<ulong>(inputBlock, 5L) = 2UL; // Argon2id
+                            NativeMemory.At<ulong>(inputBlock, 6L) = 0UL;
+                            if (firstIdx > 0) {
+                                Argon2Id.NextAddresses(zeroBlock, inputBlock, addrBlock, tmpBlock, rScratch, qScratch);
+                            }
+                        }
+
+                        for (int idx = firstIdx; idx < segmentLength; idx++) {
+                            int currCol = slice * segmentLength + idx;
+                            int prevCol = currCol == 0 ? (q - 1) : (currCol - 1);
+                            nint prevPtr = arena + (nint)(((long)(lane * q + prevCol)) * 1024L);
+
+                            ulong pseudoRand;
+                            if (dataIndependent) {
+                                if ((idx & 127) == 0) {
+                                    Argon2Id.NextAddresses(zeroBlock, inputBlock, addrBlock, tmpBlock, rScratch, qScratch);
+                                }
+                                pseudoRand = NativeMemory.At<ulong>(addrBlock, (long)(idx & 127));
+                            } else {
+                                pseudoRand = NativeMemory.At<ulong>(prevPtr, 0L);
+                            }
+
+                            uint j1 = (uint)(pseudoRand & 0xFFFFFFFFUL);
+                            uint j2 = (uint)(pseudoRand >> 32);
+                            int refLane = (pass == 0 && slice == 0) ? lane : (int)(j2 % (uint)lanes);
+
+                            int refAreaSize;
+                            if (pass == 0) {
+                                if (slice == 0) {
+                                    refAreaSize = idx - 1;
+                                } else if (refLane == lane) {
+                                    refAreaSize = slice * segmentLength + idx - 1;
+                                } else {
+                                    refAreaSize = slice * segmentLength - (idx == 0 ? 1 : 0);
+                                }
+                            } else if (refLane == lane) {
+                                refAreaSize = q - segmentLength + idx - 1;
+                            } else {
+                                refAreaSize = q - segmentLength - (idx == 0 ? 1 : 0);
+                            }
+
+                            ulong x = ((ulong)j1 * (ulong)j1) >> 32;
+                            ulong y = ((ulong)refAreaSize * x) >> 32;
+                            ulong relPos = (ulong)refAreaSize - 1UL - y;
+                            int startPos = 0;
+                            if (pass > 0 && slice != 3) {
+                                startPos = (slice + 1) * segmentLength;
+                            }
+                            int refCol = (int)(((ulong)startPos + relPos) % (ulong)q);
+                            nint refPtr = arena + (nint)(((long)(refLane * q + refCol)) * 1024L);
+                            nint currPtr = arena + (nint)(((long)(lane * q + currCol)) * 1024L);
+                            Argon2Id.FillBlock(prevPtr, refPtr, currPtr, xorOverwrite, rScratch, qScratch);
+                        }
+                    }
+                }
+            }
+
+            // 4. XOR final column across all lanes and produce tagLen-byte output via H'.
+            nint finalPtr = tmpBlock;
+            NativeMemory.Copy(finalPtr, arena + (nint)(((long)(q - 1)) * 1024L), 1024);
+            for (int l = 1; l < lanes; l++) {
+                nint laneEnd = arena + (nint)(((long)(l * q + q - 1)) * 1024L);
+                for (long w = 0L; w < 128L; w++) {
+                    NativeMemory.At<ulong>(finalPtr, w) = NativeMemory.At<ulong>(finalPtr, w) ^ NativeMemory.At<ulong>(laneEnd, w);
+                }
+            }
+            byte[] finalBytes = new byte[1024];
+            NativeMemory.Copy((nint)finalBytes, finalPtr, 1024);
+            byte[] tag = new byte[tagLen];
+            Argon2Id.HashPrime(finalBytes, 1024, tag, tagLen);
+            NativeMemory.Fill((nint)finalBytes, 0, 1024);
+            return tag;
+        } finally {
+            NativeMemory.Fill(arena, 0, (int)arenaBytes);
+            NativeMemory.Free(arena);
+        }
+    }
+}

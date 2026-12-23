@@ -1,0 +1,582 @@
+// Migrated from accounts/main.go (unified UDP directory/relay + HTTPS account sync + loopback monitor).
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Threading;
+using Zan.Net.Http;
+using Zan.Net.Sockets;
+using Zan.Net.Tls;
+
+[ThreadSafe]
+public class HttpsConnectionJob {
+    private nint clientSock;
+    private string remoteAddr;
+    private ServerTls tlsConfig;
+    private AccountApi api;
+    private ServerStats stats;
+    private AtomicInt activeCounter;
+    private int ioTimeoutMs;
+
+    public HttpsConnectionJob(nint sock, string peerAddr, ServerTls tls, AccountApi accountApi, ServerStats serverStats, AtomicInt counter, int timeoutMs) {
+        clientSock = sock;
+        remoteAddr = peerAddr;
+        tlsConfig = tls;
+        api = accountApi;
+        stats = serverStats;
+        activeCounter = counter;
+        ioTimeoutMs = timeoutMs;
+    }
+
+    private static string StatusReason(int code) {
+        if (code == 200) { return "OK"; }
+        if (code == 204) { return "No Content"; }
+        if (code == 400) { return "Bad Request"; }
+        if (code == 401) { return "Unauthorized"; }
+        if (code == 404) { return "Not Found"; }
+        if (code == 409) { return "Conflict"; }
+        if (code == 413) { return "Payload Too Large"; }
+        if (code == 429) { return "Too Many Requests"; }
+        if (code == 431) { return "Request Header Fields Too Large"; }
+        return "Internal Server Error";
+    }
+
+    private static bool TryParseContentLength(string raw, out int contentLength) {
+        contentLength = 0;
+        string trimmed = raw.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 9) { return false; }
+        int val = 0;
+        for (int i = 0; i < trimmed.Length; i++) {
+            int c = trimmed[i] & 255;
+            if (c < '0' || c > '9') { return false; }
+            val = val * 10 + (c - '0');
+        }
+        contentLength = val;
+        return true;
+    }
+
+    private static async bool SendResponse(TlsStream tls, int status, bool retryAfter60, string jsonBody) {
+        byte[] bodyBytes = status == 204 || jsonBody == "" ? new byte[0] : Encoding.GetBytes(jsonBody);
+        StringBuilder sb = new StringBuilder();
+        sb.Append("HTTP/1.1 ").Append(Convert.ToString(status)).Append(" ").Append(HttpsConnectionJob.StatusReason(status)).Append("\r\n");
+        sb.Append("Cache-Control: no-store\r\n");
+        sb.Append("Content-Type: application/json\r\n");
+        if (retryAfter60) {
+            sb.Append("Retry-After: 60\r\n");
+        }
+        if (status != 204) {
+            sb.Append("Content-Length: ").Append(Convert.ToString(bodyBytes.Length)).Append("\r\n");
+        }
+        sb.Append("Connection: close\r\n\r\n");
+        byte[] headBytes = Encoding.GetBytes(sb.ToString());
+        int sentHead = await tls.SendBytesAsync(headBytes, 0, headBytes.Length);
+        if (sentHead != headBytes.Length) { return false; }
+        if (bodyBytes.Length > 0 && status != 204) {
+            int sentBody = await tls.SendBytesAsync(bodyBytes, 0, bodyBytes.Length);
+            return sentBody == bodyBytes.Length;
+        }
+        return true;
+    }
+
+    public void Run() {
+        stats.AdjustWorkers(1);
+        TlsStream? tls = null;
+        HttpDeadlineToken? readWatch = null;
+        try {
+            Socket.SetNoDelay(clientSock);
+            Socket.SetNonBlocking(clientSock);
+            string ctxErr = "";
+            TlsContext? ctx = tlsConfig.ActiveContext(out ctxErr);
+            if (ctx == null) { return; }
+
+            tls = await TlsStream.AcceptAsync(ctx!, clientSock, ioTimeoutMs);
+            if (tls == null) { return; }
+
+            if (ioTimeoutMs > 0) {
+                readWatch = HttpDeadline.Arm(clientSock, ioTimeoutMs);
+            }
+
+            // Read HTTP/1.1 request header block (MaxHeaderBytes = 8192).
+            byte[] headBuf = new byte[8196];
+            int headTotal = 0;
+            int headerEnd = -1;
+            while (headTotal < 8196) {
+                int got = await tls!.RecvBytesAsync(headBuf, headTotal, 8196 - headTotal);
+                if (got <= 0) { break; }
+                int scanStart = headTotal >= 3 ? (headTotal - 3) : 0;
+                headTotal += got;
+                for (int i = scanStart; i + 3 < headTotal; i++) {
+                    if (headBuf[i] == 13 && headBuf[i + 1] == 10 && headBuf[i + 2] == 13 && headBuf[i + 3] == 10) {
+                        headerEnd = i;
+                        break;
+                    }
+                }
+                if (headerEnd >= 0) { break; }
+                if (headTotal > 8192) {
+                    await HttpsConnectionJob.SendResponse(tls!, 431, false, "");
+                    return;
+                }
+            }
+            if (headerEnd < 0 || headerEnd > 8192) {
+                if (headerEnd > 8192) {
+                    await HttpsConnectionJob.SendResponse(tls!, 431, false, "");
+                }
+                return;
+            }
+
+            string headerText = Buffer.GetString(headBuf, 0, headerEnd);
+            List<string> lines = headerText.Split("\r\n");
+            if (lines.Count == 0) { return; }
+            List<string> reqParts = lines[0].Split(" ");
+            if (reqParts.Count < 2) {
+                stats.ObserveAccountStatus(400);
+                await HttpsConnectionJob.SendResponse(tls!, 400, false, "");
+                return;
+            }
+            string method = reqParts[0];
+            string rawTarget = reqParts[1];
+            string authHeader = "";
+            int contentLength = 0;
+            bool hasContentLength = false;
+            bool hasTransferEncoding = false;
+            bool chunked = false;
+
+            for (int i = 1; i < lines.Count; i++) {
+                string line = lines[i];
+                int colon = line.IndexOf(":");
+                if (colon <= 0) { continue; }
+                string name = line.Substring(0, colon).Trim().ToLower();
+                string value = line.Substring(colon + 1).Trim();
+                if (name == "authorization") {
+                    authHeader = value;
+                } else if (name == "content-length") {
+                    int parsedLen = 0;
+                    if (!HttpsConnectionJob.TryParseContentLength(value, out parsedLen) || (hasContentLength && parsedLen != contentLength)) {
+                        stats.ObserveAccountStatus(400);
+                        await HttpsConnectionJob.SendResponse(tls!, 400, false, "");
+                        return;
+                    }
+                    contentLength = parsedLen;
+                    hasContentLength = true;
+                } else if (name == "transfer-encoding") {
+                    string teLow = value.ToLower();
+                    if (hasTransferEncoding || teLow != "chunked") {
+                        stats.ObserveAccountStatus(400);
+                        await HttpsConnectionJob.SendResponse(tls!, 400, false, "");
+                        return;
+                    }
+                    hasTransferEncoding = true;
+                    chunked = true;
+                }
+            }
+
+            // RFC 9112 §6.3: reject Content-Length + Transfer-Encoding coexistence to prevent HTTP request smuggling.
+            if (hasContentLength && hasTransferEncoding) {
+                stats.ObserveAccountStatus(400);
+                await HttpsConnectionJob.SendResponse(tls!, 400, false, "");
+                return;
+            }
+
+            int bodyStart = headerEnd + 4;
+            int preRead = headTotal - bodyStart;
+            string bodyText = "";
+
+            if (chunked) {
+                byte[] rawChunkStream = new byte[AccountApi.MaxBodyBytes + 1024];
+                int streamLen = 0;
+                if (preRead > 0) {
+                    if (preRead > rawChunkStream.Length) {
+                        stats.ObserveAccountStatus(413);
+                        await HttpsConnectionJob.SendResponse(tls!, 413, false, "");
+                        return;
+                    }
+                    Buffer.BlockCopy(headBuf, bodyStart, rawChunkStream, 0, preRead);
+                    streamLen = preRead;
+                }
+                byte[] decoded = new byte[AccountApi.MaxBodyBytes + 1];
+                int decodedLen = 0;
+                int cursor = 0;
+                bool doneChunks = false;
+                bool tooLargeChunk = false;
+                while (!doneChunks) {
+                    int crlf = -1;
+                    for (int i = cursor; i + 1 < streamLen; i++) {
+                        if (rawChunkStream[i] == 13 && rawChunkStream[i + 1] == 10) { crlf = i; break; }
+                    }
+                    if (crlf < 0) {
+                        if (streamLen >= rawChunkStream.Length) { break; }
+                        int got = await tls!.RecvBytesAsync(rawChunkStream, streamLen, rawChunkStream.Length - streamLen);
+                        if (got <= 0) { break; }
+                        streamLen += got;
+                        continue;
+                    }
+                    int chunkSize = 0;
+                    bool hexOk = crlf > cursor;
+                    for (int i = cursor; i < crlf && hexOk; i++) {
+                        int ch = rawChunkStream[i] & 255;
+                        if (ch == ';') { hexOk = i > cursor; break; }
+                        int hv = (ch >= '0' && ch <= '9') ? (ch - '0') : ((ch >= 'a' && ch <= 'f') ? (ch - 'a' + 10) : ((ch >= 'A' && ch <= 'F') ? (ch - 'A' + 10) : -1));
+                        if (hv < 0 || chunkSize > ((AccountApi.MaxBodyBytes + 1) >> 4)) { hexOk = false; break; }
+                        chunkSize = (chunkSize << 4) | hv;
+                    }
+                    if (!hexOk) { break; }
+                    if (chunkSize > AccountApi.MaxBodyBytes - decodedLen) {
+                        tooLargeChunk = true;
+                        break;
+                    }
+                    if (chunkSize > rawChunkStream.Length - crlf - 4) { break; }
+                    int needEnd = crlf + 2 + chunkSize + 2;
+                    while (streamLen < needEnd && streamLen < rawChunkStream.Length) {
+                        int got = await tls!.RecvBytesAsync(rawChunkStream, streamLen, rawChunkStream.Length - streamLen);
+                        if (got <= 0) { break; }
+                        streamLen += got;
+                    }
+                    if (streamLen < needEnd) { break; }
+                    if (rawChunkStream[crlf + 2 + chunkSize] != 13 || rawChunkStream[crlf + 2 + chunkSize + 1] != 10) { break; }
+                    if (chunkSize == 0) {
+                        doneChunks = true;
+                        break;
+                    }
+                    Buffer.BlockCopy(rawChunkStream, crlf + 2, decoded, decodedLen, chunkSize);
+                    decodedLen += chunkSize;
+                    cursor = needEnd;
+                }
+                if (tooLargeChunk) {
+                    stats.ObserveAccountStatus(413);
+                    await HttpsConnectionJob.SendResponse(tls!, 413, false, "");
+                    return;
+                }
+                if (!doneChunks) {
+                    stats.ObserveAccountStatus(400);
+                    await HttpsConnectionJob.SendResponse(tls!, 400, false, "");
+                    return;
+                }
+                bodyText = Buffer.GetString(decoded, 0, decodedLen);
+            } else if (contentLength > AccountApi.MaxBodyBytes) {
+                stats.ObserveAccountStatus(413);
+                await HttpsConnectionJob.SendResponse(tls!, 413, false, "");
+                return;
+            } else if (contentLength > 0) {
+                byte[] bodyBuf = new byte[contentLength];
+                int copied = preRead < contentLength ? preRead : contentLength;
+                if (copied > 0) {
+                    Buffer.BlockCopy(headBuf, bodyStart, bodyBuf, 0, copied);
+                }
+                while (copied < contentLength) {
+                    int got = await tls!.RecvBytesAsync(bodyBuf, copied, contentLength - copied);
+                    if (got <= 0) { break; }
+                    copied += got;
+                }
+                if (copied != contentLength) {
+                    stats.ObserveAccountStatus(400);
+                    await HttpsConnectionJob.SendResponse(tls!, 400, false, "");
+                    return;
+                }
+                bodyText = Buffer.GetString(bodyBuf, 0, contentLength);
+            }
+
+            if (readWatch != null) {
+                HttpDeadline.Disarm(readWatch!);
+                readWatch = null;
+            }
+
+            if (method != "POST" || rawTarget == null || !rawTarget.StartsWith("/v1/")) {
+                await HttpsConnectionJob.SendResponse(tls!, 404, false, "");
+                return;
+            }
+            AccountReply reply = api.Handle(true, remoteAddr, method, rawTarget, authHeader, bodyText);
+            stats.ObserveAccountStatus(reply.status);
+            await HttpsConnectionJob.SendResponse(tls!, reply.status, reply.retryAfter60, reply.jsonBody);
+        } catch (Exception) {
+        } finally {
+            if (readWatch != null) { HttpDeadline.Disarm(readWatch!); }
+            if (tls != null) { tls!.Close(); }
+            Socket.Close(clientSock);
+            activeCounter.Decrement();
+            stats.AdjustWorkers(-1);
+        }
+    }
+}
+
+[ThreadSafe]
+public class RunningServer : IDisposable {
+    public const int MaxHttpsConnections = 256;
+
+    public nint udpSock = (nint)(-1);
+    public nint tcpSock = (nint)(-1);
+    public nint monitorSock = (nint)(-1);
+    public ServerSettings settings;
+    public ServerStats stats;
+    public ServerTls? tls;
+    public AccountStore? store;
+    public AccountApi? api;
+    public AtomicInt activeHttps = new AtomicInt(0);
+    public AtomicInt backgroundLoops = new AtomicInt(0);
+    private int ioTimeoutMs;
+    private bool stopping;
+
+    public RunningServer(ServerSettings cfg, ServerStats serverStats, int httpsTimeoutMs) {
+        settings = cfg;
+        stats = serverStats;
+        ioTimeoutMs = httpsTimeoutMs;
+    }
+
+    public void RunUdpLoop() {
+        stats.AdjustWorkers(1);
+        try {
+            DirectoryService.Serve(udpSock, settings, stats);
+        } finally {
+            stats.AdjustWorkers(-1);
+            backgroundLoops.Decrement();
+        }
+    }
+
+    public void RunMonitorLoop() {
+        stats.AdjustWorkers(1);
+        try {
+            LocalMonitor.ServeLoop(monitorSock, settings.monitorPort, stats);
+        } finally {
+            stats.AdjustWorkers(-1);
+            backgroundLoops.Decrement();
+        }
+    }
+
+    public void RunHttpsAcceptLoop() {
+        stats.AdjustWorkers(1);
+        try {
+            while (!stopping) {
+                nint client = Socket.Accept(tcpSock);
+                if (!Socket.IsValidHandle(client)) {
+                    if (stopping) { break; }
+                    int err = Socket.LastSocketError();
+                    if (err == 4 || err == 11 || err == 35) { continue; }
+                    break;
+                }
+                if (stopping || this.ServerTlsMissing()) {
+                    Socket.Close(client);
+                    continue;
+                }
+                long active = activeHttps.Increment();
+                if (active > (long)RunningServer.MaxHttpsConnections) {
+                    activeHttps.Decrement();
+                    Socket.Close(client);
+                    continue;
+                }
+                string peerIp = Socket.RemoteIp(client);
+                HttpsConnectionJob job = new HttpsConnectionJob(client, peerIp, tls!, api!, stats, activeHttps, ioTimeoutMs);
+                if (!Thread.Start(job.Run)) {
+                    Socket.Close(client);
+                    activeHttps.Decrement();
+                }
+            }
+        } finally {
+            stats.AdjustWorkers(-1);
+            backgroundLoops.Decrement();
+        }
+    }
+
+    private bool ServerTlsMissing() {
+        return tls == null || api == null;
+    }
+
+    public void StopAndWait() {
+        stopping = true;
+        if (Socket.IsValidHandle(monitorSock)) {
+            nint s = monitorSock;
+            monitorSock = (nint)(-1);
+            Socket.ShutdownBoth(s);
+            Socket.Close(s);
+        }
+        if (Socket.IsValidHandle(tcpSock)) {
+            nint s = tcpSock;
+            tcpSock = (nint)(-1);
+            Socket.ShutdownBoth(s);
+            Socket.Close(s);
+        }
+        if (Socket.IsValidHandle(udpSock)) {
+            nint s = udpSock;
+            udpSock = (nint)(-1);
+            Socket.ShutdownBoth(s);
+            Socket.Close(s);
+        }
+        for (int i = 0; i < 200 && (backgroundLoops.Load() > 0L || activeHttps.Load() > 0L); i++) {
+            Thread.Sleep(10);
+        }
+        if (store != null) {
+            store!.Close();
+            store = null;
+        }
+    }
+
+    public void Dispose() {
+        this.StopAndWait();
+    }
+}
+
+public class ServerRunner {
+    private static string LoopbackMonitorPrefix() {
+        return "Local monitor http" + "://127.0.0.1:";
+    }
+
+    public static RunningServer? StartInstance(ServerSettings cfg, string baseDir, int httpsTimeoutMs, bool spawnUdpInBackground, out string error) {
+        error = "";
+        string address = cfg.host + ":" + Convert.ToString(cfg.port);
+        nint udp = DirectoryService.BindExclusiveUdp(cfg.host, cfg.port, out error);
+        if (!Socket.IsValidHandle(udp)) {
+            return null;
+        }
+
+        string tlsErr = "";
+        ServerTls? secure = ServerTls.Setup(baseDir, cfg, out tlsErr);
+        if (secure == null) {
+            Socket.Close(udp);
+            error = "HTTPS certificate: " + tlsErr;
+            return null;
+        }
+
+        ServerStats stats = new ServerStats(cfg.maxRooms, cfg.requestsPerSecond, !cfg.disableRelay);
+        RunningServer instance = new RunningServer(cfg, stats, httpsTimeoutMs);
+        instance.udpSock = udp;
+        instance.tls = secure;
+
+        if (!secure!.enabled) {
+            if (cfg.monitorPort > 0) {
+                nint mon = LocalMonitor.Listen(cfg.monitorPort, out error);
+                if (!Socket.IsValidHandle(mon)) {
+                    instance.Dispose();
+                    return null;
+                }
+                instance.monitorSock = mon;
+                instance.backgroundLoops.Increment();
+                Thread.Start(instance.RunMonitorLoop);
+                Console.ErrorWriteLine(ServerRunner.LoopbackMonitorPrefix() + Convert.ToString(cfg.monitorPort));
+            }
+            Console.ErrorWriteLine("HTTPS sync disabled: configure tlsIP or install fullchain.pem and privkey.pem");
+            Console.ErrorWriteLine("ZanDesk UDP " + address);
+            if (spawnUdpInBackground) {
+                instance.backgroundLoops.Increment();
+                Thread.Start(instance.RunUdpLoop);
+            }
+            return instance;
+        }
+
+        nint tcp = Socket.CreateTcp();
+        if (!Socket.IsValidHandle(tcp)) {
+            int cErr = Socket.LastSocketError();
+            instance.Dispose();
+            error = "Cannot bind TCP " + address + " (socket error: " + Convert.ToString(cErr) + ")";
+            return null;
+        }
+        Socket.SetReuseAddr(tcp);
+        if (Socket.Bind(tcp, cfg.host, cfg.port) != 0 || Socket.Listen(tcp, 256) != 0) {
+            int bErr = Socket.LastSocketError();
+            Socket.Close(tcp);
+            instance.Dispose();
+            error = "Cannot bind TCP " + address + " (socket error: " + Convert.ToString(bErr) + ")";
+            return null;
+        }
+        instance.tcpSock = tcp;
+
+        string dataFolder = Path.Combine(baseDir, "data");
+        if (!ServerTls.EnsurePrivateDirectory(dataFolder)) {
+            instance.Dispose();
+            error = "Cannot create data directory " + dataFolder;
+            return null;
+        }
+        string dbPath = Path.Combine(dataFolder, "ZanDesk.db");
+        if (!ServerTls.EnsurePrivateDbFile(dbPath)) {
+            instance.Dispose();
+            error = "Cannot create database file " + dbPath;
+            return null;
+        }
+        AccountStore? db = AccountStore.Open(dbPath, out error);
+        if (db == null) {
+            instance.Dispose();
+            return null;
+        }
+        instance.store = db;
+        stats.AttachStore(db);
+        instance.api = new AccountApi(db);
+
+        if (cfg.monitorPort > 0) {
+            nint mon = LocalMonitor.Listen(cfg.monitorPort, out error);
+            if (!Socket.IsValidHandle(mon)) {
+                instance.Dispose();
+                return null;
+            }
+            instance.monitorSock = mon;
+            instance.backgroundLoops.Increment();
+            Thread.Start(instance.RunMonitorLoop);
+            Console.ErrorWriteLine(ServerRunner.LoopbackMonitorPrefix() + Convert.ToString(cfg.monitorPort));
+        }
+
+        Console.ErrorWriteLine("ZanDesk UDP " + address + " + HTTPS " + address);
+        instance.backgroundLoops.Increment();
+        Thread.Start(instance.RunHttpsAcceptLoop);
+        if (spawnUdpInBackground) {
+            instance.backgroundLoops.Increment();
+            Thread.Start(instance.RunUdpLoop);
+        }
+        return instance;
+    }
+
+    public static string RunForeground(string exeDir) {
+        string baseDir = "";
+        string loadErr = "";
+        ServerSettings? cfg = ServerSettings.Load(exeDir, out baseDir, out loadErr);
+        if (cfg == null) {
+            return loadErr;
+        }
+        string startErr = "";
+        RunningServer? srv = ServerRunner.StartInstance(cfg!, baseDir, 8000, false, out startErr);
+        if (srv == null) {
+            return startErr;
+        }
+        using (RunningServer active = srv!) {
+            DirectoryService.Serve(active.udpSock, cfg!, active.stats);
+        }
+        return "";
+    }
+
+    public static void WriteStartupErrorLog(string exeDir, string message) {
+        string tempEnv = Environment.GetEnvironmentVariable("TEMP");
+        if (tempEnv == "") { tempEnv = Environment.GetEnvironmentVariable("TMP"); }
+        if (tempEnv == "") { tempEnv = Environment.GetEnvironmentVariable("TMPDIR"); }
+        if (tempEnv == "") { tempEnv = Path.GetTempPath(); }
+
+        string[] candidates = new string[] { exeDir, tempEnv };
+        byte[] payload = Encoding.GetBytes(message);
+        for (int i = 0; i < 2; i++) {
+            string dir = candidates[i];
+            if (dir == "") { continue; }
+            string logPath = Path.Combine(dir, "ZanDeskServer.error.log");
+            try {
+                if (Directory.Exists(logPath)) { continue; }
+                if (File.Exists(logPath)) { File.Delete(logPath); }
+                if (ServerTls.WriteExclusivePrivateFile(logPath, payload)) {
+                    return;
+                }
+                File.WriteAllText(logPath, message);
+                return;
+            } catch (Exception) {
+            }
+        }
+    }
+}
+
+#if !SERVER_TEST
+class ZanDeskServerMain {
+    static void Main() {
+        string exePath = Environment.ProcessPath;
+        string? rawDir = exePath != "" ? Path.GetDirectoryName(exePath) : "";
+        string exeDir = (rawDir != null && rawDir! != "") ? rawDir! : Directory.GetCurrentDirectory();
+        string err = ServerRunner.RunForeground(exeDir);
+        if (err != "") {
+            string line = "ZanDeskServer startup failed: " + err;
+            Console.ErrorWriteLine(line);
+            ServerRunner.WriteStartupErrorLog(exeDir, line + "\n");
+            Environment.Exit(1);
+        }
+    }
+}
+#endif

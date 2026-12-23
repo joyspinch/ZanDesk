@@ -33,7 +33,8 @@ public class FramesTest {
         FramesTest.CheckCodecNegotiation();
         FramesTest.CheckNv12RoundTrip();
         FramesTest.CheckDirtyStripStream();
-        Console.WriteLine("FramesTest PASS (synthetic images + v2 stream & NV12 pipeline)");
+        FramesTest.CheckScrollDeltaStream();
+        Console.WriteLine("FramesTest PASS (synthetic images + v2 stream, scroll delta & NV12 pipeline)");
     }
 
     private static void CheckCodecNegotiation() {
@@ -159,6 +160,74 @@ public class FramesTest {
                                 FramesTest.CheckColor(recovered!.GetPixel(576, 18), 248, 250, 252);
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void DrawScrollScene(ImageBuffer buf, int scrollPx) {
+        buf.Clear(0xFFF6F8FB);
+        // Stationary top bar and stationary left sidebar with a static badge.
+        buf.FillRect(0, 0, buf.Width, 36, 0xFF1E293B);
+        buf.FillRect(0, 36, 96, buf.Height - 36, 0xFFD3DCE9);
+        buf.FillRect(20, 120, 48, 24, 0xFFDC2626);
+        for (int line = 0; line < 28; line++) {
+            int y = 52 + line * 28 - scrollPx;
+            if (y < 40 || y + 10 >= buf.Height) { continue; }
+            int barW = 120 + ((line * 37) % 260);
+            int color = (line % 3 == 0) ? 0xFF1D4ED8 : 0xFF334155;
+            buf.FillRect(128, y, barW, 8, color);
+            buf.FillRect(128 + barW + 16, y, 56 + ((line * 19) % 90), 8, 0xFF64748B);
+        }
+    }
+
+    private static void CheckScrollDeltaStream() {
+        using (Frames host = new Frames()) {
+            using (Frames viewer = new Frames()) {
+                using (ImageBuffer desktop = new ImageBuffer(640, 360)) {
+                    FramesTest.DrawScrollScene(desktop, 0);
+                    bool unchanged = false;
+                    byte[]? keyPkt = host.CompressStream(desktop, 2, Frames.CodecDirtyStrip, 1, 0, false, out unchanged);
+                    FramesTest.Check(keyPkt != null && !unchanged && host.Keyframes == 1, "Scroll baseline keyframe");
+                    bool wantPli = false;
+                    ImageBuffer? v1 = viewer.DecodeStream(keyPkt, keyPkt!.Length, 1, out wantPli);
+                    FramesTest.Check(v1 != null && !wantPli, "Scroll baseline decode");
+                    if (v1 != null) { v1!.Dispose(); }
+
+                    // Scroll down by 56px (content moves up: dy = -56), affecting >80% of strips.
+                    FramesTest.DrawScrollScene(desktop, 56);
+                    byte[]? downPkt = host.CompressStream(desktop, 2, Frames.CodecDirtyStrip, 2, 1, false, out unchanged);
+                    FramesTest.Check(downPkt != null && !unchanged && host.ScrollFrames == 1, "Downward scroll emits FlagScrollDelta");
+                    FramesTest.Check((downPkt![4] & 255) == Frames.FlagScrollDelta && downPkt!.Length < keyPkt!.Length, "ScrollDelta smaller than keyframe");
+                    ImageBuffer? v2 = viewer.DecodeStream(downPkt, downPkt!.Length, 2, out wantPli);
+                    FramesTest.Check(v2 != null && !wantPli, "Viewer decodes downward ScrollDelta");
+                    if (v2 != null) {
+                        using (v2!) {
+                            FramesTest.CheckColor(v2!.GetPixel(32, 130), 220, 38, 38);
+                            FramesTest.CheckColor(v2!.GetPixel(140, 84), 29, 78, 216);
+                        }
+                    }
+
+                    // Scroll back up by 28px (content moves down: dy = +28).
+                    FramesTest.DrawScrollScene(desktop, 28);
+                    byte[]? upPkt = host.CompressStream(desktop, 2, Frames.CodecDirtyStrip, 3, 2, false, out unchanged);
+                    FramesTest.Check(upPkt != null && !unchanged && host.ScrollFrames == 2, "Upward scroll emits FlagScrollDelta");
+                    ImageBuffer? v3 = viewer.DecodeStream(upPkt, upPkt!.Length, 3, out wantPli);
+                    FramesTest.Check(v3 != null && !wantPli, "Viewer decodes upward ScrollDelta");
+                    if (v3 != null) {
+                        using (v3!) {
+                            FramesTest.CheckColor(v3!.GetPixel(32, 130), 220, 38, 38);
+                            FramesTest.CheckColor(v3!.GetPixel(140, 112), 29, 78, 216);
+                        }
+                    }
+
+                    // Out-of-sync viewer missing frame 2 must reject frame 3 ScrollDelta and request PLI.
+                    using (Frames staleViewer = new Frames()) {
+                        ImageBuffer? s1 = staleViewer.DecodeStream(keyPkt, 1, out wantPli);
+                        if (s1 != null) { s1!.Dispose(); }
+                        ImageBuffer? missed = staleViewer.DecodeStream(upPkt, 3, out wantPli);
+                        FramesTest.Check(missed == null && wantPli, "Stale baseId ScrollDelta triggers immediate PLI");
                     }
                 }
             }

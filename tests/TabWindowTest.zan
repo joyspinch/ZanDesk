@@ -6,6 +6,7 @@ using Zan.Gui.Widget;
 
 // Linked only to the synthetic adapters, with an isolated local device store.
 public partial class DeskDesktop {
+#if WINDOWS
     // Only query the current test image. A missing candidate must stay unloaded.
     [DllImport("kernel32", EntryPoint = "GetModuleHandleW")]
     private static extern nint LoadedModule(nint name);
@@ -13,8 +14,10 @@ public partial class DeskDesktop {
     private static extern int ModulePath(nint module, nint buffer, int capacity);
     [DllImport("kernel32", EntryPoint = "GetSystemDirectoryW")]
     private static extern int SystemPath(nint buffer, int capacity);
+#endif
 
     private static void RecordModules(string phase) {
+#if WINDOWS
         List<string> names = File.ReadAllLines("module-candidates.txt");
         nint buffer = NativeMemory.Alloc(8192);
         DeskDesktop.Require(buffer != 0, "Cannot allocate path buffer");
@@ -41,6 +44,7 @@ public partial class DeskDesktop {
             }
         } finally { NativeMemory.Free(buffer); }
         File.WriteAllText("modules-" + phase + ".txt", observations);
+#endif
     }
 
     private static void Require(bool valid, string detail) {
@@ -129,6 +133,15 @@ public partial class DeskDesktop {
             DeskDesktop.Require(this.MayControl() && document!.Find("session-0")!.HasClass("desk-selected"), "Reselect first viewer");
             this.CheckLayout(1000, 668);
             this.CheckLayout(360, 328);
+            this.Press("immersive-toggle");
+            DeskDesktop.Require(immersive && document!.HasClass("desk-immersive") && !document!.Find("session-tabs")!.Visible, "Enter immersive viewport");
+            window!.SetOffscreenViewport(1000, 668, 100);
+            document!.MeasureTree(window!, 1000);
+            document!.Arrange(0, 0, 1000, 668);
+            DeskDesktop.Require(image.bw >= 980 && image.bh >= 600, "Immersive canvas fill");
+            this.Press("immersive-toggle");
+            DeskDesktop.Require(!immersive && !document!.HasClass("desk-immersive") && document!.Find("session-tabs")!.Visible, "Exit immersive viewport");
+            this.CheckLayout(1000, 668);
             DeskDesktop.RecordModules("switched");
             this.Press("stop-viewer");
             DeskDesktop.Require(tabs.Count() == 3 && tabs.Selected() == -1 && !image.HasFrame(), "Stop only selected");

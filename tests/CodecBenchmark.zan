@@ -149,6 +149,65 @@ public class CodecBenchmark {
             " meanBytes=" + Convert.ToString(bytes / samples));
     }
 
+    private static void StreamDirtyScroll() {
+        int samples = 60;
+        long[] encode = new long[samples];
+        long[] decode = new long[samples];
+        long[] combined = new long[samples];
+        long bytes = 0;
+        long elapsed = 0;
+        int over144Budget = 0;
+        using (Frames host = new Frames()) {
+            using (Frames viewer = new Frames()) {
+                using (ImageBuffer input = new ImageBuffer(1920, 1080)) {
+                    int acked = 0;
+                    for (int i = 0; i <= samples; i++) {
+                        int frameId = i + 1;
+                        CodecBenchmark.Office(input, i);
+                        int x = 268 + i * 24;
+                        input.FillRect(x, 64, 20, 20, 0xFF103050);
+                        bool unchanged = false;
+                        long start = Stopwatch.GetMicroseconds();
+                        byte[]? pkt = host.CompressStream(input, 3, Frames.CodecDirtyStrip, frameId, acked, i == 0, out unchanged);
+                        long mid = Stopwatch.GetMicroseconds();
+                        if (pkt == null || unchanged) {
+                            Console.WriteLine("FAIL v2 scroll encode"); Environment.Exit(1); return;
+                        }
+                        bool wantPli = false;
+                        ImageBuffer? view = viewer.DecodeStream(pkt, pkt!.Length, frameId, out wantPli);
+                        long end = Stopwatch.GetMicroseconds();
+                        if (view == null || wantPli) {
+                            Console.WriteLine("FAIL v2 scroll decode"); Environment.Exit(1); return;
+                        }
+                        using (view!) {
+                            if (view!.Width != 1920 || view!.Height != 1080 || (view!.GetPixel(x + 10, 74) & 255) > 128) {
+                                Console.WriteLine("FAIL v2 scroll marker verification"); Environment.Exit(1); return;
+                            }
+                        }
+                        acked = frameId;
+                        if (i == 0) { continue; }
+                        encode[i - 1] = mid - start;
+                        decode[i - 1] = end - mid;
+                        combined[i - 1] = end - start;
+                        elapsed += end - start;
+                        bytes += pkt!.Length;
+                        if ((end - start) * 144 > 1000000) { over144Budget++; }
+                    }
+                    if (host.ScrollFrames < 40) {
+                        Console.WriteLine("FAIL expected scroll motion compensation"); Environment.Exit(1); return;
+                    }
+                    Console.WriteLine("scene=v2-dirty-scroll output=1920x1080 frames=" + Convert.ToString(samples) +
+                        " scrollFrames=" + Convert.ToString(host.ScrollFrames) +
+                        " encodeP95Us=" + Convert.ToString(CodecBenchmark.P95(encode)) +
+                        " decodeP95Us=" + Convert.ToString(CodecBenchmark.P95(decode)) +
+                        " serialP95Us=" + Convert.ToString(CodecBenchmark.P95(combined)) +
+                        " serialTotalUs=" + Convert.ToString(elapsed) + " serialOver144FpsBudget=" + Convert.ToString(over144Budget) +
+                        " meanBytes=" + Convert.ToString(bytes / samples));
+                }
+            }
+        }
+    }
+
     // Benchmark only. Compare the raw source with the last confirmed source.
     // One changed strip can be encoded independently. Multiple strips need a full refresh.
     private static int ChangedStrip(ImageBuffer input, ImageBuffer confirmed) {
@@ -275,5 +334,6 @@ public class CodecBenchmark {
         CodecBenchmark.StripTrial();
         CodecBenchmark.StreamDirtyMotion(false);
         CodecBenchmark.StreamDirtyMotion(true);
+        CodecBenchmark.StreamDirtyScroll();
     }
 }

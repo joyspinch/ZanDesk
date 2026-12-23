@@ -1,5 +1,7 @@
 #if MACOS || IOS
 using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Zan.Drawing;
 
 internal struct AppleCmTime {
@@ -8,38 +10,6 @@ internal struct AppleCmTime {
     public uint flags;
     public long epoch;
 }
-
-internal delegate int VtCompCreateFn(nint alloc, int w, int h, uint codec, nint spec, nint attrs, nint compAlloc, nint cb, nint refcon, nint outSession);
-internal delegate int VtCompEncodeFn(nint session, nint pixelBuffer, AppleCmTime pts, AppleCmTime dur, nint props, nint frameRef, nint infoFlags);
-internal delegate int VtCompCompleteFn(nint session, AppleCmTime untilPts);
-internal delegate void VtCompInvalidateFn(nint session);
-internal delegate int VtSetPropFn(nint session, nint key, nint val);
-internal delegate int VtDecompCreateFn(nint alloc, nint fmtDesc, nint decSpec, nint dstAttrs, nint cbRecord, nint outSession);
-internal delegate int VtDecompDecodeFn(nint session, nint sampleBuf, uint flags, nint frameRef, nint infoFlags);
-internal delegate int VtDecompWaitFn(nint session);
-internal delegate void VtDecompInvalidateFn(nint session);
-internal delegate byte VtHwSupportedFn(uint codec);
-
-internal delegate int CvCreateFn(nint alloc, long w, long h, uint fmt, nint attrs, nint outBuf);
-internal delegate int CvLockFn(nint buf, ulong flags);
-internal delegate nint CvPlaneBaseFn(nint buf, long plane);
-internal delegate long CvPlaneStrideFn(nint buf, long plane);
-internal delegate long CvDimFn(nint buf);
-
-internal delegate nint CmGetFmtFn(nint sample);
-internal delegate nint CmGetDataBufFn(nint sample);
-internal delegate long CmBlockLenFn(nint block);
-internal delegate int CmBlockCopyFn(nint block, long offset, long len, nint dst);
-internal delegate int CmBlockCreateFn(nint alloc, nint mem, long len, nint blkAlloc, nint customSrc, long off, long dataLen, uint flags, nint outBlock);
-internal delegate int CmSampleCreateFn(nint alloc, nint dataBuf, nint fmtDesc, long numSamples, long numTimings, nint timings, long numSizes, nint sizes, nint outSample);
-internal delegate int CmH264ParamFn(nint desc, long idx, nint ptrOut, nint sizeOut, nint countOut, nint nalHeaderLenOut);
-internal delegate int CmHevcParamFn(nint desc, long idx, nint ptrOut, nint sizeOut, nint countOut, nint nalHeaderLenOut);
-internal delegate int CmH264FmtCreateFn(nint alloc, long count, nint ptrs, nint sizes, int nalHeaderLen, nint outDesc);
-internal delegate int CmHevcFmtCreateFn(nint alloc, long count, nint ptrs, nint sizes, int nalHeaderLen, nint ext, nint outDesc);
-
-internal delegate void CfReleaseFn(nint cf);
-internal delegate nint CfDictCreateFn(nint alloc, nint keys, nint vals, long count, nint keyCb, nint valCb);
-internal delegate nint CfNumCreateFn(nint alloc, long theType, nint valuePtr);
 
 #if MACOS
 internal struct DeskCaptureRect {
@@ -55,16 +25,64 @@ public partial class Frames {
     private const uint FourCcHvc1 = 0x68766331U;
     private const uint FourCcNv12 = 0x34323076U;
 
-    private static nint vtEncodedBytes;
-    private static int vtEncodedLen;
-    private static bool vtEncodedKeyframe;
-    private static ImageBuffer? vtDecodedFrame;
-
+    // Cached Apple framework handles & C ABI entry points (invoked strictly via NativeMemory.InvokeWithCC<"c">
+    // so >16-byte structs like 24-byte CMTime follow ARM64 AAPCS64 indirect-pointer / x86_64 SysV stack byval ABI).
+    private static object appleInitLock = new object();
+    private static bool appleLoaded;
+    private static bool appleReady;
     private static nint vtLibHandle;
     private static nint cmLibHandle;
     private static nint cvLibHandle;
     private static nint cfLibHandle;
-    private static bool appleLoaded;
+
+    private static nint vtCompCreateSym;
+    private static nint vtCompEncodeSym;
+    private static nint vtCompCompleteSym;
+    private static nint vtCompInvalidateSym;
+    private static nint vtSetPropSym;
+    private static nint vtDecompCreateSym;
+    private static nint vtDecompDecodeSym;
+    private static nint vtDecompWaitSym;
+    private static nint vtDecompInvalidateSym;
+    private static nint vtHwSupportedSym;
+
+    private static nint cvCreateSym;
+    private static nint cvLockSym;
+    private static nint cvUnlockSym;
+    private static nint cvPlaneCountSym;
+    private static nint cvPlaneBaseSym;
+    private static nint cvPlaneStrideSym;
+    private static nint cvGetWidthSym;
+    private static nint cvGetHeightSym;
+
+    private static nint cmGetFmtSym;
+    private static nint cmGetDataBufSym;
+    private static nint cmBlockLenSym;
+    private static nint cmBlockCopySym;
+    private static nint cmBlockCreateSym;
+    private static nint cmSampleCreateSym;
+    private static nint cmH264ParamSym;
+    private static nint cmHevcParamSym;
+    private static nint cmH264FmtCreateSym;
+    private static nint cmHevcFmtCreateSym;
+
+    private static nint cfReleaseSym;
+    private static nint cfDictCreateSym;
+    private static nint cfNumCreateSym;
+    private static nint cfTypeKeyCbsSym;
+    private static nint cfTypeValCbsSym;
+
+    // Per-instance unmanaged callback slot (64 bytes) so VideoToolbox background dispatch threads
+    // never touch managed ARC objects or race across concurrent remote tabs:
+    //   [0]  nint encBytesPtr
+    //   [8]  int  encBytesLen
+    //   [12] int  encIsKeyframe
+    //   [16] nint decPixelsPtr
+    //   [24] int  decWidth
+    //   [28] int  decHeight
+    //   [32] nint decCallbackFn (VTDecompressionOutputCallbackRecord.decompressionOutputCallback)
+    //   [40] nint decCallbackRefCon (VTDecompressionOutputCallbackRecord.decompressionOutputRefCon)
+    private nint vtSlot;
 
     private nint vtCompSession;
     private int vtCompCodec;
@@ -81,24 +99,109 @@ public partial class Frames {
     private byte[]? vtSavedPps;
 
     private static bool EnsureAppleVideoLibs() {
-        if (Frames.appleLoaded) {
-            return Frames.vtLibHandle != 0 && Frames.cmLibHandle != 0 && Frames.cvLibHandle != 0 && Frames.cfLibHandle != 0;
+        lock (Frames.appleInitLock) {
+            if (Frames.appleLoaded) {
+                return Frames.appleReady;
+            }
+            Frames.appleLoaded = true;
+            Frames.vtLibHandle = Interop.Load("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox");
+            Frames.cmLibHandle = Interop.Load("/System/Library/Frameworks/CoreMedia.framework/CoreMedia");
+            Frames.cvLibHandle = Interop.Load("/System/Library/Frameworks/CoreVideo.framework/CoreVideo");
+            Frames.cfLibHandle = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+            if (Frames.vtLibHandle == 0 || Frames.cmLibHandle == 0 || Frames.cvLibHandle == 0 || Frames.cfLibHandle == 0) {
+                return false;
+            }
+
+            Frames.vtCompCreateSym = Interop.Symbol(Frames.vtLibHandle, "VTCompressionSessionCreate");
+            Frames.vtCompEncodeSym = Interop.Symbol(Frames.vtLibHandle, "VTCompressionSessionEncodeFrame");
+            Frames.vtCompCompleteSym = Interop.Symbol(Frames.vtLibHandle, "VTCompressionSessionCompleteFrames");
+            Frames.vtCompInvalidateSym = Interop.Symbol(Frames.vtLibHandle, "VTCompressionSessionInvalidate");
+            Frames.vtSetPropSym = Interop.Symbol(Frames.vtLibHandle, "VTSessionSetProperty");
+            Frames.vtDecompCreateSym = Interop.Symbol(Frames.vtLibHandle, "VTDecompressionSessionCreate");
+            Frames.vtDecompDecodeSym = Interop.Symbol(Frames.vtLibHandle, "VTDecompressionSessionDecodeFrame");
+            Frames.vtDecompWaitSym = Interop.Symbol(Frames.vtLibHandle, "VTDecompressionSessionWaitForAsynchronousFrames");
+            Frames.vtDecompInvalidateSym = Interop.Symbol(Frames.vtLibHandle, "VTDecompressionSessionInvalidate");
+            Frames.vtHwSupportedSym = Interop.Symbol(Frames.vtLibHandle, "VTIsHardwareDecodeSupported");
+
+            Frames.cvCreateSym = Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferCreate");
+            Frames.cvLockSym = Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferLockBaseAddress");
+            Frames.cvUnlockSym = Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferUnlockBaseAddress");
+            Frames.cvPlaneCountSym = Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferGetPlaneCount");
+            Frames.cvPlaneBaseSym = Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferGetBaseAddressOfPlane");
+            Frames.cvPlaneStrideSym = Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferGetBytesPerRowOfPlane");
+            Frames.cvGetWidthSym = Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferGetWidth");
+            Frames.cvGetHeightSym = Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferGetHeight");
+
+            Frames.cmGetFmtSym = Interop.Symbol(Frames.cmLibHandle, "CMSampleBufferGetFormatDescription");
+            Frames.cmGetDataBufSym = Interop.Symbol(Frames.cmLibHandle, "CMSampleBufferGetDataBuffer");
+            Frames.cmBlockLenSym = Interop.Symbol(Frames.cmLibHandle, "CMBlockBufferGetDataLength");
+            Frames.cmBlockCopySym = Interop.Symbol(Frames.cmLibHandle, "CMBlockBufferCopyDataBytes");
+            Frames.cmBlockCreateSym = Interop.Symbol(Frames.cmLibHandle, "CMBlockBufferCreateWithMemoryBlock");
+            Frames.cmSampleCreateSym = Interop.Symbol(Frames.cmLibHandle, "CMSampleBufferCreateReady");
+            Frames.cmH264ParamSym = Interop.Symbol(Frames.cmLibHandle, "CMVideoFormatDescriptionGetH264ParameterSetAtIndex");
+            Frames.cmHevcParamSym = Interop.Symbol(Frames.cmLibHandle, "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex");
+            Frames.cmH264FmtCreateSym = Interop.Symbol(Frames.cmLibHandle, "CMVideoFormatDescriptionCreateFromH264ParameterSets");
+            Frames.cmHevcFmtCreateSym = Interop.Symbol(Frames.cmLibHandle, "CMVideoFormatDescriptionCreateFromHEVCParameterSets");
+
+            Frames.cfReleaseSym = Interop.Symbol(Frames.cfLibHandle, "CFRelease");
+            Frames.cfDictCreateSym = Interop.Symbol(Frames.cfLibHandle, "CFDictionaryCreate");
+            Frames.cfNumCreateSym = Interop.Symbol(Frames.cfLibHandle, "CFNumberCreate");
+            Frames.cfTypeKeyCbsSym = Interop.Symbol(Frames.cfLibHandle, "kCFTypeDictionaryKeyCallBacks");
+            Frames.cfTypeValCbsSym = Interop.Symbol(Frames.cfLibHandle, "kCFTypeDictionaryValueCallBacks");
+
+            Frames.appleReady = Frames.vtCompCreateSym != 0 && Frames.vtCompEncodeSym != 0
+                && Frames.vtCompCompleteSym != 0 && Frames.vtCompInvalidateSym != 0
+                && Frames.vtDecompCreateSym != 0 && Frames.vtDecompDecodeSym != 0
+                && Frames.vtDecompWaitSym != 0 && Frames.vtDecompInvalidateSym != 0
+                && Frames.cvCreateSym != 0 && Frames.cvLockSym != 0 && Frames.cvUnlockSym != 0
+                && Frames.cvPlaneBaseSym != 0 && Frames.cvPlaneStrideSym != 0
+                && Frames.cvGetWidthSym != 0 && Frames.cvGetHeightSym != 0
+                && Frames.cmGetFmtSym != 0 && Frames.cmGetDataBufSym != 0
+                && Frames.cmBlockLenSym != 0 && Frames.cmBlockCopySym != 0
+                && Frames.cmBlockCreateSym != 0 && Frames.cmSampleCreateSym != 0
+                && Frames.cmH264ParamSym != 0 && Frames.cmH264FmtCreateSym != 0
+                && Frames.cfReleaseSym != 0 && Frames.cfDictCreateSym != 0 && Frames.cfNumCreateSym != 0;
+            return Frames.appleReady;
         }
-        Frames.vtLibHandle = Interop.Load("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox");
-        Frames.cmLibHandle = Interop.Load("/System/Library/Frameworks/CoreMedia.framework/CoreMedia");
-        Frames.cvLibHandle = Interop.Load("/System/Library/Frameworks/CoreVideo.framework/CoreVideo");
-        Frames.cfLibHandle = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
-        Frames.appleLoaded = true;
-        return Frames.vtLibHandle != 0 && Frames.cmLibHandle != 0 && Frames.cvLibHandle != 0 && Frames.cfLibHandle != 0;
+    }
+
+    private nint EnsureVtSlot() {
+        if (vtSlot == 0) {
+            vtSlot = NativeMemory.Alloc(64);
+            if (vtSlot != 0) {
+                NativeMemory.Fill(vtSlot, 0, 64);
+                Marshal.WriteIntPtr(vtSlot, 32, NativeMemory.FunctionPointer(Frames.OnVtDecoded));
+                Marshal.WriteIntPtr(vtSlot, 40, vtSlot);
+            }
+        }
+        return vtSlot;
+    }
+
+    private void ClearVtSlotEncoded() {
+        if (vtSlot == 0) { return; }
+        nint prev = Marshal.ReadIntPtr(vtSlot, 0);
+        if (prev != 0) {
+            NativeMemory.Free(prev);
+            Marshal.WriteIntPtr(vtSlot, 0, 0);
+        }
+        Marshal.WriteInt32(vtSlot, 8, 0);
+        Marshal.WriteInt32(vtSlot, 12, 0);
+    }
+
+    private void ClearVtSlotDecoded() {
+        if (vtSlot == 0) { return; }
+        nint prev = Marshal.ReadIntPtr(vtSlot, 16);
+        if (prev != 0) {
+            NativeMemory.Free(prev);
+            Marshal.WriteIntPtr(vtSlot, 16, 0);
+        }
+        Marshal.WriteInt32(vtSlot, 24, 0);
+        Marshal.WriteInt32(vtSlot, 28, 0);
     }
 
     private static void CfSafeRelease(nint obj) {
-        if (obj == 0 || Frames.cfLibHandle == 0) { return; }
-        nint sym = Interop.Symbol(Frames.cfLibHandle, "CFRelease");
-        if (sym != 0) {
-            CfReleaseFn rel = (CfReleaseFn)sym;
-            rel(obj);
-        }
+        if (obj == 0 || Frames.cfReleaseSym == 0) { return; }
+        NativeMemory.InvokeWithCC<void>("c", Frames.cfReleaseSym, obj);
     }
 
     private static int ProbeAppleHwCodecs(bool sender) {
@@ -106,33 +209,35 @@ public partial class Frames {
         int mask = 0;
         if (sender) {
             #if MACOS
-            nint createSym = Interop.Symbol(Frames.vtLibHandle, "VTCompressionSessionCreate");
-            nint invSym = Interop.Symbol(Frames.vtLibHandle, "VTCompressionSessionInvalidate");
-            if (createSym == 0 || invSym == 0) { return 0; }
-            VtCompCreateFn vtCreate = (VtCompCreateFn)createSym;
-            VtCompInvalidateFn vtInv = (VtCompInvalidateFn)invSym;
             nint cb = NativeMemory.FunctionPointer(Frames.OnVtEncoded);
             nint cell = NativeMemory.Alloc(8);
             if (cell == 0) { return 0; }
             try {
                 Marshal.WriteIntPtr(cell, 0, 0);
-                if (vtCreate(0, 128, 128, Frames.FourCcAvc1, 0, 0, 0, cb, 0, cell) == 0) {
+                if (NativeMemory.InvokeWithCC<int>("c", Frames.vtCompCreateSym,
+                    (nint)0, 128, 128, Frames.FourCcAvc1, (nint)0, (nint)0, (nint)0, cb, (nint)0, cell) == 0) {
                     nint s = Marshal.ReadIntPtr(cell, 0);
-                    if (s != 0) { mask |= Frames.MaskH264; vtInv(s); Frames.CfSafeRelease(s); }
+                    if (s != 0) {
+                        mask |= Frames.MaskH264;
+                        NativeMemory.InvokeWithCC<void>("c", Frames.vtCompInvalidateSym, s);
+                        Frames.CfSafeRelease(s);
+                    }
                 }
                 Marshal.WriteIntPtr(cell, 0, 0);
-                if (vtCreate(0, 128, 128, Frames.FourCcHvc1, 0, 0, 0, cb, 0, cell) == 0) {
+                if (Frames.cmHevcParamSym != 0 && NativeMemory.InvokeWithCC<int>("c", Frames.vtCompCreateSym,
+                    (nint)0, 128, 128, Frames.FourCcHvc1, (nint)0, (nint)0, (nint)0, cb, (nint)0, cell) == 0) {
                     nint s = Marshal.ReadIntPtr(cell, 0);
-                    if (s != 0) { mask |= Frames.MaskHevc; vtInv(s); Frames.CfSafeRelease(s); }
+                    if (s != 0) {
+                        mask |= Frames.MaskHevc;
+                        NativeMemory.InvokeWithCC<void>("c", Frames.vtCompInvalidateSym, s);
+                        Frames.CfSafeRelease(s);
+                    }
                 }
             } finally {
                 NativeMemory.Free(cell);
             }
             #endif
         } else {
-            nint decSym = Interop.Symbol(Frames.vtLibHandle, "VTDecompressionSessionCreate");
-            nint hwSym = Interop.Symbol(Frames.vtLibHandle, "VTIsHardwareDecodeSupported");
-            if (decSym == 0) { return 0; }
             // Verify decoder service reachability with a minimal valid SPS/PPS format description.
             byte[] probeSps = new byte[10] { 0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x40, 0x7B, 0x20, 0x00 };
             byte[] probePps = new byte[4] { 0x68, 0xCE, 0x38, 0x80 };
@@ -143,17 +248,16 @@ public partial class Frames {
                     if (cell != 0) {
                         NativeMemory.Fill(cell, 0, 24);
                         Marshal.WriteIntPtr(cell, 8, NativeMemory.FunctionPointer(Frames.OnVtDecoded));
-                        VtDecompCreateFn decCreate = (VtDecompCreateFn)decSym;
-                        nint decInvSym = Interop.Symbol(Frames.vtLibHandle, "VTDecompressionSessionInvalidate");
-                        if (decCreate(0, fmt, 0, 0, cell + 8, cell) == 0) {
+                        if (NativeMemory.InvokeWithCC<int>("c", Frames.vtDecompCreateSym,
+                            (nint)0, fmt, (nint)0, (nint)0, cell + (nint)8, cell) == 0) {
                             nint ds = Marshal.ReadIntPtr(cell, 0);
                             if (ds != 0) {
                                 mask |= Frames.MaskH264;
-                                if (hwSym != 0) {
-                                    VtHwSupportedFn hw = (VtHwSupportedFn)hwSym;
-                                    if (hw(Frames.FourCcHvc1) != 0) { mask |= Frames.MaskHevc; }
+                                if (Frames.vtHwSupportedSym != 0 && Frames.cmHevcFmtCreateSym != 0
+                                    && NativeMemory.InvokeWithCC<byte>("c", Frames.vtHwSupportedSym, Frames.FourCcHvc1) != 0) {
+                                    mask |= Frames.MaskHevc;
                                 }
-                                if (decInvSym != 0) { ((VtDecompInvalidateFn)decInvSym)(ds); }
+                                NativeMemory.InvokeWithCC<void>("c", Frames.vtDecompInvalidateSym, ds);
                                 Frames.CfSafeRelease(ds);
                             }
                         }
@@ -170,8 +274,9 @@ public partial class Frames {
     private void ResetAppleCodecs() {
         if (vtInputPixBuf != 0) { Frames.CfSafeRelease(vtInputPixBuf); vtInputPixBuf = 0; }
         if (vtCompSession != 0) {
-            nint invSym = Interop.Symbol(Frames.vtLibHandle, "VTCompressionSessionInvalidate");
-            if (invSym != 0) { ((VtCompInvalidateFn)invSym)(vtCompSession); }
+            if (Frames.vtCompInvalidateSym != 0) {
+                NativeMemory.InvokeWithCC<void>("c", Frames.vtCompInvalidateSym, vtCompSession);
+            }
             Frames.CfSafeRelease(vtCompSession);
             vtCompSession = 0;
         }
@@ -181,8 +286,9 @@ public partial class Frames {
         vtPtsCounter = 0;
 
         if (vtDecompSession != 0) {
-            nint invSym = Interop.Symbol(Frames.vtLibHandle, "VTDecompressionSessionInvalidate");
-            if (invSym != 0) { ((VtDecompInvalidateFn)invSym)(vtDecompSession); }
+            if (Frames.vtDecompInvalidateSym != 0) {
+                NativeMemory.InvokeWithCC<void>("c", Frames.vtDecompInvalidateSym, vtDecompSession);
+            }
             Frames.CfSafeRelease(vtDecompSession);
             vtDecompSession = 0;
         }
@@ -191,10 +297,17 @@ public partial class Frames {
         vtSavedVps = null;
         vtSavedSps = null;
         vtSavedPps = null;
+
+        this.ClearVtSlotEncoded();
+        this.ClearVtSlotDecoded();
     }
 
     private void ReleaseApple() {
         this.ResetAppleCodecs();
+        if (vtSlot != 0) {
+            NativeMemory.Free(vtSlot);
+            vtSlot = 0;
+        }
         #if MACOS
         if (macQuartzLib != 0) { Interop.Unload(macQuartzLib); macQuartzLib = 0; }
         #endif
@@ -202,24 +315,22 @@ public partial class Frames {
 
     [UnmanagedCallersOnly]
     public static void OnVtEncoded(nint refcon, nint frameRef, int status, int infoFlags, nint sampleBuffer) {
-        if (status != 0 || sampleBuffer == 0) { return; }
-        nint getFmtSym = Interop.Symbol(Frames.cmLibHandle, "CMSampleBufferGetFormatDescription");
-        nint getDataSym = Interop.Symbol(Frames.cmLibHandle, "CMSampleBufferGetDataBuffer");
-        nint lenSym = Interop.Symbol(Frames.cmLibHandle, "CMBlockBufferGetDataLength");
-        nint copySym = Interop.Symbol(Frames.cmLibHandle, "CMBlockBufferCopyDataBytes");
-        if (getFmtSym == 0 || getDataSym == 0 || lenSym == 0 || copySym == 0) { return; }
+        if (refcon == 0 || status != 0 || sampleBuffer == 0) { return; }
+        if (Frames.cmGetDataBufSym == 0 || Frames.cmBlockLenSym == 0 || Frames.cmBlockCopySym == 0 || Frames.cmGetFmtSym == 0) {
+            return;
+        }
 
-        nint block = ((CmGetDataBufFn)getDataSym)(sampleBuffer);
+        nint block = NativeMemory.InvokeWithCC<nint>("c", Frames.cmGetDataBufSym, sampleBuffer);
         if (block == 0) { return; }
-        long blockLen = ((CmBlockLenFn)lenSym)(block);
+        long blockLen = NativeMemory.InvokeWithCC<long>("c", Frames.cmBlockLenSym, block);
         if (blockLen <= 4L || blockLen > (long)Frames.MaxV2Bytes) { return; }
 
         nint raw = NativeMemory.Alloc((int)blockLen);
         if (raw == 0) { return; }
         try {
-            if (((CmBlockCopyFn)copySym)(block, 0L, blockLen, raw) != 0) { return; }
+            if (NativeMemory.InvokeWithCC<int>("c", Frames.cmBlockCopySym, block, 0L, blockLen, raw) != 0) { return; }
             int codec = (int)frameRef;
-            nint fmt = ((CmGetFmtFn)getFmtSym)(sampleBuffer);
+            nint fmt = NativeMemory.InvokeWithCC<nint>("c", Frames.cmGetFmtSym, sampleBuffer);
             // Detect IDR/Sync frame by scanning NAL types while converting 4-byte lengths to Annex-B.
             bool isSync = false;
             int pos = 0;
@@ -256,10 +367,11 @@ public partial class Frames {
                     NativeMemory.Copy(outBuf, paramBuf, paramBytes);
                 }
                 NativeMemory.Copy(outBuf + (nint)paramBytes, raw, (int)blockLen);
-                if (Frames.vtEncodedBytes != 0) { NativeMemory.Free(Frames.vtEncodedBytes); }
-                Frames.vtEncodedBytes = outBuf;
-                Frames.vtEncodedLen = total;
-                Frames.vtEncodedKeyframe = isSync;
+                nint prev = Marshal.ReadIntPtr(refcon, 0);
+                if (prev != 0) { NativeMemory.Free(prev); }
+                Marshal.WriteIntPtr(refcon, 0, outBuf);
+                Marshal.WriteInt32(refcon, 8, total);
+                Marshal.WriteInt32(refcon, 12, isSync ? 1 : 0);
             }
             if (paramBuf != 0) { NativeMemory.Free(paramBuf); }
         } finally {
@@ -269,24 +381,19 @@ public partial class Frames {
 
     private static nint ExtractAppleParamSets(nint fmt, int codec, out int totalBytes) {
         totalBytes = 0;
-        nint sym = Interop.Symbol(Frames.cmLibHandle, codec == Frames.CodecHevc
-            ? "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex"
-            : "CMVideoFormatDescriptionGetH264ParameterSetAtIndex");
+        nint sym = codec == Frames.CodecHevc ? Frames.cmHevcParamSym : Frames.cmH264ParamSym;
         if (sym == 0) { return 0; }
         nint scratch = NativeMemory.Alloc(32);
         if (scratch == 0) { return 0; }
         try {
             NativeMemory.Fill(scratch, 0, 32);
-            int st = codec == Frames.CodecHevc
-                ? ((CmHevcParamFn)sym)(fmt, 0L, scratch, scratch + 8, scratch + 16, scratch + 24)
-                : ((CmH264ParamFn)sym)(fmt, 0L, scratch, scratch + 8, scratch + 16, scratch + 24);
+            int st = NativeMemory.InvokeWithCC<int>("c", sym,
+                fmt, 0L, scratch, scratch + (nint)8, scratch + (nint)16, scratch + (nint)24);
             long count = Marshal.ReadInt64(scratch, 16);
             if (st != 0 || count <= 0L || count > 8L) { return 0; }
             int needed = 0;
             for (long i = 0L; i < count; i++) {
-                int s = codec == Frames.CodecHevc
-                    ? ((CmHevcParamFn)sym)(fmt, i, scratch, scratch + 8, 0, 0)
-                    : ((CmH264ParamFn)sym)(fmt, i, scratch, scratch + 8, 0, 0);
+                int s = NativeMemory.InvokeWithCC<int>("c", sym, fmt, i, scratch, scratch + (nint)8, (nint)0, (nint)0);
                 long sz = Marshal.ReadInt64(scratch, 8);
                 if (s != 0 || sz <= 0L || sz > 4096L) { return 0; }
                 needed += 4 + (int)sz;
@@ -295,10 +402,13 @@ public partial class Frames {
             if (buf == 0) { return 0; }
             int off = 0;
             for (long i = 0L; i < count; i++) {
-                if (codec == Frames.CodecHevc) { ((CmHevcParamFn)sym)(fmt, i, scratch, scratch + 8, 0, 0); }
-                else { ((CmH264ParamFn)sym)(fmt, i, scratch, scratch + 8, 0, 0); }
+                int s = NativeMemory.InvokeWithCC<int>("c", sym, fmt, i, scratch, scratch + (nint)8, (nint)0, (nint)0);
                 nint ptr = Marshal.ReadIntPtr(scratch, 0);
                 int sz = (int)Marshal.ReadInt64(scratch, 8);
+                if (s != 0 || ptr == 0 || sz <= 0 || off + 4 + sz > needed) {
+                    NativeMemory.Free(buf);
+                    return 0;
+                }
                 NativeMemory.At<byte>(buf, (long)off) = 0;
                 NativeMemory.At<byte>(buf, (long)(off + 1)) = 0;
                 NativeMemory.At<byte>(buf, (long)(off + 2)) = 0;
@@ -315,52 +425,73 @@ public partial class Frames {
 
     [UnmanagedCallersOnly]
     public static void OnVtDecoded(nint refcon, nint frameRef, int status, uint flags, nint imageBuffer, AppleCmTime pts, AppleCmTime dur) {
-        if (status != 0 || imageBuffer == 0) { return; }
-        CvLockFn cvLock = (CvLockFn)Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferLockBaseAddress");
-        CvLockFn cvUnlock = (CvLockFn)Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferUnlockBaseAddress");
-        CvPlaneBaseFn planeBase = (CvPlaneBaseFn)Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferGetBaseAddressOfPlane");
-        CvPlaneStrideFn planeStride = (CvPlaneStrideFn)Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferGetBytesPerRowOfPlane");
-        CvDimFn getW = (CvDimFn)Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferGetWidth");
-        CvDimFn getH = (CvDimFn)Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferGetHeight");
-        if (cvLock(imageBuffer, 1UL) != 0) { return; }
+        if (refcon == 0 || status != 0 || imageBuffer == 0) { return; }
+        if (Frames.cvLockSym == 0 || Frames.cvUnlockSym == 0 || Frames.cvPlaneBaseSym == 0
+            || Frames.cvPlaneStrideSym == 0 || Frames.cvGetWidthSym == 0 || Frames.cvGetHeightSym == 0) {
+            return;
+        }
+        if (NativeMemory.InvokeWithCC<int>("c", Frames.cvLockSym, imageBuffer, 1UL) != 0) { return; }
         try {
-            int w = (int)getW(imageBuffer);
-            int h = (int)getH(imageBuffer);
-            nint yPtr = planeBase(imageBuffer, 0L);
-            nint uvPtr = planeBase(imageBuffer, 1L);
-            int yStride = (int)planeStride(imageBuffer, 0L);
-            int uvStride = (int)planeStride(imageBuffer, 1L);
-            ImageBuffer? img = Frames.Nv12ToBgra(yPtr, yStride, uvPtr, uvStride, w, h);
-            if (img != null) {
-                if (Frames.vtDecodedFrame != null) { Frames.vtDecodedFrame!.Dispose(); }
-                Frames.vtDecodedFrame = img;
+            if (Frames.cvPlaneCountSym != 0
+                && NativeMemory.InvokeWithCC<long>("c", Frames.cvPlaneCountSym, imageBuffer) < 2L) {
+                return;
             }
+            int w = (int)NativeMemory.InvokeWithCC<long>("c", Frames.cvGetWidthSym, imageBuffer);
+            int h = (int)NativeMemory.InvokeWithCC<long>("c", Frames.cvGetHeightSym, imageBuffer);
+            if (w < 2 || h < 2 || w > 4096 || h > 4096 || (w & 1) != 0 || (h & 1) != 0) { return; }
+            nint yPtr = NativeMemory.InvokeWithCC<nint>("c", Frames.cvPlaneBaseSym, imageBuffer, 0L);
+            nint uvPtr = NativeMemory.InvokeWithCC<nint>("c", Frames.cvPlaneBaseSym, imageBuffer, 1L);
+            int yStride = (int)NativeMemory.InvokeWithCC<long>("c", Frames.cvPlaneStrideSym, imageBuffer, 0L);
+            int uvStride = (int)NativeMemory.InvokeWithCC<long>("c", Frames.cvPlaneStrideSym, imageBuffer, 1L);
+            if (yPtr == 0 || uvPtr == 0 || yStride < w || uvStride < w) { return; }
+
+            int dstStride = w * 4;
+            nint bgra = NativeMemory.Alloc(dstStride * h);
+            if (bgra == 0) { return; }
+            if (!Frames.Nv12ToBgraInto(yPtr, yStride, uvPtr, uvStride, bgra, dstStride, w, h)) {
+                NativeMemory.Free(bgra);
+                return;
+            }
+            nint prev = Marshal.ReadIntPtr(refcon, 16);
+            if (prev != 0) { NativeMemory.Free(prev); }
+            Marshal.WriteIntPtr(refcon, 16, bgra);
+            Marshal.WriteInt32(refcon, 24, w);
+            Marshal.WriteInt32(refcon, 28, h);
         } finally {
-            cvUnlock(imageBuffer, 1UL);
+            NativeMemory.InvokeWithCC<int>("c", Frames.cvUnlockSym, imageBuffer, 1UL);
         }
     }
 
     private byte[]? EncodeAppleHardware(ImageBuffer work, int codec, int mode, bool forceKey, out bool isKeyframe) {
         isKeyframe = false;
         if (!Frames.EnsureAppleVideoLibs()) { return null; }
+        nint slot = this.EnsureVtSlot();
+        if (slot == 0) { return null; }
+
         if (vtCompSession == 0 || vtCompCodec != codec || vtCompW != work.Width || vtCompH != work.Height) {
             this.ResetAppleCodecs();
-            VtCompCreateFn vtCreate = (VtCompCreateFn)Interop.Symbol(Frames.vtLibHandle, "VTCompressionSessionCreate");
-            CvCreateFn cvCreate = (CvCreateFn)Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferCreate");
             nint cell = NativeMemory.Alloc(16);
             if (cell == 0) { return null; }
             try {
                 NativeMemory.Fill(cell, 0, 16);
                 uint fourcc = codec == Frames.CodecHevc ? Frames.FourCcHvc1 : Frames.FourCcAvc1;
                 nint cb = NativeMemory.FunctionPointer(Frames.OnVtEncoded);
-                if (vtCreate(0, work.Width, work.Height, fourcc, 0, 0, 0, cb, 0, cell) != 0) { return null; }
+                if (NativeMemory.InvokeWithCC<int>("c", Frames.vtCompCreateSym,
+                    (nint)0, work.Width, work.Height, fourcc, (nint)0, (nint)0, (nint)0, cb, slot, cell) != 0) {
+                    return null;
+                }
                 vtCompSession = Marshal.ReadIntPtr(cell, 0);
                 if (vtCompSession == 0) { return null; }
-                if (cvCreate(0, (long)work.Width, (long)work.Height, Frames.FourCcNv12, 0, cell + 8) != 0) {
+                if (NativeMemory.InvokeWithCC<int>("c", Frames.cvCreateSym,
+                    (nint)0, (long)work.Width, (long)work.Height, Frames.FourCcNv12, (nint)0, cell + (nint)8) != 0) {
                     this.ResetAppleCodecs();
                     return null;
                 }
                 vtInputPixBuf = Marshal.ReadIntPtr(cell, 8);
+                if (vtInputPixBuf == 0) {
+                    this.ResetAppleCodecs();
+                    return null;
+                }
                 vtCompCodec = codec;
                 vtCompW = work.Width;
                 vtCompH = work.Height;
@@ -371,24 +502,23 @@ public partial class Frames {
             forceKey = true;
         }
 
-        CvLockFn cvLock = (CvLockFn)Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferLockBaseAddress");
-        CvLockFn cvUnlock = (CvLockFn)Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferUnlockBaseAddress");
-        CvPlaneBaseFn planeBase = (CvPlaneBaseFn)Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferGetBaseAddressOfPlane");
-        CvPlaneStrideFn planeStride = (CvPlaneStrideFn)Interop.Symbol(Frames.cvLibHandle, "CVPixelBufferGetBytesPerRowOfPlane");
-        if (cvLock(vtInputPixBuf, 0UL) != 0) { return null; }
+        if (NativeMemory.InvokeWithCC<int>("c", Frames.cvLockSym, vtInputPixBuf, 0UL) != 0) { return null; }
         bool filled = false;
         try {
-            filled = Frames.BgraToNv12(work,
-                planeBase(vtInputPixBuf, 0L), (int)planeStride(vtInputPixBuf, 0L),
-                planeBase(vtInputPixBuf, 1L), (int)planeStride(vtInputPixBuf, 1L));
+            if (Frames.cvPlaneCountSym == 0
+                || NativeMemory.InvokeWithCC<long>("c", Frames.cvPlaneCountSym, vtInputPixBuf) >= 2L) {
+                nint yBase = NativeMemory.InvokeWithCC<nint>("c", Frames.cvPlaneBaseSym, vtInputPixBuf, 0L);
+                int yStride = (int)NativeMemory.InvokeWithCC<long>("c", Frames.cvPlaneStrideSym, vtInputPixBuf, 0L);
+                nint uvBase = NativeMemory.InvokeWithCC<nint>("c", Frames.cvPlaneBaseSym, vtInputPixBuf, 1L);
+                int uvStride = (int)NativeMemory.InvokeWithCC<long>("c", Frames.cvPlaneStrideSym, vtInputPixBuf, 1L);
+                filled = Frames.BgraToNv12(work, yBase, yStride, uvBase, uvStride);
+            }
         } finally {
-            cvUnlock(vtInputPixBuf, 0UL);
+            NativeMemory.InvokeWithCC<int>("c", Frames.cvUnlockSym, vtInputPixBuf, 0UL);
         }
         if (!filled) { return null; }
 
-        if (Frames.vtEncodedBytes != 0) { NativeMemory.Free(Frames.vtEncodedBytes); Frames.vtEncodedBytes = 0; }
-        Frames.vtEncodedLen = 0;
-        Frames.vtEncodedKeyframe = false;
+        this.ClearVtSlotEncoded();
 
         nint frameProps = forceKey ? Frames.CreateForceKeyDict() : 0;
         try {
@@ -396,22 +526,28 @@ public partial class Frames {
             pts.value = vtPtsCounter++;
             pts.timescale = 120;
             pts.flags = 1U;
+            pts.epoch = 0L;
             AppleCmTime dur = new AppleCmTime();
             dur.value = 1L;
             dur.timescale = 120;
             dur.flags = 1U;
-            VtCompEncodeFn vtEnc = (VtCompEncodeFn)Interop.Symbol(Frames.vtLibHandle, "VTCompressionSessionEncodeFrame");
-            VtCompCompleteFn vtDone = (VtCompCompleteFn)Interop.Symbol(Frames.vtLibHandle, "VTCompressionSessionCompleteFrames");
-            if (vtEnc(vtCompSession, vtInputPixBuf, pts, dur, frameProps, (nint)codec, 0) != 0
-                || vtDone(vtCompSession, pts) != 0 || Frames.vtEncodedBytes == 0 || Frames.vtEncodedLen <= 0) {
+            dur.epoch = 0L;
+
+            int encSt = NativeMemory.InvokeWithCC<int>("c", Frames.vtCompEncodeSym,
+                vtCompSession, vtInputPixBuf, pts, dur, frameProps, (nint)codec, (nint)0);
+            int doneSt = encSt == 0
+                ? NativeMemory.InvokeWithCC<int>("c", Frames.vtCompCompleteSym, vtCompSession, pts)
+                : encSt;
+            nint encPtr = Marshal.ReadIntPtr(slot, 0);
+            int encLen = Marshal.ReadInt32(slot, 8);
+            if (encSt != 0 || doneSt != 0 || encPtr == 0 || encLen <= 0) {
+                this.ClearVtSlotEncoded();
                 return null;
             }
-            byte[] result = new byte[Frames.vtEncodedLen];
-            NativeMemory.Copy((nint)result, Frames.vtEncodedBytes, Frames.vtEncodedLen);
-            isKeyframe = Frames.vtEncodedKeyframe;
-            NativeMemory.Free(Frames.vtEncodedBytes);
-            Frames.vtEncodedBytes = 0;
-            Frames.vtEncodedLen = 0;
+            byte[] result = new byte[encLen];
+            NativeMemory.Copy((nint)result, encPtr, encLen);
+            isKeyframe = Marshal.ReadInt32(slot, 12) != 0;
+            this.ClearVtSlotEncoded();
             return result;
         } finally {
             if (frameProps != 0) { Frames.CfSafeRelease(frameProps); }
@@ -419,55 +555,60 @@ public partial class Frames {
     }
 
     private void ConfigureVtLowLatency(int mode) {
-        nint setSym = Interop.Symbol(Frames.vtLibHandle, "VTSessionSetProperty");
-        if (setSym == 0) { return; }
-        VtSetPropFn setProp = (VtSetPropFn)setSym;
+        if (Frames.vtSetPropSym == 0) { return; }
         nint cfTrue = Frames.ReadGlobalPtr(Frames.cfLibHandle, "kCFBooleanTrue");
         nint cfFalse = Frames.ReadGlobalPtr(Frames.cfLibHandle, "kCFBooleanFalse");
         nint kRealTime = Frames.ReadGlobalPtr(Frames.vtLibHandle, "kVTCompressionPropertyKey_RealTime");
         nint kReorder = Frames.ReadGlobalPtr(Frames.vtLibHandle, "kVTCompressionPropertyKey_AllowFrameReordering");
         nint kBitrate = Frames.ReadGlobalPtr(Frames.vtLibHandle, "kVTCompressionPropertyKey_AverageBitRate");
         nint kMaxGop = Frames.ReadGlobalPtr(Frames.vtLibHandle, "kVTCompressionPropertyKey_MaxKeyFrameInterval");
-        if (kRealTime != 0 && cfTrue != 0) { setProp(vtCompSession, kRealTime, cfTrue); }
-        if (kReorder != 0 && cfFalse != 0) { setProp(vtCompSession, kReorder, cfFalse); }
+        if (kRealTime != 0 && cfTrue != 0) {
+            NativeMemory.InvokeWithCC<int>("c", Frames.vtSetPropSym, vtCompSession, kRealTime, cfTrue);
+        }
+        if (kReorder != 0 && cfFalse != 0) {
+            NativeMemory.InvokeWithCC<int>("c", Frames.vtSetPropSym, vtCompSession, kReorder, cfFalse);
+        }
         int bps = mode == 3 ? 12000000 : (mode == 2 ? 6000000 : 2500000);
         nint brNum = Frames.CreateCfInt32(bps);
         if (brNum != 0) {
-            if (kBitrate != 0) { setProp(vtCompSession, kBitrate, brNum); }
+            if (kBitrate != 0) {
+                NativeMemory.InvokeWithCC<int>("c", Frames.vtSetPropSym, vtCompSession, kBitrate, brNum);
+            }
             Frames.CfSafeRelease(brNum);
         }
         nint gopNum = Frames.CreateCfInt32(3600);
         if (gopNum != 0) {
-            if (kMaxGop != 0) { setProp(vtCompSession, kMaxGop, gopNum); }
+            if (kMaxGop != 0) {
+                NativeMemory.InvokeWithCC<int>("c", Frames.vtSetPropSym, vtCompSession, kMaxGop, gopNum);
+            }
             Frames.CfSafeRelease(gopNum);
         }
     }
 
     private static nint CreateForceKeyDict() {
-        nint dictSym = Interop.Symbol(Frames.cfLibHandle, "CFDictionaryCreate");
         nint kForce = Frames.ReadGlobalPtr(Frames.vtLibHandle, "kVTEncodeFrameOptionKey_ForceKeyFrame");
         nint cfTrue = Frames.ReadGlobalPtr(Frames.cfLibHandle, "kCFBooleanTrue");
-        if (dictSym == 0 || kForce == 0 || cfTrue == 0) { return 0; }
+        if (Frames.cfDictCreateSym == 0 || kForce == 0 || cfTrue == 0) { return 0; }
         nint kv = NativeMemory.Alloc(16);
         if (kv == 0) { return 0; }
         try {
             Marshal.WriteIntPtr(kv, 0, kForce);
             Marshal.WriteIntPtr(kv, 8, cfTrue);
-            return ((CfDictCreateFn)dictSym)(0, kv, kv + 8, 1L, 0, 0);
+            return NativeMemory.InvokeWithCC<nint>("c", Frames.cfDictCreateSym,
+                (nint)0, kv, kv + (nint)8, 1L, Frames.cfTypeKeyCbsSym, Frames.cfTypeValCbsSym);
         } finally {
             NativeMemory.Free(kv);
         }
     }
 
     private static nint CreateCfInt32(int val) {
-        nint numSym = Interop.Symbol(Frames.cfLibHandle, "CFNumberCreate");
-        if (numSym == 0) { return 0; }
+        if (Frames.cfNumCreateSym == 0) { return 0; }
         nint cell = NativeMemory.Alloc(8);
         if (cell == 0) { return 0; }
         try {
             Marshal.WriteInt32(cell, 0, val);
             // kCFNumberSInt32Type = 3
-            return ((CfNumCreateFn)numSym)(0, 3L, cell);
+            return NativeMemory.InvokeWithCC<nint>("c", Frames.cfNumCreateSym, (nint)0, 3L, cell);
         } finally {
             NativeMemory.Free(cell);
         }
@@ -481,6 +622,9 @@ public partial class Frames {
 
     private ImageBuffer? DecodeAppleHardware(byte[] packet, int offset, int length, int codec, int width, int height, bool isKeyframe) {
         if (!Frames.EnsureAppleVideoLibs() || length <= 4) { return null; }
+        nint slot = this.EnsureVtSlot();
+        if (slot == 0) { return null; }
+
         List<int> starts = new List<int>(8);
         List<int> lengths = new List<int>(8);
         Frames.SplitAnnexBNals(packet, offset, length, starts, lengths);
@@ -532,31 +676,45 @@ public partial class Frames {
         nint block = 0;
         nint sample = 0;
         try {
-            if (cell == 0) { NativeMemory.Free(avccMem); return null; }
+            if (cell == 0) { return null; }
             NativeMemory.Fill(cell, 0, 24);
-            CmBlockCreateFn blkCreate = (CmBlockCreateFn)Interop.Symbol(Frames.cmLibHandle, "CMBlockBufferCreateWithMemoryBlock");
-            CmSampleCreateFn smpCreate = (CmSampleCreateFn)Interop.Symbol(Frames.cmLibHandle, "CMSampleBufferCreateReady");
-            // Pass kCFAllocatorNull for blockAllocator? No: pass 0 (default malloc free) is unsafe with NativeMemory,
-            // so pass kCFAllocatorNull and free avccMem ourselves in finally!
+            // Pass kCFAllocatorNull so CMBlockBuffer never calls malloc free() on our NativeMemory block.
             nint cfNull = Frames.ReadGlobalPtr(Frames.cfLibHandle, "kCFAllocatorNull");
-            if (cfNull == 0 || blkCreate(0, avccMem, (long)avccBytes, cfNull, 0, 0L, (long)avccBytes, 0U, cell) != 0) {
+            if (cfNull == 0 || NativeMemory.InvokeWithCC<int>("c", Frames.cmBlockCreateSym,
+                (nint)0, avccMem, (long)avccBytes, cfNull, (nint)0, 0L, (long)avccBytes, 0U, cell) != 0) {
                 return null;
             }
             block = Marshal.ReadIntPtr(cell, 0);
             Marshal.WriteInt64(cell, 16, (long)avccBytes);
-            if (block == 0 || smpCreate(0, block, vtDecompFmt, 1L, 0L, 0, 1L, cell + 16, cell + 8) != 0) {
+            if (block == 0 || NativeMemory.InvokeWithCC<int>("c", Frames.cmSampleCreateSym,
+                (nint)0, block, vtDecompFmt, 1L, 0L, (nint)0, 1L, cell + (nint)16, cell + (nint)8) != 0) {
                 return null;
             }
             sample = Marshal.ReadIntPtr(cell, 8);
             if (sample == 0) { return null; }
 
-            if (Frames.vtDecodedFrame != null) { Frames.vtDecodedFrame!.Dispose(); Frames.vtDecodedFrame = null; }
-            VtDecompDecodeFn decFn = (VtDecompDecodeFn)Interop.Symbol(Frames.vtLibHandle, "VTDecompressionSessionDecodeFrame");
-            VtDecompWaitFn waitFn = (VtDecompWaitFn)Interop.Symbol(Frames.vtLibHandle, "VTDecompressionSessionWaitForAsynchronousFrames");
-            if (decFn(vtDecompSession, sample, 0U, 0, 0) != 0) { return null; }
-            waitFn(vtDecompSession);
-            ImageBuffer? outImg = Frames.vtDecodedFrame;
-            Frames.vtDecodedFrame = null;
+            this.ClearVtSlotDecoded();
+            if (NativeMemory.InvokeWithCC<int>("c", Frames.vtDecompDecodeSym,
+                vtDecompSession, sample, 0U, (nint)0, (nint)0) != 0) {
+                this.ClearVtSlotDecoded();
+                return null;
+            }
+            NativeMemory.InvokeWithCC<int>("c", Frames.vtDecompWaitSym, vtDecompSession);
+
+            nint bgraPtr = Marshal.ReadIntPtr(slot, 16);
+            int decW = Marshal.ReadInt32(slot, 24);
+            int decH = Marshal.ReadInt32(slot, 28);
+            if (bgraPtr == 0 || decW < 2 || decH < 2) {
+                this.ClearVtSlotDecoded();
+                return null;
+            }
+            ImageBuffer outImg = new ImageBuffer(decW, decH);
+            if (outImg.IsEmpty) {
+                this.ClearVtSlotDecoded();
+                return null;
+            }
+            NativeMemory.Copy(outImg.Pixels, bgraPtr, decH * outImg.Stride);
+            this.ClearVtSlotDecoded();
             return outImg;
         } finally {
             if (sample != 0) { Frames.CfSafeRelease(sample); }
@@ -568,32 +726,39 @@ public partial class Frames {
 
     private bool RebuildAppleDecoder(int codec) {
         if (vtDecompSession != 0) {
-            nint inv = Interop.Symbol(Frames.vtLibHandle, "VTDecompressionSessionInvalidate");
-            if (inv != 0) { ((VtDecompInvalidateFn)inv)(vtDecompSession); }
+            if (Frames.vtDecompInvalidateSym != 0) {
+                NativeMemory.InvokeWithCC<void>("c", Frames.vtDecompInvalidateSym, vtDecompSession);
+            }
             Frames.CfSafeRelease(vtDecompSession);
             vtDecompSession = 0;
         }
         if (vtDecompFmt != 0) { Frames.CfSafeRelease(vtDecompFmt); vtDecompFmt = 0; }
+        this.ClearVtSlotDecoded();
+
+        nint slot = this.EnsureVtSlot();
+        if (slot == 0) { return false; }
 
         vtDecompFmt = Frames.CreateAppleFormatDesc(codec, vtSavedVps, vtSavedSps, vtSavedPps);
         if (vtDecompFmt == 0) { return false; }
 
-        nint dictSym = Interop.Symbol(Frames.cfLibHandle, "CFDictionaryCreate");
         nint kPixFmt = Frames.ReadGlobalPtr(Frames.cvLibHandle, "kCVPixelBufferPixelFormatTypeKey");
         nint fmtNum = Frames.CreateCfInt32((int)Frames.FourCcNv12);
         nint dstAttrs = 0;
-        nint cell = NativeMemory.Alloc(40);
+        nint cell = NativeMemory.Alloc(32);
         try {
             if (cell == 0) { return false; }
-            NativeMemory.Fill(cell, 0, 40);
-            if (dictSym != 0 && kPixFmt != 0 && fmtNum != 0) {
-                Marshal.WriteIntPtr(cell, 24, kPixFmt);
-                Marshal.WriteIntPtr(cell, 32, fmtNum);
-                dstAttrs = ((CfDictCreateFn)dictSym)(0, cell + 24, cell + 32, 1L, 0, 0);
+            NativeMemory.Fill(cell, 0, 32);
+            if (Frames.cfDictCreateSym != 0 && kPixFmt != 0 && fmtNum != 0) {
+                Marshal.WriteIntPtr(cell, 16, kPixFmt);
+                Marshal.WriteIntPtr(cell, 24, fmtNum);
+                dstAttrs = NativeMemory.InvokeWithCC<nint>("c", Frames.cfDictCreateSym,
+                    (nint)0, cell + (nint)16, cell + (nint)24, 1L, Frames.cfTypeKeyCbsSym, Frames.cfTypeValCbsSym);
             }
-            Marshal.WriteIntPtr(cell, 8, NativeMemory.FunctionPointer(Frames.OnVtDecoded));
-            VtDecompCreateFn decCreate = (VtDecompCreateFn)Interop.Symbol(Frames.vtLibHandle, "VTDecompressionSessionCreate");
-            if (decCreate(0, vtDecompFmt, 0, dstAttrs, cell + 8, cell) != 0) { return false; }
+            // slot + 32 holds VTDecompressionOutputCallbackRecord { callback = OnVtDecoded, refcon = slot }
+            if (NativeMemory.InvokeWithCC<int>("c", Frames.vtDecompCreateSym,
+                (nint)0, vtDecompFmt, (nint)0, dstAttrs, slot + (nint)32, cell) != 0) {
+                return false;
+            }
             vtDecompSession = Marshal.ReadIntPtr(cell, 0);
             vtDecompCodec = codec;
             return vtDecompSession != 0;
@@ -607,9 +772,7 @@ public partial class Frames {
     private static nint CreateAppleFormatDesc(int codec, byte[]? vps, byte[]? sps, byte[]? pps) {
         if (sps == null || pps == null) { return 0; }
         if (codec == Frames.CodecHevc) {
-            if (vps == null) { return 0; }
-            nint sym = Interop.Symbol(Frames.cmLibHandle, "CMVideoFormatDescriptionCreateFromHEVCParameterSets");
-            if (sym == 0) { return 0; }
+            if (vps == null || Frames.cmHevcFmtCreateSym == 0) { return 0; }
             nint mem = NativeMemory.Alloc(64);
             if (mem == 0) { return 0; }
             try {
@@ -620,14 +783,16 @@ public partial class Frames {
                 Marshal.WriteInt64(mem, 24, (long)vps!.Length);
                 Marshal.WriteInt64(mem, 32, (long)sps!.Length);
                 Marshal.WriteInt64(mem, 40, (long)pps!.Length);
-                if (((CmHevcFmtCreateFn)sym)(0, 3L, mem, mem + 24, 4, 0, mem + 48) != 0) { return 0; }
+                if (NativeMemory.InvokeWithCC<int>("c", Frames.cmHevcFmtCreateSym,
+                    (nint)0, 3L, mem, mem + (nint)24, 4, (nint)0, mem + (nint)48) != 0) {
+                    return 0;
+                }
                 return Marshal.ReadIntPtr(mem, 48);
             } finally {
                 NativeMemory.Free(mem);
             }
         } else {
-            nint sym = Interop.Symbol(Frames.cmLibHandle, "CMVideoFormatDescriptionCreateFromH264ParameterSets");
-            if (sym == 0) { return 0; }
+            if (Frames.cmH264FmtCreateSym == 0) { return 0; }
             nint mem = NativeMemory.Alloc(48);
             if (mem == 0) { return 0; }
             try {
@@ -636,7 +801,10 @@ public partial class Frames {
                 Marshal.WriteIntPtr(mem, 8, (nint)pps!);
                 Marshal.WriteInt64(mem, 16, (long)sps!.Length);
                 Marshal.WriteInt64(mem, 24, (long)pps!.Length);
-                if (((CmH264FmtCreateFn)sym)(0, 2L, mem, mem + 16, 4, mem + 32) != 0) { return 0; }
+                if (NativeMemory.InvokeWithCC<int>("c", Frames.cmH264FmtCreateSym,
+                    (nint)0, 2L, mem, mem + (nint)16, 4, mem + (nint)32) != 0) {
+                    return 0;
+                }
                 return Marshal.ReadIntPtr(mem, 32);
             } finally {
                 NativeMemory.Free(mem);
@@ -679,10 +847,11 @@ public partial class Frames {
 
 #if MACOS
     private const string Quartz = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
+    private static bool macCaptureRequested;
     private nint macQuartzLib;
 
-    // Do not trigger a permission prompt during startup. Request access only
-    // from the local share button. No pixels are read until the user approves.
+    // Do not trigger a permission prompt during startup. Request access at most once per process
+    // from the local share button; no pixels are read until the user approves.
     public static bool MacPermission() {
         nint lib = Interop.Load(Frames.Quartz);
         if (lib == 0) { return false; }
@@ -691,7 +860,11 @@ public partial class Frames {
             nint ask = Interop.Symbol(lib, "CGRequestScreenCaptureAccess");
             if (check == 0 || ask == 0 || Interop.Symbol(lib, "CGDisplayCreateImage") == 0) { return false; }
             if (NativeMemory.InvokeWithCC<byte>("c", check) != 0) { return true; }
-            return NativeMemory.InvokeWithCC<byte>("c", ask) != 0;
+            if (!Frames.macCaptureRequested) {
+                Frames.macCaptureRequested = true;
+                return NativeMemory.InvokeWithCC<byte>("c", ask) != 0;
+            }
+            return false;
         } finally { Interop.Unload(lib); }
     }
 

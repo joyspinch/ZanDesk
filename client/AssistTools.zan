@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text;
 
 // A request keeps its ID across retries. Only the head of each stream may be in flight.
@@ -21,6 +22,11 @@ public class AssistTools {
     public const int Drag = 6;
     public const int Key = 7;
     public const int Text = 8;
+    public const int Press = 9;
+    public const int DragMove = 10;
+    public const int Release = 11;
+    public const int CtrlOffset = 256;
+    public const int ShiftOffset = 512;
     const int ClipLimit = 32768;
     const int TextLimit = 1000;
     const int RetryMs = 200;
@@ -49,6 +55,7 @@ public class AssistTools {
         received = -1;
         incoming = "";
         status = "";
+        MouseOutput.ReleaseHeld();
         // Keep the ID high-water marks across revocation and re-grant.
     }
 
@@ -61,14 +68,18 @@ public class AssistTools {
             if ((mods & 24) != 0) { mods = (mods & 6) | 1; }
         }
         if (mods == 3 && code == 90) { return 345; }
-        if (mods != 1 || !AssistTools.ValidKey(code + 256)) { return 0; }
-        return code + 256;
+        if (mods != 1 || !AssistTools.ValidKey(code + AssistTools.CtrlOffset)) { return 0; }
+        return code + AssistTools.CtrlOffset;
     }
 
     // Printable keys (including space) only travel as committed text, never as a second key press.
     public static int PhysicalKey(int code, int mods, bool apple, bool composing) {
         if (composing) { return 0; }
         if (mods == 0 && code != 32 && code < 256 && AssistTools.ValidKey(code)) { return code; }
+        if (mods == 2 && (code == 9 || (code >= 35 && code <= 40))
+            && AssistTools.ValidKey(code + AssistTools.ShiftOffset)) {
+            return code + AssistTools.ShiftOffset;
+        }
         return AssistTools.Shortcut(code, mods, apple);
     }
 
@@ -82,7 +93,19 @@ public class AssistTools {
 
     public static bool ValidKey(int k) {
         if (k == 8 || k == 9 || k == 13 || k == 27 || (k >= 32 && k <= 40) || k == 46 || (k >= 112 && k <= 123)) { return true; }
-        return k == 321 || k == 323 || k == 342 || k == 344 || k == 346 || k == 345 || k == 339 || k == 326;
+        if (k >= AssistTools.CtrlOffset && k < AssistTools.ShiftOffset) {
+            int ch = k - AssistTools.CtrlOffset;
+            return ch == 'A' || ch == 'C' || ch == 'D' || ch == 'F'
+                || ch == 'H' || ch == 'K' || ch == 'L' || ch == 'N'
+                || ch == 'O' || ch == 'P' || ch == 'R' || ch == 'S'
+                || ch == 'T' || ch == 'V' || ch == 'W' || ch == 'X'
+                || ch == 'Y' || ch == 'Z';
+        }
+        if (k >= AssistTools.ShiftOffset && k < AssistTools.ShiftOffset + 256) {
+            int nav = k - AssistTools.ShiftOffset;
+            return nav == 9 || (nav >= 35 && nav <= 40);
+        }
+        return false;
     }
 
     static string? Decode(byte[] data, int start, bool clip) {
@@ -139,10 +162,14 @@ public class AssistTools {
             data = Encoding.GetBytes(text);
         } else if (op == AssistTools.Key) {
             if (!AssistTools.ValidKey(x)) { return this.Fail("不支持该按键。"); }
-            data = BitConverter.GetBytes(x);
+            data = new byte[4];
+            PeerLink.Put(data, 0, x);
         } else {
-            if (op < AssistTools.Move || op > AssistTools.Drag || !AssistTools.Point(x, y) ||
-                (op == AssistTools.Drag && !AssistTools.Point(a, b)) || (op == AssistTools.Scroll && !AssistTools.Steps(a))) {
+            bool pointerOp = (op >= AssistTools.Move && op <= AssistTools.Drag)
+                || (op >= AssistTools.Press && op <= AssistTools.Release);
+            if (!pointerOp || !AssistTools.Point(x, y)
+                || (op == AssistTools.Drag && !AssistTools.Point(a, b))
+                || (op == AssistTools.Scroll && !AssistTools.Steps(a))) {
                 return this.Fail("鼠标操作超出范围。");
             }
             data = new byte[op == AssistTools.Drag ? 16 : (op == AssistTools.Scroll ? 12 : 8)];
@@ -155,15 +182,22 @@ public class AssistTools {
             ToolRequest tail = inputs[inputs.Count - 1];
             if (tail.op == op && tail.attempts == 0 && tail.data.Length + data.Length <= AssistTools.TextLimit) {
                 byte[] joined = new byte[tail.data.Length + data.Length];
-                Array.Copy(tail.data, 0, joined, 0, tail.data.Length);
-                Array.Copy(data, 0, joined, tail.data.Length, data.Length);
+                Buffer.BlockCopy(tail.data, 0, joined, 0, tail.data.Length);
+                Buffer.BlockCopy(data, 0, joined, tail.data.Length, data.Length);
                 tail.data = joined;
                 return true;
             }
         }
-        if (op == AssistTools.Move && inputs.Count > 0) {
+        if ((op == AssistTools.Move || op == AssistTools.DragMove) && inputs.Count > 0) {
             ToolRequest last = inputs[inputs.Count - 1];
             if (last.op == op && last.attempts == 0) { last.data = data; return true; }
+        }
+        // Never allow an intermediate unsent DragMove to block a button Release at queue capacity.
+        if (op == AssistTools.Release && inputs.Count >= AssistTools.QueueLimit) {
+            ToolRequest tailMove = inputs[inputs.Count - 1];
+            if (tailMove.op == AssistTools.DragMove && tailMove.attempts == 0) {
+                inputs.RemoveAt(inputs.Count - 1);
+            }
         }
         if (inputs.Count >= AssistTools.QueueLimit) { return this.Fail("操作队列已满，请稍后重试。"); }
         inputs.Add(this.Request(op, data));
@@ -197,13 +231,13 @@ public class AssistTools {
             if (item.id != id || item.attempts == 0) { return; }
             if (result == 1) { inputs.RemoveAt(0); }
             else if (result == -1) { inputs.Clear(); status = "对方未接受输入，请检查权限和键盘布局。"; }
-        } else if (kind == PeerLink.ClipboardText && clipboard != null && id == clipboard.id && clipboard.attempts > 0) {
+        } else if (kind == PeerLink.ClipboardText && clipboard != null && id == clipboard!.id && clipboard!.attempts > 0) {
             if (result == -1) { clipboard = null; status = "对方未接收，请先处理待收文本。"; return; }
-            if (result != Math.Min(clipboard.offset + PeerLink.Chunk, clipboard.data.Length)) { return; }
-            if (result == clipboard.data.Length) { clipboard = null; status = "文本已送达，等待对方手动复制。"; return; }
-            clipboard.offset = result;
-            clipboard.attempts = 0;
-            clipboard.retryAt = 0;
+            if (result != Math.Min(clipboard!.offset + PeerLink.Chunk, clipboard!.data.Length)) { return; }
+            if (result == clipboard!.data.Length) { clipboard = null; status = "文本已送达，等待对方手动复制。"; return; }
+            clipboard!.offset = result;
+            clipboard!.attempts = 0;
+            clipboard!.retryAt = 0;
         }
     }
 
@@ -221,15 +255,15 @@ public class AssistTools {
             received = 0;
         }
         if (buffer == null) { return received; }
-        if (size != buffer.Length || offset > received) { return -1; }
+        if (size != buffer!.Length || offset > received) { return -1; }
         if (offset < received) { return received; }
-        Array.Copy(packet, PeerLink.Header, buffer, offset, n);
+        Buffer.BlockCopy(packet, PeerLink.Header, buffer!, offset, n);
         received += n;
         expires = now + 3000;
         if (received == size) {
             string? text = AssistTools.Decode(buffer!, 0, true);
             buffer = null;
-            if (text == null) { received = -1; } else { incoming = text; }
+            if (text == null) { received = -1; } else { incoming = text!; }
         }
         return received;
     }
@@ -252,23 +286,26 @@ public class AssistTools {
         }
         if (op == AssistTools.Key) {
             if (n != 4) { return false; }
-            int key = BitConverter.ToInt32(packet, p);
+            int key = PeerLink.GetInt32(packet, p);
             return AssistTools.ValidKey(key) && MouseOutput.Key(key);
         }
         if (n != (op == AssistTools.Drag ? 16 : (op == AssistTools.Scroll ? 12 : 8))) { return false; }
-        int x = BitConverter.ToInt32(packet, p);
-        int y = BitConverter.ToInt32(packet, p + 4);
+        int x = PeerLink.GetInt32(packet, p);
+        int y = PeerLink.GetInt32(packet, p + 4);
         if (!AssistTools.Point(x, y)) { return false; }
         if (op == AssistTools.Move) { return MouseOutput.Move(x, y); }
+        if (op == AssistTools.Press) { return MouseOutput.Press(x, y); }
+        if (op == AssistTools.DragMove) { return MouseOutput.DragTo(x, y); }
+        if (op == AssistTools.Release) { return MouseOutput.Release(x, y); }
         if (op == AssistTools.DoubleClick) { return MouseOutput.DoubleClick(x, y); }
         if (op == AssistTools.Left || op == AssistTools.Right) { return MouseOutput.Click(x, y, op == AssistTools.Right); }
         if (op == AssistTools.Scroll) {
-            int steps = BitConverter.ToInt32(packet, p + 8);
+            int steps = PeerLink.GetInt32(packet, p + 8);
             return AssistTools.Steps(steps) && MouseOutput.Scroll(x, y, steps);
         }
         if (op != AssistTools.Drag) { return false; }
-        int endX = BitConverter.ToInt32(packet, p + 8);
-        int endY = BitConverter.ToInt32(packet, p + 12);
+        int endX = PeerLink.GetInt32(packet, p + 8);
+        int endY = PeerLink.GetInt32(packet, p + 12);
         return AssistTools.Point(endX, endY) && MouseOutput.Drag(x, y, endX, endY);
     }
 }

@@ -19,6 +19,7 @@ using Zan.Gui.Platform.Android;
 
 public partial class DeskDesktop : AppLoopParticipant {
     private const int PollInterval = 30;
+    private const int LiveFrameInterval = 7;
     private const int Waiting = 1;
     private const int Confirmation = 2;
     private const int Connected = 3;
@@ -37,9 +38,10 @@ public partial class DeskDesktop : AppLoopParticipant {
     private int seenRevision;
     private int dialogRevision;
     private int shownCount = -1;
-    private DevicePanel devices = new DevicePanel();
+    private DevicePanel devices;
     private int nextPoll;
-    private App window;
+    private int nextUiRefresh;
+    private App? window;
     private Control? document;
     private bool closing;
     private bool rightMode;
@@ -47,74 +49,74 @@ public partial class DeskDesktop : AppLoopParticipant {
     private int previousState;
     private string initialStatus;
     private string notice = "";
-    private Label setupNotice;
-    private Label inviteError;
-    private Label passwordError;
-    private Label serverError;
-    private Label activeNotice;
-    private DeskCredentialInput inviteInput;
-    private DeskCredentialInput passwordInput;
-    private Input addressInput;
-    private Control passwordOptions;
-    private DeskCredentialInput fixedNew;
-    private DeskCredentialInput fixedRepeat;
+    private Label setupNotice = new Label();
+    private Label inviteError = new Label();
+    private Label passwordError = new Label();
+    private Label serverError = new Label();
+    private Label activeNotice = new Label();
+    private DeskCredentialInput inviteInput = new DeskCredentialInput();
+    private DeskCredentialInput passwordInput = new DeskCredentialInput();
+    private Input addressInput = new Input();
+    private Control passwordOptions = new Control();
+    private DeskCredentialInput fixedNew = new DeskCredentialInput();
+    private DeskCredentialInput fixedRepeat = new DeskCredentialInput();
     private string filePath = "";
     private string fileHint = "";
     private int fileSession;
     private int dialogSession;
     private int dialogOffer;
     private bool choosing;
-    private Input lanAddress;
-    private Label lanError;
+    private Input lanAddress = new Input();
+    private Label lanError = new Label();
     private bool lanMode;
     private string reconnectId = "";
     private List<string> localIPs = new List<string>();
     private int selectedIP;
-    private Input portInput;
-    private Button approve;
-    private Button stop;
-    private Button toggleControl;
-    private Button clickMode;
-    private Button revealPassword;
-    private Button rotate;
-    private Button theme;
-    private Button settingsToggle;
+    private Input portInput = new Input();
+    private Button approve = new Button();
+    private Button stop = new Button();
+    private Button toggleControl = new Button();
+    private Button clickMode = new Button();
+    private Button revealPassword = new Button();
+    private Button rotate = new Button();
+    private Button theme = new Button();
+    private Button settingsToggle = new Button();
     private long confirmQuickUntil;
     private string report = "";
     private string originalAddress = "";
     private int originalPort;
-    private Control serverSettings;
-    private Control setup;
-    private Control active;
-    private Control invitation;
-    private Control viewer;
-    private Label activeTitle;
-    private Label activeDetail;
-    private Label inviteCode;
-    private Label hostPassword;
-    private Label viewerHint;
-    private DeskRemoteImage image;
-    private Control header;
-    private Control hostPermission;
-    private Label hostPermissionNote;
-    private Button toolsToggle;
-    private Button pointerTab;
-    private Button keyboardTab;
-    private Button clipboardTab;
-    private Button directMode;
-    private Button trackpadMode;
-    private Button dragToggle;
-    private Control tools;
-    private Control toolTabs;
-    private Control pointerTools;
-    private Control legacyTools;
-    private Control keyboardTools;
-    private Control clipboardTools;
-    private Control clipboardIncoming;
-    private Label clipboardSummary;
-    private Label pointerHint;
-    private Label toolsNotice;
-    private Input remoteText;
+    private Control serverSettings = new Control();
+    private Control setup = new Control();
+    private Control active = new Control();
+    private Control invitation = new Control();
+    private Control viewer = new Control();
+    private Label activeTitle = new Label();
+    private Label activeDetail = new Label();
+    private Label inviteCode = new Label();
+    private Label hostPassword = new Label();
+    private Label viewerHint = new Label();
+    private DeskRemoteImage image = new DeskRemoteImage();
+    private Control header = new Control();
+    private Control hostPermission = new Control();
+    private Label hostPermissionNote = new Label();
+    private Button toolsToggle = new Button();
+    private Button pointerTab = new Button();
+    private Button keyboardTab = new Button();
+    private Button clipboardTab = new Button();
+    private Button directMode = new Button();
+    private Button trackpadMode = new Button();
+    private Button dragToggle = new Button();
+    private Control tools = new Control();
+    private Control toolTabs = new Control();
+    private Control pointerTools = new Control();
+    private Control legacyTools = new Control();
+    private Control keyboardTools = new Control();
+    private Control clipboardTools = new Control();
+    private Control clipboardIncoming = new Control();
+    private Label clipboardSummary = new Label();
+    private Label pointerHint = new Label();
+    private Label toolsNotice = new Label();
+    private Input remoteText = new Input();
     private bool toolsOpen;
     private string toolPanel = "pointer";
     private string toolFeedback = "";
@@ -208,6 +210,7 @@ public partial class DeskDesktop : AppLoopParticipant {
 
     public DeskDesktop() {
         session = tabs.home;
+        devices = new DevicePanel(tabs);
         initialStatus = session.Status();
     }
 
@@ -215,7 +218,9 @@ public partial class DeskDesktop : AppLoopParticipant {
 
     public void Tick(App app, int now) {
         if (closing || now < nextPoll) { return; }
-        nextPoll = now + (session.State() == 0 ? 175 : DeskDesktop.PollInterval);
+        int currentState = session.State();
+        bool liveViewer = currentState == DeskDesktop.Connected && !session.Host() && !session.Paused() && !session.Interrupted();
+        nextPoll = now + (currentState == 0 ? 175 : (liveViewer ? DeskDesktop.LiveFrameInterval : DeskDesktop.PollInterval));
         long clock = (long)Environment.TickCount64;
         if (tapDeadline != 0 && clock >= tapDeadline) { this.FlushTap(); }
         if (holdDeadline != 0 && clock >= holdDeadline) {
@@ -226,20 +231,35 @@ public partial class DeskDesktop : AppLoopParticipant {
                 session.Click(pointerX, pointerY, true);
             }
         }
-        devices.Tick();
-        if (devices.Opened() && passwordOptions.Visible) { this.PasswordOptions(false); }
-        string address = "";
-        string direct = devices.TakeDirect(out address);
-        if (direct != "") {
-            this.SetMode(address != "");
-            lanAddress.SetText(address);
-            inviteInput.SetText(direct.Substring(0, 8));
-            reconnectId = direct;
-            this.ClearGuestPassword();
-            notice = "";
-            passwordInput.Focus();
+        if (currentState != previousState || now >= nextUiRefresh) {
+            nextUiRefresh = now + (currentState == 0 ? 175 : DeskDesktop.PollInterval);
+            devices.Tick();
+            if (devices.Opened() && passwordOptions.Visible) { this.PasswordOptions(false); }
+            string address = "";
+            string direct = devices.TakeDirect(out address);
+            if (direct != "") {
+                this.SetMode(address != "");
+                lanAddress.SetText(address);
+                inviteInput.SetText(direct.Substring(0, 8));
+                reconnectId = direct;
+                this.ClearGuestPassword();
+                notice = "";
+                passwordInput.Focus();
+            }
+            this.Refresh();
+            return;
         }
-        this.Refresh();
+        if (liveViewer) {
+            ImageBuffer? frame = session.TakeImage();
+            if (frame != null) {
+                try {
+                    image.Publish(frame);
+                    image.RequestRedraw();
+                } finally {
+                    frame.Dispose();
+                }
+            }
+        }
     }
 
     private Control Build(App app) {
@@ -457,7 +477,7 @@ public partial class DeskDesktop : AppLoopParticipant {
         this.SetFeedback(lanError, "");
         DeskDesktop.SetLabel((Label)document!.Find("connection-hint"), local ? "双方选择局域网直连，自动发现或填写 IP。" : "请对方开启协助，提供设备 ID 和控制密码。");
         setup.SmoothScrollTo(0, 0);
-        window.RequestRedraw();
+        window?.RequestRedraw();
     }
 
     private void ReadIPs() {
@@ -490,7 +510,7 @@ public partial class DeskDesktop : AppLoopParticipant {
         string value = localIPs.Count == 0 ? "未找到内网地址，请检查网络" : localIPs[selectedIP];
         this.IPRow("home", value, caption);
         this.IPRow("invite", value, caption);
-        window.RequestRedraw();
+        window?.RequestRedraw();
     }
 
     private void IPRow(string key, string value, string caption) {
@@ -517,7 +537,7 @@ public partial class DeskDesktop : AppLoopParticipant {
     private void FieldError(Input field, Label error, string text) {
         this.SetFeedback(error, text);
         if (!DeskDesktop.MobileDevice()) { field.Focus(); }
-        window.RequestRedraw();
+        window?.RequestRedraw();
     }
 
     private bool CheckInvite(string code) {
@@ -620,9 +640,9 @@ public partial class DeskDesktop : AppLoopParticipant {
             }
             if (host) { this.ReadIPs(); }
         } else if (!this.CheckServer(out address, out port)) { return; }
-        string code = host ? "" : DeskCredentialInput.Normalize(inviteInput.GetText());
+        string code = host ? "" : (DeskCredentialInput.Normalize(inviteInput.GetText()) ?? "");
         if (!host && !this.CheckInvite(code)) { return; }
-        string password = host ? "" : DeskCredentialInput.Normalize(passwordInput.GetText());
+        string password = host ? "" : (DeskCredentialInput.Normalize(passwordInput.GetText()) ?? "");
         if (!host && !Pairing.PasswordValid(password)) {
             this.FieldError(passwordInput, passwordError, "请填 6 位随机密码或 12–20 位固定密码");
             return;
@@ -700,7 +720,7 @@ public partial class DeskDesktop : AppLoopParticipant {
 
     private void ClearGuestPassword() {
 #if ANDROID
-        ((DeskAndroidInput)passwordInput).DiscardEdit();
+        if (passwordInput is DeskAndroidInput) { ((DeskAndroidInput)passwordInput).DiscardEdit(); }
 #endif
         passwordInput.reveal = false;
         passwordInput.SetText("");
@@ -715,19 +735,21 @@ public partial class DeskDesktop : AppLoopParticipant {
         serverSettings.Visible = shown;
         if (shown && setup.bh > 0) { setup.SmoothScrollTo(0, 0); }
         DeskDesktop.SetText(settingsToggle, shown ? "完成设置" : "设置与诊断");
-        window.RequestRedraw();
+        window?.RequestRedraw();
     }
 
     private void ToggleTheme() {
-        bool dark = !window.HostIsDark();
-        if (!window.Skin.UseSkin(dark ? "obsidian" : Skin.DefaultName())) {
-            window.ApplyTheme(new Theme(dark), dark);
+        if (window == null) { return; }
+        bool dark = !window!.HostIsDark();
+        if (!window!.Skin.UseSkin(dark ? "obsidian" : Skin.DefaultName())) {
+            window!.ApplyTheme(new Theme(dark), dark);
         }
         this.UpdateThemeLabel();
     }
 
     private void UpdateThemeLabel() {
-        bool dark = window.HostIsDark();
+        if (window == null) { return; }
+        bool dark = window!.HostIsDark();
         theme.Icon = dark ? "sun" : "moon";
         DeskDesktop.SetText(theme, dark ? "浅色模式" : "深色模式");
     }
@@ -759,12 +781,12 @@ public partial class DeskDesktop : AppLoopParticipant {
 
     private void PasteCredential(bool password) {
         if (session.State() != 0) { return; }
-        string raw = Clipboard.GetText();
+        string? raw = Clipboard.GetText();
         string digits = DeskCredentialInput.Normalize(raw) ?? "";
         int length = password ? DeskDesktop.PasswordLength : DeskDesktop.InviteLength;
         DeskCredentialInput field = password ? passwordInput : inviteInput;
         Label error = password ? passwordError : inviteError;
-        if (raw == null || raw == "") {
+        if (raw == null || raw! == "") {
             this.FieldError(field, error, "剪贴板没有文本");
         } else if (password ? !Pairing.PasswordValid(digits) : !DeskDesktop.HasLength(digits, length)) {
             this.FieldError(field, error, password ? "请复制完整控制密码" : "请复制 8 位数字");
@@ -773,7 +795,7 @@ public partial class DeskDesktop : AppLoopParticipant {
             field.SetText(digits);
             this.SetFeedback(error, "");
             if (!password && !DeskDesktop.MobileDevice()) { passwordInput.Focus(); }
-            window.RequestRedraw();
+            window?.RequestRedraw();
         }
     }
 
@@ -858,21 +880,21 @@ public partial class DeskDesktop : AppLoopParticipant {
     private void ClearRemoteText() {
         if (remoteText == null) { return; }
 #if ANDROID
-        ((DeskAndroidInput)remoteText).DiscardEdit();
+        if (remoteText is DeskAndroidInput) { ((DeskAndroidInput)remoteText).DiscardEdit(); }
 #endif
-        if (window.FocusedControl() == remoteText) {
+        if (window != null && window!.FocusedControl() == remoteText) {
             remoteText.Blur();
-            window.DismissKeyboard();
+            window!.DismissKeyboard();
         }
         if (remoteText.GetText() != "") { remoteText.SetText(""); }
-        window.RequestRedraw();
+        window?.RequestRedraw();
     }
 
     private void CancelPointerInput() {
 #if ANDROID
         twoFingers = false;
 #endif
-        if (window.GetCapturedPointer() == image) { window.ReleasePointerCapture(); }
+        if (window != null && window!.GetCapturedPointer() == image) { window!.ReleasePointerCapture(); }
         pressActive = false;
         pressMoved = false;
         heldRight = false;
@@ -943,7 +965,7 @@ public partial class DeskDesktop : AppLoopParticipant {
         dialogOffer = session.FileOffer();
         choosing = true;
         FileDialogOptions options = new FileDialogOptions();
-        options.Owner = window.WindowHandle();
+        options.Owner = window!.WindowHandle();
         if (accept) {
             options.Title = "接收可信文件 · 请另存为新文件";
             options.DefaultName = "ZanDesk-" + session.FileName();
@@ -991,16 +1013,16 @@ public partial class DeskDesktop : AppLoopParticipant {
     private void SendClipboard() {
         if (!this.MayUseClipboard()) { return; }
 #if ANDROID
-        string text = DeskAndroidInput.ReadClipboard();
+        string? text = DeskAndroidInput.ReadClipboard();
 #else
-        string text = Clipboard.GetText();
+        string? text = Clipboard.GetText();
 #endif
-        if (text == null || text == "") {
+        if (text == null || text! == "") {
             toolFeedback = "未读到本机剪贴板的纯文本。";
-        } else if (Encoding.GetByteCount(text) > DeskDesktop.ClipboardBytes) {
+        } else if (Encoding.GetByteCount(text!) > DeskDesktop.ClipboardBytes) {
             toolFeedback = "本机剪贴板文本超过 32 KiB。";
         } else if (this.MayUseClipboard()) {
-            this.ReportTool(session.SendClipboard(text), "剪贴板文本已提交发送。");
+            this.ReportTool(session.SendClipboard(text!), "剪贴板文本已提交发送。");
         }
         this.Refresh();
     }
@@ -1038,7 +1060,7 @@ public partial class DeskDesktop : AppLoopParticipant {
 
     private void TapAt(int localX, int localY) {
         long now = (long)Environment.TickCount64;
-        int slop = window.HostScale(12);
+        int slop = window!.HostScale(12);
         if (tapDeadline != 0 && now <= tapDeadline && Math.Abs(localX - tapLocalX) <= slop && Math.Abs(localY - tapLocalY) <= slop) {
             tapDeadline = 0;
             this.ReportTool(session.DoubleClick(pointerX, pointerY));
@@ -1096,13 +1118,13 @@ public partial class DeskDesktop : AppLoopParticipant {
         if (DeskDesktop.MobileDevice() || e.IsTouch()) {
             holdDeadline = (long)Environment.TickCount64 + DeskDesktop.LongPressMs;
         }
-        window.CapturePointer(image, true);
+        window!.CapturePointer(image, true);
     }
 
     private void MoveImagePress(RoutedEventArgs e) {
         // 原生窗口用这个坐标清理悬停，真实拖出窗口的坐标仍可用于拖动。
         if (!pressActive || heldRight || (e.x == -10000 && e.y == -10000)) { return; }
-        int slop = window.HostScale(5);
+        int slop = window!.HostScale(5);
         if (!pressMoved && Math.Abs(e.x - pressX) < slop && Math.Abs(e.y - pressY) < slop) { return; }
         if (!pressMoved) { this.FlushTap(); }
         pressMoved = true;
@@ -1168,7 +1190,7 @@ public partial class DeskDesktop : AppLoopParticipant {
             holdDeadline = 0;
             tapDeadline = 0;
             if (!twoFingers) { scrollOrigin = e.y; twoFingers = true; }
-            int step = Math.Max(1, window.HostScale(32));
+            int step = Math.Max(1, window!.HostScale(32));
             int lines = (e.y - scrollOrigin) / step;
             if (lines != 0 && !dragArmed) {
                 scrollOrigin += lines * step;
@@ -1200,7 +1222,7 @@ public partial class DeskDesktop : AppLoopParticipant {
 #endif
             pressActive = false;
             holdDeadline = 0;
-            if (window.GetCapturedPointer() == image) { window.ReleasePointerCapture(); }
+            if (window != null && window!.GetCapturedPointer() == image) { window!.ReleasePointerCapture(); }
             if (heldRight || pressMoved) {
                 // 触屏另有起止按钮。系统多指切换可能投递一个合成抬起。
                 if (pressMoved && !trackpad && !dragArmed && !DeskDesktop.MobileDevice() && !e.IsTouch()
@@ -1256,7 +1278,7 @@ public partial class DeskDesktop : AppLoopParticipant {
             advancedInput = enhanced;
             this.ResetRemoteInput();
             toolFeedback = "";
-            if (DeskDesktop.MobileDevice()) { window.SetTouchInputMode(enhanced ? 1 : 0); }
+            if (DeskDesktop.MobileDevice()) { window?.SetTouchInputMode(enhanced ? 1 : 0); }
         }
         if (!control) { rightMode = false; }
         if (!connected) { return; }
@@ -1354,7 +1376,7 @@ public partial class DeskDesktop : AppLoopParticipant {
             }
             previousState = state;
             document!.SwitchClass("desk-live", connected);
-            window.RequestRedraw();
+            window?.RequestRedraw();
         }
         string message = session.Status();
         string code = "";
@@ -1467,13 +1489,13 @@ public partial class DeskDesktop : AppLoopParticipant {
     private void SetShown(Control control, bool shown) {
         if (control.Visible == shown) { return; }
         control.Visible = shown;
-        window.RequestRedraw();
+        window?.RequestRedraw();
     }
 
     private void SetSelected(Button button, bool selected) {
         if (button.HasClass("desk-selected") == selected) { return; }
         button.SwitchClass("desk-selected", selected);
-        window.RequestRedraw();
+        window?.RequestRedraw();
     }
 
     private void SetFeedback(Label label, string value) {
@@ -1497,9 +1519,9 @@ public partial class DeskDesktop : AppLoopParticipant {
 }
 
 public class DeskCredentialInput : Input {
-    public static string? Normalize(string value) {
-        if (value == null || value.Length > 128) { return null; }
-        string digits = value.Replace(" ", "").Replace("-", "").Replace("\t", "")
+    public static string? Normalize(string? value) {
+        if (value == null || value!.Length > 128) { return null; }
+        string digits = value!.Replace(" ", "").Replace("-", "").Replace("\t", "")
             .Replace("\r", "").Replace("\n", "").Replace(" ", "").Replace("‑", "");
         for (int i = 0; i < digits.Length; i += 1) {
             int c = digits[i] & 255;

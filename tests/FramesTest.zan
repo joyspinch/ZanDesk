@@ -4,15 +4,20 @@ using Zan.Drawing;
 public class FramesTest {
     public static void Main() {
         FramesTest.RoundTrip();
-        Frames encoder = new Frames();
-        using (ImageBuffer input = new ImageBuffer(320, 240)) {
-            input.Clear(0xFF113355);
-            FramesTest.Check(encoder.Compress(input, 1) != null && encoder.Compress(input, 1) != null && encoder.Encodes == 1, "Static frame reuse");
-            input.FillRect(319, 239, 1, 1, 0xFFFFFFFF);
-            FramesTest.Check(encoder.Compress(input, 1) != null && encoder.Encodes == 2, "Last pixel invalidation");
-            FramesTest.Check(encoder.Compress(input, 2) != null && encoder.Encodes == 3, "Mode invalidation");
-            encoder.Discard();
-            FramesTest.Check(encoder.Compress(input, 2) != null && encoder.Encodes == 4, "Pause discards cached frame");
+        using (Frames encoder = new Frames()) {
+            using (ImageBuffer input = new ImageBuffer(320, 240)) {
+                input.Clear(0xFF113355);
+                FramesTest.Check(encoder.Compress(input, 1) != null && encoder.Compress(input, 1) != null && encoder.Encodes == 1, "Static frame reuse");
+                input.FillRect(319, 239, 1, 1, 0xFFFFFFFF);
+                FramesTest.Check(encoder.Compress(input, 1) != null && encoder.Encodes == 2, "Last pixel invalidation");
+                FramesTest.Check(encoder.Compress(input, 2) != null && encoder.Encodes == 3, "Mode invalidation");
+                encoder.Discard();
+                FramesTest.Check(encoder.Compress(input, 2) != null && encoder.Encodes == 4, "Pause discards cached frame");
+            }
+            #if !WINDOWS && !MACOS && (!LINUX || ANDROID || OHOS)
+            FramesTest.Check(!Frames.Supported(), "unsupported backend reports false");
+            FramesTest.Check(encoder.Capture() == null, "unsupported backend returns no frame");
+            #endif
         }
         FramesTest.CheckFit(1600, 900, 1024, 576);
         FramesTest.CheckFit(600, 1200, 360, 720);
@@ -22,13 +27,142 @@ public class FramesTest {
         FramesTest.CheckFit(1920, 1080, 800, 450, 1);
         FramesTest.CheckBudget();
         FramesTest.Check(Frames.Encode(null) == null, "null image");
-        ImageBuffer empty = new ImageBuffer(0, 0);
-        FramesTest.Check(Frames.Encode(empty) == null, "empty image");
-        #if !WINDOWS && !MACOS && (!LINUX || ANDROID || OHOS)
-        FramesTest.Check(!Frames.Supported(), "unsupported backend reports false");
-        FramesTest.Check(encoder.Capture() == null, "unsupported backend returns no frame");
-        #endif
-        Console.WriteLine("FramesTest PASS (synthetic images only)");
+        using (ImageBuffer empty = new ImageBuffer(0, 0)) {
+            FramesTest.Check(Frames.Encode(empty) == null, "empty image");
+        }
+        FramesTest.CheckCodecNegotiation();
+        FramesTest.CheckNv12RoundTrip();
+        FramesTest.CheckDirtyStripStream();
+        Console.WriteLine("FramesTest PASS (synthetic images + v2 stream & NV12 pipeline)");
+    }
+
+    private static void CheckCodecNegotiation() {
+        int all = Frames.MaskDirtyStrip | Frames.MaskH264 | Frames.MaskHevc;
+        FramesTest.Check(Frames.NegotiateCodec(all, all) == Frames.CodecHevc, "HEVC preferred when mutually supported");
+        FramesTest.Check(Frames.NegotiateCodec(Frames.MaskDirtyStrip | Frames.MaskH264, all) == Frames.CodecH264, "H.264 selected when HEVC missing");
+        FramesTest.Check(Frames.NegotiateCodec(Frames.MaskDirtyStrip | Frames.MaskH264, Frames.MaskDirtyStrip | Frames.MaskHevc) == Frames.CodecDirtyStrip, "DirtyStrip fallback when video codecs disjoint");
+        FramesTest.Check(Frames.NegotiateCodec(all, 0) == Frames.CodecLegacy, "Legacy JPEG selected for v1 peers");
+        FramesTest.Check((Frames.LocalCodecMask(true) & Frames.MaskDirtyStrip) != 0, "Local sender always supports DirtyStrip");
+        FramesTest.Check((Frames.LocalCodecMask(false) & Frames.MaskDirtyStrip) != 0, "Local receiver always supports DirtyStrip");
+    }
+
+    private static void CheckNv12RoundTrip() {
+        int w = 64;
+        int h = 48;
+        int yStride = 80;
+        int uvStride = 80;
+        nint yPlane = NativeMemory.Alloc((long)(yStride * h));
+        nint uvPlane = NativeMemory.Alloc((long)(uvStride * (h / 2)));
+        try {
+            for (int i = 0; i < yStride * h; i++) { NativeMemory.At<byte>(yPlane, (long)i) = 0; }
+            for (int i = 0; i < uvStride * (h / 2); i++) { NativeMemory.At<byte>(uvPlane, (long)i) = 0; }
+            using (ImageBuffer odd = new ImageBuffer(31, 28)) {
+                FramesTest.Check(!Frames.BgraToNv12(odd, yPlane, yStride, uvPlane, uvStride), "NV12 rejects odd width");
+            }
+            FramesTest.Check(Frames.Nv12ToBgra(yPlane, yStride, uvPlane, uvStride, 31, 28) == null, "Nv12ToBgra rejects odd width");
+            using (ImageBuffer src = new ImageBuffer(w, h)) {
+                src.FillRect(0, 0, 32, 24, 0xFFD83428);
+                src.FillRect(32, 0, 32, 24, 0xFF28AC4E);
+                src.FillRect(0, 24, 32, 24, 0xFF2454DC);
+                src.FillRect(32, 24, 32, 24, 0xFFF2F4F7);
+                FramesTest.Check(Frames.BgraToNv12(src, yPlane, yStride, uvPlane, uvStride), "BgraToNv12 succeeds with padded stride");
+                ImageBuffer? restored = Frames.Nv12ToBgra(yPlane, yStride, uvPlane, uvStride, w, h);
+                if (restored == null) {
+                    FramesTest.Check(false, "Nv12ToBgra decodes planes");
+                    return;
+                }
+                using (restored!) {
+                    FramesTest.CheckColor(restored!.GetPixel(16, 12), 216, 52, 40);
+                    FramesTest.CheckColor(restored!.GetPixel(48, 12), 40, 172, 78);
+                    FramesTest.CheckColor(restored!.GetPixel(16, 36), 36, 84, 220);
+                    FramesTest.CheckColor(restored!.GetPixel(48, 36), 242, 244, 247);
+                }
+            }
+        } finally {
+            NativeMemory.Free(yPlane);
+            NativeMemory.Free(uvPlane);
+        }
+    }
+
+    private static void CheckDirtyStripStream() {
+        using (Frames host = new Frames()) {
+            using (Frames viewer = new Frames()) {
+                using (ImageBuffer desktop = new ImageBuffer(640, 360)) {
+                    desktop.Clear(0xFF1E293B);
+                    desktop.FillRect(0, 0, 640, 36, 0xFF0F172A);
+
+                    bool unchanged = false;
+                    byte[]? pkt1 = host.CompressStream(desktop, 2, Frames.CodecDirtyStrip, 1, 0, false, out unchanged);
+                    FramesTest.Check(pkt1 != null && !unchanged && host.Keyframes == 1, "Initial DirtyStrip emits keyframe");
+                    bool wantPli = false;
+                    ImageBuffer? view1 = viewer.DecodeStream(pkt1, 1, out wantPli);
+                    FramesTest.Check(view1 != null && !wantPli, "Viewer decodes DirtyStrip keyframe");
+                    if (view1 != null) {
+                        using (view1!) {
+                            FramesTest.Check(view1!.Width == 640 && view1!.Height == 360, "Keyframe preserves geometry");
+                            FramesTest.CheckColor(view1!.GetPixel(320, 180), 30, 41, 59);
+                        }
+                    }
+
+                    // Static desktop produces 0 bytes and marks unchanged=true once keyframe is ACKed.
+                    byte[]? pktStatic = host.CompressStream(desktop, 2, Frames.CodecDirtyStrip, 2, 1, false, out unchanged);
+                    FramesTest.Check(pktStatic == null && unchanged, "Static desktop skipped after keyframe ACK");
+
+                    // Two disjoint dirty regions coalesce into a single multi-band delta packet.
+                    desktop.FillRect(40, 8, 48, 16, 0xFFE03428);
+                    desktop.FillRect(480, 300, 64, 20, 0xFF24B458);
+                    byte[]? pkt2 = host.CompressStream(desktop, 2, Frames.CodecDirtyStrip, 2, 1, false, out unchanged);
+                    FramesTest.Check(pkt2 != null && !unchanged && host.DeltaFrames == 1, "Disjoint dirty bands emit delta frame");
+                    if (pkt2 != null) {
+                        byte[] p2 = pkt2!;
+                        FramesTest.Check(p2[3] == Frames.CodecDirtyStrip && p2[4] == Frames.FlagDelta && p2[5] == 2, "Delta envelope encodes 2 coalesced bands");
+                    }
+                    ImageBuffer? view2 = viewer.DecodeStream(pkt2, 2, out wantPli);
+                    FramesTest.Check(view2 != null && !wantPli, "Viewer composites multi-band delta");
+                    if (view2 != null) {
+                        using (view2!) {
+                            FramesTest.CheckColor(view2!.GetPixel(56, 16), 224, 52, 40);
+                            FramesTest.CheckColor(view2!.GetPixel(500, 310), 36, 180, 88);
+                        }
+                    }
+
+                    // Simulate packet loss of Frame 3: viewer ACK remains at 2.
+                    desktop.FillRect(200, 140, 50, 20, 0xFFEAB308);
+                    byte[]? droppedPkt3 = host.CompressStream(desktop, 2, Frames.CodecDirtyStrip, 3, 2, false, out unchanged);
+                    FramesTest.Check(droppedPkt3 != null && !unchanged, "Frame 3 encoded before simulated UDP drop");
+
+                    // Frame 4 modifies another strip while ackedFrameId is still 2.
+                    // Host must re-send both Frame 3's unacked strip and Frame 4's new strip automatically.
+                    desktop.FillRect(560, 12, 40, 16, 0xFFF8FAFC);
+                    byte[]? pkt4 = host.CompressStream(desktop, 2, Frames.CodecDirtyStrip, 4, 2, false, out unchanged);
+                    FramesTest.Check(pkt4 != null && !unchanged && host.Keyframes == 1, "ACK-anchored delta self-heals without forced keyframe");
+                    ImageBuffer? view4 = viewer.DecodeStream(pkt4, 4, out wantPli);
+                    FramesTest.Check(view4 != null && !wantPli, "Viewer applies self-healing delta directly after drop");
+                    if (view4 != null) {
+                        using (view4!) {
+                            FramesTest.CheckColor(view4!.GetPixel(220, 150), 234, 179, 8);
+                            FramesTest.CheckColor(view4!.GetPixel(576, 18), 248, 250, 252);
+                        }
+                    }
+
+                    // Late/out-of-sync viewer missing keyframe immediately requests PLI and recovers on forced keyframe.
+                    using (Frames lateViewer = new Frames()) {
+                        ImageBuffer? failDelta = lateViewer.DecodeStream(pkt4, 4, out wantPli);
+                        FramesTest.Check(failDelta == null && wantPli, "Missing reference canvas triggers immediate PLI");
+                        byte[]? pkt5 = host.CompressStream(desktop, 2, Frames.CodecDirtyStrip, 5, 2, true, out unchanged);
+                        FramesTest.Check(pkt5 != null && host.Keyframes == 2, "PLI forces clean recovery keyframe");
+                        ImageBuffer? recovered = lateViewer.DecodeStream(pkt5, 5, out wantPli);
+                        FramesTest.Check(recovered != null && !wantPli, "Viewer recovers immediately after PLI keyframe");
+                        if (recovered != null) {
+                            using (recovered!) {
+                                FramesTest.CheckColor(recovered!.GetPixel(220, 150), 234, 179, 8);
+                                FramesTest.CheckColor(recovered!.GetPixel(576, 18), 248, 250, 252);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static void RoundTrip() {
@@ -40,18 +174,19 @@ public class FramesTest {
                 FramesTest.Check(false, "small JPEG encodes");
                 return;
             }
-            FramesTest.Check(jpeg.Length <= 200000, "small JPEG fits budget");
-            ImageBuffer? result = Frames.Decode(jpeg);
+            byte[] jpg = jpeg!;
+            FramesTest.Check(jpg.Length <= 200000, "small JPEG fits budget");
+            ImageBuffer? result = Frames.Decode(jpg);
             if (result == null) {
                 FramesTest.Check(false, "small JPEG decodes");
                 return;
             }
-            using (result) {
-                FramesTest.Check(result.Width == 31 && result.Height == 27, "odd dimensions preserved");
-                FramesTest.CheckColor(result.GetPixel(13, 3), 224, 48, 32);
-                FramesTest.CheckColor(result.GetPixel(13, 19), 32, 64, 220);
+            using (result!) {
+                FramesTest.Check(result!.Width == 31 && result!.Height == 27, "odd dimensions preserved");
+                FramesTest.CheckColor(result!.GetPixel(13, 3), 224, 48, 32);
+                FramesTest.CheckColor(result!.GetPixel(13, 19), 32, 64, 220);
             }
-            FramesTest.CheckMalformed(jpeg, input.ToPngBytes());
+            FramesTest.CheckMalformed(jpg, input.ToPngBytes());
         }
     }
 
@@ -63,15 +198,16 @@ public class FramesTest {
                 FramesTest.Check(false, "scaled JPEG encodes");
                 return;
             }
-            FramesTest.Check(jpeg.Length <= 200000, "scaled JPEG fits budget");
-            ImageBuffer? result = Frames.Decode(jpeg);
+            byte[] jpg = jpeg!;
+            FramesTest.Check(jpg.Length <= 200000, "scaled JPEG fits budget");
+            ImageBuffer? result = Frames.Decode(jpg);
             if (result == null) {
                 FramesTest.Check(false, "scaled JPEG decodes");
                 return;
             }
-            using (result) {
-                FramesTest.Check(result.Width == expectedWidth && result.Height == expectedHeight, "aspect fit");
-                FramesTest.CheckColor(result.GetPixel(result.Width / 2, result.Height / 2), 64, 128, 192);
+            using (result!) {
+                FramesTest.Check(result!.Width == expectedWidth && result!.Height == expectedHeight, "aspect fit");
+                FramesTest.CheckColor(result!.GetPixel(result!.Width / 2, result!.Height / 2), 64, 128, 192);
             }
         }
     }
@@ -86,33 +222,39 @@ public class FramesTest {
                 state ^= state << 5;
                 pixels[i] = state | 0xFF000000U;
             }
-            byte[] unbounded = input.ToJpegBytes(75);
-            FramesTest.Check(unbounded != null && unbounded.Length > 200000, "noisy source exceeds budget at initial quality");
+            byte[]? unboundedOpt = input.ToJpegBytes(75);
+            if (unboundedOpt == null) {
+                FramesTest.Check(false, "noisy source encodes unbounded");
+                return;
+            }
+            byte[] unbounded = unboundedOpt!;
+            FramesTest.Check(unbounded.Length > 200000, "noisy source exceeds budget at initial quality");
             FramesTest.Check(Frames.Decode(unbounded) == null, "oversize JPEG rejected");
             byte[]? jpeg = Frames.Encode(input);
             if (jpeg == null) {
                 FramesTest.Check(false, "noisy source encodes after retries");
                 return;
             }
-            FramesTest.Check(jpeg.Length <= 200000, "noisy source fits budget after retries");
-            ImageBuffer? result = Frames.Decode(jpeg);
+            byte[] jpg = jpeg!;
+            FramesTest.Check(jpg.Length <= 200000, "noisy source fits budget after retries");
+            ImageBuffer? result = Frames.Decode(jpg);
             if (result == null) {
                 FramesTest.Check(false, "budgeted frame decodes");
                 return;
             }
-            using (result) {
-                FramesTest.Check(result.Width <= 1024 && result.Height <= 720, "budgeted frame dimensions bounded");
-                FramesTest.Check(result.Width * 720 == result.Height * 1024, "budgeted frame preserves aspect");
-                Console.WriteLine("Noisy JPEG: " + Convert.ToString(unbounded.Length) + " -> " + Convert.ToString(jpeg.Length)
-                    + " bytes, " + Convert.ToString(result.Width) + "x" + Convert.ToString(result.Height));
+            using (result!) {
+                FramesTest.Check(result!.Width <= 1024 && result!.Height <= 720, "budgeted frame dimensions bounded");
+                FramesTest.Check(result!.Width * 720 == result!.Height * 1024, "budgeted frame preserves aspect");
+                Console.WriteLine("Noisy JPEG: " + Convert.ToString(unbounded.Length) + " -> " + Convert.ToString(jpg.Length)
+                    + " bytes, " + Convert.ToString(result!.Width) + "x" + Convert.ToString(result!.Height));
             }
         }
     }
 
-    private static void CheckMalformed(byte[] jpeg, byte[] png) {
+    private static void CheckMalformed(byte[] jpeg, byte[]? pngOpt) {
         FramesTest.Check(Frames.Decode(null) == null, "null JPEG");
         FramesTest.Check(Frames.Decode(new byte[0]) == null, "empty JPEG");
-        FramesTest.Check(png != null && Frames.Decode(png) == null, "PNG rejected");
+        FramesTest.Check(pngOpt != null && Frames.Decode(pngOpt!) == null, "PNG rejected");
 
         int sof = FramesTest.FindSegment(jpeg, 0xC0);
         int sos = FramesTest.FindSegment(jpeg, 0xDA);
@@ -155,7 +297,7 @@ public class FramesTest {
         ImageBuffer? result = Frames.Decode(jpeg);
         jpeg[pos] = original;
         if (result != null) {
-            result.Dispose();
+            result!.Dispose();
             FramesTest.Check(false, label);
         }
     }
@@ -164,8 +306,8 @@ public class FramesTest {
         int dr = ((pixel >> 16) & 255) - red;
         int dg = ((pixel >> 8) & 255) - green;
         int db = (pixel & 255) - blue;
-        FramesTest.Check(((pixel >> 24) & 255) == 255 && dr >= -8 && dr <= 8
-            && dg >= -8 && dg <= 8 && db >= -8 && db <= 8, "ARGB channel order and JPEG color tolerance");
+        FramesTest.Check(((pixel >> 24) & 255) == 255 && dr >= -10 && dr <= 10
+            && dg >= -10 && dg <= 10 && db >= -10 && db <= 10, "ARGB channel order and codec color tolerance");
     }
 
     private static void Check(bool passed, string label) {

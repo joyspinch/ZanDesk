@@ -13,8 +13,8 @@ public class LanInvite {
     string code;
     string target;
     string nonce;
-    byte[] request;
-    byte[] confirm;
+    byte[]? request;
+    byte[]? confirm;
     long replyAt;
 
     public static bool Local(string ip) {
@@ -66,16 +66,16 @@ public class LanInvite {
     }
 
     public void Find(UdpClient socket) {
-        if (sharing) { return; }
+        if (sharing || request == null) { return; }
         string ip = target == "" ? "255.255.255.255" : target;
 #if ZANDESK_LAN_TEST
         if (target == "") { ip = "127.0.0.1"; }
 #endif
-        socket.SendBytesTo(request, request.Length, ip, LanInvite.Port);
+        socket.SendBytesTo(request!, request!.Length, ip, LanInvite.Port);
     }
 
     public void Confirm(UdpClient socket, string ip, int port) {
-        if (confirm != null) { socket.SendBytesTo(confirm, confirm.Length, ip, port); }
+        if (confirm != null) { socket.SendBytesTo(confirm!, confirm!.Length, ip, port); }
     }
 
     public bool Receive(UdpClient socket, byte[] b, int n, string ip, int port) {
@@ -121,18 +121,20 @@ public class PeerLink {
     public const int FileReply = 16;
     public const int FileStop = 17;
     public const int Display = 18;
+    public const int MediaCaps = 19;
     public const int RequestDevice = 1;
     public const int ToolsVersion = 1;
     public const int Header = 17;
     public const int Chunk = 1100;
     public const int MaxFrame = 200000;
+    public const int MaxV2Frame = 524288;
     const string Context = "ZanDesk/2";
     Pairing? pairing;
     byte[] offer;
     int candidatePort;
     const int RelayHeader = 36;
     long fallbackAt;
-    byte[] relayHeader;
+    byte[]? relayHeader;
     bool ticketReady;
     bool relayOffer;
     public bool relayed;
@@ -140,14 +142,14 @@ public class PeerLink {
     public bool collision;
     public bool proofFailed;
     UdpClient? udp;
-    LanInvite lan;
+    LanInvite? lan;
     string server;
     int port;
     string peer = "";
     int peerPort;
     byte[] query;
-    byte[] tx;
-    byte[] rx;
+    byte[]? tx;
+    byte[]? rx;
     byte[] buffer = new byte[1200];
     int serial;
     int lastControl;
@@ -174,7 +176,7 @@ public class PeerLink {
         Array.Copy(Sha256.Hash(PeerLink.Context + "/" + code), 0, query, 4, 16);
         if (local) {
             lan = new LanInvite(host, code, ip);
-            udp = lan.Open();
+            udp = lan!.Open();
             registered = host && udp != null;
             return;
         }
@@ -198,7 +200,7 @@ public class PeerLink {
 
     public void Register() {
         if (located || udp == null) { return; }
-        if (lan != null) { lan.Find(udp!); return; }
+        if (lan != null) { lan!.Find(udp!); return; }
         udp.SendBytesTo(query, query.Length, server, port);
     }
 
@@ -231,7 +233,7 @@ public class PeerLink {
     // the host only sends the public SRP challenge, never screen data.
     public void Handshake() {
         if (!located || authenticated) { return; }
-        if (lan != null && pairing != null && udp != null) { lan.Confirm(udp!, peer, peerPort); }
+        if (lan != null && pairing != null && udp != null) { lan!.Confirm(udp!, peer, peerPort); }
         this.RequestRoute();
         this.SendHandshake(offer);
         if (query[3] == 2 && tx != null) { this.Send(PeerLink.Hello, 1, PeerLink.ToolsVersion, PeerLink.RequestDevice); }
@@ -241,12 +243,14 @@ public class PeerLink {
         if (udp == null) { return; }
         if (lan == null && Stopwatch.GetMilliseconds() >= fallbackAt && !ticketReady) {
             if (relayHeader == null) {
-                relayHeader = new byte[PeerLink.RelayHeader];
-                Array.Copy(query, 0, relayHeader, 0, 20);
-                relayHeader[2] = 4;
-                relayHeader[3] = 1;
+                byte[] rhInit = new byte[PeerLink.RelayHeader];
+                Array.Copy(query, 0, rhInit, 0, 20);
+                rhInit[2] = 4;
+                rhInit[3] = 1;
+                relayHeader = rhInit;
             }
-            udp.SendBytesTo(relayHeader, relayHeader.Length, server, port);
+            byte[] rh = relayHeader!;
+            udp.SendBytesTo(rh, rh.Length, server, port);
         }
     }
 
@@ -293,7 +297,12 @@ public class PeerLink {
     }
 
     public bool Slice(byte[] frame, int id, int offset) {
-        if (!authenticated || offset < 0 || offset >= frame.Length || frame.Length > PeerLink.MaxFrame) { return false; }
+        return this.SliceLimit(frame, id, offset, PeerLink.MaxFrame);
+    }
+
+    public bool SliceLimit(byte[] frame, int id, int offset, int limit) {
+        if (!authenticated || frame == null || limit < 1 || limit > PeerLink.MaxV2Frame
+            || offset < 0 || offset >= frame.Length || frame.Length > limit) { return false; }
         int n = frame.Length - offset;
         if (n > PeerLink.Chunk) { n = PeerLink.Chunk; }
         byte[] body = new byte[PeerLink.Header + n];
@@ -306,15 +315,16 @@ public class PeerLink {
     }
 
     bool Seal(byte[] body) {
-        byte[] iv = RandomNumberGenerator.GetBytes(12);
+        if (tx == null) { return false; }
+        byte[]? iv = RandomNumberGenerator.GetBytes(12);
         if (iv == null) { throw new Exception("Random source unavailable"); }
         byte[] tag = new byte[16];
-        byte[] cipher = AesGcm.Encrypt(tx, 32, iv, PeerLink.Context, PeerLink.Context.Length, body, body.Length, tag);
+        byte[]? cipher = AesGcm.Encrypt(tx!, 32, iv!, PeerLink.Context, PeerLink.Context.Length, body, body.Length, tag);
         if (cipher == null) { throw new Exception("Encryption failed"); }
         byte[] packet = new byte[28 + body.Length];
-        Array.Copy(iv, 0, packet, 0, 12);
+        Array.Copy(iv!, 0, packet, 0, 12);
         Array.Copy(tag, 0, packet, 12, 16);
-        Array.Copy(cipher, 0, packet, 28, body.Length);
+        Array.Copy(cipher!, 0, packet, 28, body.Length);
         if (authenticated) {
             if (relayed) { return this.Forward(packet); }
             return udp != null && udp.SendBytesTo(packet, packet.Length, peer, peerPort) == packet.Length;
@@ -324,25 +334,27 @@ public class PeerLink {
 
     // The directory only sees public SRP offers and sealed peer datagrams.
     bool Forward(byte[] packet) {
+        if (relayHeader == null) { return false; }
         byte[] wire = new byte[PeerLink.RelayHeader + packet.Length];
-        Array.Copy(relayHeader, 0, wire, 0, PeerLink.RelayHeader);
+        Array.Copy(relayHeader!, 0, wire, 0, PeerLink.RelayHeader);
         Array.Copy(packet, 0, wire, PeerLink.RelayHeader, packet.Length);
         return udp != null && udp.SendBytesTo(wire, wire.Length, server, port) == wire.Length;
     }
 
     int Unwrap(int n) {
         if (relayHeader == null || n < PeerLink.RelayHeader || buffer[0] != 90 || buffer[1] != 68 || buffer[2] != 4) { return 0; }
+        byte[] rh = relayHeader!;
         int diff = 0;
         for (int i = 4; i < 20; i++) { diff |= buffer[i] ^ query[i]; }
         if (diff != 0) { return 0; }
         if (!ticketReady && n == PeerLink.RelayHeader && buffer[3] == 2) {
-            Array.Copy(buffer, 20, relayHeader, 20, 16);
-            relayHeader[3] = 3;
+            Array.Copy(buffer, 20, rh, 20, 16);
+            rh[3] = 3;
             ticketReady = true;
             return 0;
         }
         if (!ticketReady || buffer[3] != 4 || n < PeerLink.RelayHeader + 45) { return 0; }
-        for (int i = 20; i < PeerLink.RelayHeader; i++) { diff |= buffer[i] ^ relayHeader[i]; }
+        for (int i = 20; i < PeerLink.RelayHeader; i++) { diff |= buffer[i] ^ rh[i]; }
         if (diff != 0) { return 0; }
         int size = n - PeerLink.RelayHeader;
         Array.Copy(buffer, PeerLink.RelayHeader, buffer, 0, size);
@@ -373,7 +385,7 @@ public class PeerLink {
         bool viaServer = false;
         if (lan != null) {
             if (!located) {
-                if (lan.Receive(udp!, buffer, n, ip, source)) { peer = ip; peerPort = source; located = true; }
+                if (lan!.Receive(udp!, buffer, n, ip, source)) { peer = ip; peerPort = source; located = true; }
                 return null;
             }
             if (source != peerPort) { return null; }
@@ -402,6 +414,7 @@ public class PeerLink {
             // Pin the port only after the peer proves possession of the session key.
             if ((!viaServer && source != candidatePort && source != peerPort) || n != 28 + PeerLink.Header) { return null; }
         } else if ((!viaServer && source != peerPort) || n < 28 + PeerLink.Header || n > 28 + PeerLink.Header + PeerLink.Chunk) { return null; }
+        if (rx == null) { return null; }
         byte[] iv = new byte[12];
         byte[] tag = new byte[16];
         byte[] cipher = new byte[n - 28];
@@ -410,25 +423,26 @@ public class PeerLink {
         Array.Copy(buffer, 28, cipher, 0, n - 28);
         List<int> ok = new List<int>();
         ok.Add(0);
-        byte[] body = AesGcm.Decrypt(rx, 32, iv, PeerLink.Context, PeerLink.Context.Length, cipher, cipher.Length, tag, ok);
+        byte[]? body = AesGcm.Decrypt(rx!, 32, iv, PeerLink.Context, PeerLink.Context.Length, cipher, cipher.Length, tag, ok);
         // Zan.Security returns -1 for authenticated plaintext, 0 on failure.
         if (ok[0] != -1 || body == null) {
             if (!authenticated) { proofFailed = true; }
             return null;
         }
+        byte[] message = body!;
         if (!authenticated) {
-            if (query[3] == 1 && body[0] != PeerLink.Hello) { return null; }
-            if (query[3] == 2 && body[0] != PeerLink.Waiting && body[0] != PeerLink.View &&
-                body[0] != PeerLink.Grant && body[0] != PeerLink.Bye) { return null; }
+            if (query[3] == 1 && message[0] != PeerLink.Hello) { return null; }
+            if (query[3] == 2 && message[0] != PeerLink.Waiting && message[0] != PeerLink.View &&
+                message[0] != PeerLink.Grant && message[0] != PeerLink.Bye) { return null; }
         }
-        if (body[0] != PeerLink.Frame) {
-            int seq = BitConverter.ToInt32(body, 1);
-            bool payload = body[0] == PeerLink.Input || body[0] == PeerLink.ClipboardText || body[0] == PeerLink.FileOffer || body[0] == PeerLink.FileData;
-            if (seq <= lastControl || body[0] < PeerLink.Hello || body[0] > PeerLink.Display ||
-                (payload ? body.Length <= PeerLink.Header : body.Length != PeerLink.Header)) { return null; }
+        if (message[0] != PeerLink.Frame) {
+            int seq = BitConverter.ToInt32(message, 1);
+            bool payload = message[0] == PeerLink.Input || message[0] == PeerLink.ClipboardText || message[0] == PeerLink.FileOffer || message[0] == PeerLink.FileData;
+            if (seq <= lastControl || message[0] < PeerLink.Hello || message[0] > PeerLink.MediaCaps ||
+                (payload ? message.Length <= PeerLink.Header : message.Length != PeerLink.Header)) { return null; }
             // A lost server-to-viewer proof can leave only the host authenticated.
             // A fresh authenticated first-leg Hello may still request the return route.
-            bool proving = query[3] == 1 && body[0] == PeerLink.Hello && BitConverter.ToInt32(body, 5) == 1;
+            bool proving = query[3] == 1 && message[0] == PeerLink.Hello && BitConverter.ToInt32(message, 5) == 1;
             if (authenticated && !relayed && viaServer && !proving) { return null; }
             if (proving && !viaServer && lan == null) {
                 this.RequestRoute();
@@ -439,21 +453,26 @@ public class PeerLink {
             lastControl = seq;
             authenticated = true;
         }
-        return body;
+        return message;
     }
 }
 
 public class FrameReader {
+    int limit = PeerLink.MaxFrame;
     int latest;
-    byte[] frame;
-    bool[] seen;
+    byte[]? frame;
+    bool[]? seen;
     int pending;
+
+    public void AllowExtendedFrames(bool enabled) {
+        limit = enabled ? PeerLink.MaxV2Frame : PeerLink.MaxFrame;
+    }
 
     public byte[]? Add(byte[] part) {
         int id = BitConverter.ToInt32(part, 5);
         int size = BitConverter.ToInt32(part, 9);
         int offset = BitConverter.ToInt32(part, 13);
-        if (id < 1 || id < latest || size < 1 || size > PeerLink.MaxFrame || offset < 0 || offset >= size || offset % PeerLink.Chunk != 0) { return null; }
+        if (id < 1 || id < latest || size < 1 || size > limit || offset < 0 || offset >= size || offset % PeerLink.Chunk != 0) { return null; }
         int n = size - offset;
         if (n > PeerLink.Chunk) { n = PeerLink.Chunk; }
         if (part.Length != PeerLink.Header + n) { return null; }
@@ -463,11 +482,14 @@ public class FrameReader {
             pending = (size + PeerLink.Chunk - 1) / PeerLink.Chunk;
             seen = new bool[pending];
         }
+        if (frame == null || seen == null) { return null; }
+        byte[] curFrame = frame!;
+        bool[] curSeen = seen!;
         int index = offset / PeerLink.Chunk;
-        if (size != frame.Length || seen[index]) { return null; }
-        seen[index] = true;
-        Array.Copy(part, PeerLink.Header, frame, offset, n);
+        if (size != curFrame.Length || curSeen[index]) { return null; }
+        curSeen[index] = true;
+        Array.Copy(part, PeerLink.Header, curFrame, offset, n);
         pending--;
-        return pending == 0 ? frame : null;
+        return pending == 0 ? curFrame : null;
     }
 }

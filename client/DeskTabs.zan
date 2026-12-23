@@ -3,7 +3,7 @@ using System;
 // UI thread only. Slots stay assigned until their own session ends.
 public class DeskTab {
     public int slot;
-    public string code;
+    public string code = "";
     public bool local;
     public DeskSession peer = new DeskSession(true);
 

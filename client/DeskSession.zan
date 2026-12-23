@@ -15,6 +15,8 @@ public class DeskSession {
     const int IdleMs = 10000;
     const int SessionMs = 1800000;
     const int GrantMs = 300000;
+    const int DefaultTargetFps = 144;
+    const int RelayTargetFps = 60;
     bool hotkey;
     public bool EmergencyKey() { lock (this) { return hotkey; } }
 #if WINDOWS && !ZANDESK_LAN_TEST
@@ -28,8 +30,16 @@ public class DeskSession {
 #endif
     int requestedMode;
     int remoteMode;
+    int activeCodec;
+    int peerCodecMask;
+    int peerMaxFps;
     int receivedFrame;
+    int decodedFrameId;
     int acknowledgedFrame;
+    int pliRequested;
+    int pliSent;
+    int pliHandled;
+    int ackPendingCount;
     int fps;
     int frameCount;
     long sampleAt;
@@ -41,6 +51,7 @@ public class DeskSession {
 
     public bool Paused() { lock (this) { return paused; } }
     public bool Interrupted() { lock (this) { return interrupted; } }
+    public int ActiveCodec() { lock (this) { return activeCodec; } }
     public int SecondsLeft(bool grant) {
         lock (this) {
             long left = (grant ? grantUntil : endsAt) - Stopwatch.GetMilliseconds();
@@ -51,7 +62,9 @@ public class DeskSession {
     public string Quality() {
         lock (this) {
             if (remoteMode == 0) { return "兼容模式"; }
-            return (remoteMode == 1 ? "流畅" : (remoteMode == 2 ? "均衡" : "高清")) + " · " + Convert.ToString(fps) + " fps";
+            string tier = remoteMode == 1 ? "流畅" : (remoteMode == 2 ? "均衡" : "高清");
+            string codecTag = activeCodec > Frames.CodecLegacy ? (" · " + Frames.CodecName(activeCodec)) : "";
+            return tier + codecTag + " · " + Convert.ToString(fps) + " fps";
         }
     }
     public void CycleQuality() {
@@ -82,6 +95,21 @@ public class DeskSession {
         // Reserve headroom for authentication, input, file transfers and relay headers.
         int pace = size / (relay ? 1300 : 3500);
         return Math.Max(minimum, pace) + (control ? 0 : quiet * (mode == 0 ? 125 : 175));
+    }
+    public static long StreamIntervalUs(int mode, int codec, int maxFps, int size, bool relay, int quiet, bool control) {
+        if (codec <= Frames.CodecLegacy || mode <= 0) {
+            return (long)DeskSession.FrameInterval(mode, size, relay, quiet, control) * 1000L;
+        }
+        int capFps = relay ? Math.Min(maxFps, DeskSession.RelayTargetFps) : Math.Clamp(maxFps, 30, DeskSession.DefaultTargetFps);
+        if (codec == Frames.CodecDirtyStrip && mode == 3 && capFps > 120) {
+            capFps = 120;
+        }
+        long minUs = 1000000L / (long)capFps;
+        // Keep relay traffic under accounts/relay.go 2 MiB/s & 2500 pkt/s limit; allow 16 MB/s bursts on direct P2P/LAN.
+        long bytesPerSec = relay ? 1750000L : 16000000L;
+        long paceUs = size <= 0 ? 0L : ((long)size * 1000000L / bytesPerSec);
+        long idleUs = control ? 0L : ((long)quiet * 175000L);
+        return Math.Max(minUs, paceUs) + idleUs;
     }
     const int PulseMs = 400;
     const int ClickMs = 100;
@@ -160,11 +188,15 @@ public class DeskSession {
     ImageBuffer? image;
     bool foreground = true;
     byte[]? latestFrame;
+    int latestFrameId;
     bool decodePending;
+    bool clearDecoderState;
 
     void ClearView() {
         latestFrame = null;
+        latestFrameId = 0;
         decodePending = false;
+        clearDecoderState = true;
         if (image != null) { image!.Dispose(); image = null; }
     }
 
@@ -177,6 +209,9 @@ public class DeskSession {
             if (image != null) { image!.Dispose(); image = null; }
             // Re-decode on the socket worker even if the source desktop is static.
             decodePending = value && latestFrame != null;
+            if (value && activeCodec >= Frames.CodecDirtyStrip) {
+                pliRequested++;
+            }
         }
     }
 
@@ -293,8 +328,17 @@ public class DeskSession {
             paired = false;
             requestedMode = 2;
             remoteMode = 0;
+            activeCodec = Frames.CodecLegacy;
+            peerCodecMask = 0;
+            peerMaxFps = 0;
             receivedFrame = 0;
+            decodedFrameId = 0;
             acknowledgedFrame = 0;
+            pliRequested = 0;
+            pliSent = 0;
+            pliHandled = 0;
+            ackPendingCount = 0;
+            clearDecoderState = false;
             fps = 0;
             frameCount = 0;
             sampleAt = 0;
@@ -403,6 +447,7 @@ public class DeskSession {
             permission = 0;
             action = 0;
             negotiated = false;
+            activeCodec = Frames.CodecLegacy;
             tools.Reset();
             files.Close("");
             status = text;
@@ -459,24 +504,75 @@ public class DeskSession {
         }
     }
 
-    void DecodeLatest() {
+    void DecodeLatest(Frames decoder, PeerLink link) {
         byte[]? bytes = null;
+        int fid = 0;
+        bool resetDec = false;
         lock (this) {
-            if (!foreground || !decodePending) { return; }
-            bytes = latestFrame;
-            decodePending = false;
+            if (clearDecoderState) {
+                resetDec = true;
+                clearDecoderState = false;
+            }
+            if (foreground && decodePending) {
+                bytes = latestFrame;
+                fid = latestFrameId;
+                decodePending = false;
+            }
         }
+        if (resetDec) { decoder.Discard(); }
         if (bytes == null) { return; }
-        ImageBuffer? decoded = Frames.Decode(bytes);
-        if (decoded == null) { return; }
+
+        bool wantPli = false;
+        ImageBuffer? decoded = decoder.DecodeStream(bytes, fid, out wantPli);
+        int sendCaps = 0;
+        int sendAck = 0;
+        int sendPli = 0;
+        bool shouldFastFeedback = false;
+
+        if (decoded == null) {
+            lock (this) {
+                if (wantPli && state == 3 && !paused && !interrupted && negotiated) {
+                    pliRequested++;
+                    pliSent = pliRequested;
+                    int maxFps = relayed ? DeskSession.RelayTargetFps : DeskSession.DefaultTargetFps;
+                    sendCaps = (Frames.LocalCodecMask(false) & 255) | (maxFps << 8);
+                    sendAck = decodedFrameId;
+                    sendPli = pliSent;
+                    shouldFastFeedback = true;
+                }
+            }
+            if (shouldFastFeedback) {
+                link.Send(PeerLink.MediaCaps, sendCaps, sendAck, sendPli);
+            }
+            return;
+        }
+
         ImageBuffer? old = decoded;
         lock (this) {
             if (foreground && state == 3 && !paused && !interrupted) {
-                old = image; image = decoded;
+                old = image;
+                image = decoded;
                 frameCount++;
+                if (fid > decodedFrameId) {
+                    decodedFrameId = fid;
+                    ackPendingCount++;
+                }
+                // Fast-ACK every 4 decoded v2 frames so high-refresh streams never trip the 12-frame lag brake.
+                if (activeCodec > Frames.CodecLegacy && (ackPendingCount >= 4 || pliRequested > pliSent)) {
+                    ackPendingCount = 0;
+                    pliSent = pliRequested;
+                    int maxFps = relayed ? DeskSession.RelayTargetFps : DeskSession.DefaultTargetFps;
+                    sendCaps = (Frames.LocalCodecMask(false) & 255) | (maxFps << 8);
+                    sendAck = decodedFrameId;
+                    sendPli = pliSent;
+                    shouldFastFeedback = true;
+                }
             }
         }
-        if (old != null) { old.Dispose(); }
+        if (old != null) { old!.Dispose(); }
+        if (shouldFastFeedback) {
+            link.Send(PeerLink.MediaCaps, sendCaps, sendAck, sendPli);
+        }
     }
 
     void ReceiveTool(PeerLink link, byte[] body, int kind, int id, int a, int b) {
@@ -545,12 +641,22 @@ public class DeskSession {
         int frozen = 0;
         int kind = PeerLink.Hello;
         int token = 0;
+        int mediaCaps = 0;
+        int mediaArgB = 0;
+        int mediaArgC = 0;
+        bool sendMedia = false;
         lock (this) {
             if (state == 0) { return; }
             if (state == 3 && negotiated) {
                 display = host ? remoteMode : requestedMode;
-                number = host ? 0 : receivedFrame;
+                number = host ? 0 : (activeCodec > Frames.CodecLegacy ? decodedFrameId : receivedFrame);
                 frozen = host ? (paused ? 1 : 0) : (requireView ? 2 : 0);
+                int maxFps = relayed ? DeskSession.RelayTargetFps : DeskSession.DefaultTargetFps;
+                mediaCaps = (Frames.LocalCodecMask(host) & 255) | (maxFps << 8);
+                mediaArgB = host ? activeCodec : decodedFrameId;
+                if (!host) { pliSent = pliRequested; }
+                mediaArgC = host ? 0 : pliSent;
+                sendMedia = mediaCaps > 0;
                 if (sampleAt == 0) { sampleAt = now; }
                 if (now - sampleAt >= 1000) {
                     fps = (int)((long)frameCount * 1000 / (now - sampleAt));
@@ -579,9 +685,9 @@ public class DeskSession {
 #if WINDOWS || LINUX || MACOS
         if (negotiated && this.State() == 3) { link.Send(PeerLink.FileReady, 1, 0, 0); }
 #endif
-        // Old clients ignore the new optional control type. Until the viewer requests
-        // a mode, both the byte limit and original capture dimensions stay unchanged.
+        // Old clients ignore optional control types >Bye / >Display without stalling sequence numbers.
         if (display > 0) { link.Send(PeerLink.Display, display, number, frozen); }
+        if (sendMedia) { link.Send(PeerLink.MediaCaps, mediaCaps, mediaArgB, mediaArgC); }
         // The ID travels only inside the authenticated channel, after approval.
         // Repeating on heartbeats tolerates loss or reordering of the first view packet.
         if ((kind == PeerLink.View || kind == PeerLink.Grant) && wantsDevice && idHigh >= 0 && idLow >= 0) {
@@ -602,7 +708,14 @@ public class DeskSession {
             return;
         }
         FrameReader reader = new FrameReader();
-        Frames encoder = new Frames();
+        using (Frames encoder = new Frames()) {
+            using (Frames decoder = new Frames()) {
+                this.RunLoop(link, reader, encoder, decoder);
+            }
+        }
+    }
+
+    void RunLoop(PeerLink link, FrameReader reader, Frames encoder, Frames decoder) {
         long deadline = Stopwatch.GetMilliseconds() + DeskSession.RegisterMs;
         if (lanOnly && host) {
             deadline = inviteExpiry;
@@ -618,12 +731,14 @@ public class DeskSession {
         lock (this) { expected = expectedDevice; }
         long pulse = 0;
         long click = 0;
-        long frameAt = 0;
+        long nextFrameUs = 0;
         int frameId = 0;
         byte[]? previous = null;
         long refreshFrame = 0;
         int quiet = 0;
         int lastPause = 0;
+        int captureErrors = 0;
+        bool forceKeyNext = false;
 #if WINDOWS && !ZANDESK_LAN_TEST
         byte[] message = new byte[64];
 #endif
@@ -728,15 +843,18 @@ public class DeskSession {
                     }
                 }
                 if (body == null) { continue; }
-                int kind = body[0];
+                byte[] pkt = body!;
+                int kind = pkt[0];
                 if (kind == PeerLink.Frame) {
                     if (!host && this.State() == 3 && !this.Paused() && !this.Interrupted()) {
-                        byte[]? data = reader.Add(body);
+                        int incomingId = BitConverter.ToInt32(pkt, 5);
+                        byte[]? data = reader.Add(pkt);
                         if (data != null) {
                             lock (this) {
                                 if (state == 3 && !paused && !interrupted) {
                                     latestFrame = data;
-                                    receivedFrame = BitConverter.ToInt32(body, 5);
+                                    latestFrameId = incomingId;
+                                    receivedFrame = incomingId;
                                     decodePending = foreground;
                                 }
                             }
@@ -753,9 +871,9 @@ public class DeskSession {
                 deadline = now + DeskSession.IdleMs;
                 lock (this) { interrupted = false; }
                 if (kind == PeerLink.Bye) { this.End("对方已拒绝或结束协助。"); return; }
-                int token = BitConverter.ToInt32(body, 5);
-                int a = BitConverter.ToInt32(body, 9);
-                int b = BitConverter.ToInt32(body, 13);
+                int token = BitConverter.ToInt32(pkt, 5);
+                int a = BitConverter.ToInt32(pkt, 9);
+                int b = BitConverter.ToInt32(pkt, 13);
                 // A reconnect must match the entire stored ID, including the hidden
                 // suffix. Do not expose frames or enable input until it arrives.
                 if (!host && expected != "") {
@@ -788,9 +906,39 @@ public class DeskSession {
                     }
                     continue;
                 }
+                if (kind == PeerLink.MediaCaps) {
+                    bool allowV2 = false;
+                    lock (this) {
+                        if (state == 3 && negotiated && token > 0) {
+                            peerCodecMask = token & 255;
+                            int fpsCap = (token >> 8) & 255;
+                            peerMaxFps = fpsCap >= 30 ? fpsCap : 60;
+                            if (host) {
+                                int chosen = Frames.NegotiateCodec(Frames.LocalCodecMask(true), peerCodecMask);
+                                if (chosen != activeCodec) {
+                                    activeCodec = chosen;
+                                    forceKeyNext = true;
+                                }
+                                if (a > acknowledgedFrame && a <= frameId) { acknowledgedFrame = a; }
+                                if (b > pliHandled) {
+                                    pliHandled = b;
+                                    forceKeyNext = true;
+                                }
+                            } else {
+                                int agreed = Frames.NegotiateCodec(peerCodecMask, Frames.LocalCodecMask(false));
+                                activeCodec = (a >= Frames.CodecDirtyStrip && a <= Frames.CodecHevc) ? a : agreed;
+                                allowV2 = activeCodec > Frames.CodecLegacy;
+                            }
+                        }
+                    }
+                    if (!host && allowV2) {
+                        reader.AllowExtendedFrames(true);
+                    }
+                    continue;
+                }
                 if (kind == PeerLink.Device) { this.ReceiveDevice(token, a, link.LocalPeer()); continue; }
                 if (kind >= PeerLink.Input) {
-                    this.ReceiveTool(link, body, kind, token, a, b);
+                    this.ReceiveTool(link, pkt, kind, token, a, b);
                     continue;
                 }
                 this.ReceiveState(kind, token, a, b);
@@ -806,7 +954,7 @@ public class DeskSession {
                 }
             }
             if (this.State() == 3) {
-                if (!host) { this.DecodeLatest(); }
+                if (!host) { this.DecodeLatest(decoder, link); }
                 lock (this) {
                     if (state == 3 && !paused && !interrupted && negotiated) {
                         tools.Flush(link, now, foreground ? permission : 0);
@@ -816,33 +964,117 @@ public class DeskSession {
                 if (!host && !negotiated) { this.SendClick(link); }
                 int epoch = 0;
                 int mode = 0;
-                lock (this) { epoch = pauseGeneration; mode = remoteMode; }
+                int codec = 0;
+                int acked = 0;
+                int maxFps = 60;
+                lock (this) {
+                    epoch = pauseGeneration;
+                    mode = remoteMode;
+                    codec = activeCodec;
+                    acked = acknowledgedFrame;
+                    maxFps = peerMaxFps >= 30 ? peerMaxFps : DeskSession.DefaultTargetFps;
+                }
                 if (epoch != lastPause) {
                     encoder.Discard();
-                    previous = null; frameAt = 0; quiet = 0; lastPause = epoch;
+                    previous = null;
+                    nextFrameUs = 0;
+                    quiet = 0;
+                    captureErrors = 0;
+                    forceKeyNext = true;
+                    lastPause = epoch;
                 }
-                if (host && now >= frameAt && this.MayStream(epoch)) {
-                    int lag = frameId - acknowledgedFrame;
-                    bool behind = mode > 0 && lag > 12;
-                    byte[]? frame = encoder.Capture(behind ? 1 : mode);
-                    if (frame == null) { this.End("无法采集主屏，已停止共享。"); return; }
-                    // A periodic full frame also repairs a lost UDP slice on a static desktop.
-                    bool unchanged = previous != null && previous.Length == frame.Length &&
-                        NativeMemory.Compare((nint)previous, (nint)frame, frame.Length) == 0;
-                    quiet = unchanged ? Math.Min(quiet + 1, 4) : 0;
-                    frameAt = now + DeskSession.FrameInterval(mode, frame.Length, link.relayed, quiet, this.Control());
-                    if (behind && frameAt < now + 160) { frameAt = now + 160; }
-                    if (unchanged && now < refreshFrame) { continue; }
-                    previous = frame;
-                    refreshFrame = now + 2500;
-                    frameId++;
-                    for (int offset = 0; offset < frame.Length && this.MayStream(epoch); offset += PeerLink.Chunk) {
-                        if (!link.Slice(frame, frameId, offset)) { break; }
-                        if ((offset / PeerLink.Chunk) % 16 == 15) { Thread.Sleep(1); }
+                long nowUs = Stopwatch.GetMicroseconds();
+                if (host && nowUs >= nextFrameUs && this.MayStream(epoch)) {
+                    int lag = frameId - acked;
+                    int lagLimit = codec > Frames.CodecLegacy ? 32 : 12;
+                    bool behind = mode > 0 && lag > lagLimit;
+                    int captureMode = behind ? 1 : mode;
+
+                    if (codec > Frames.CodecLegacy && captureMode > 0) {
+                        int candidateId = frameId + 1;
+                        bool forceKey = forceKeyNext || (now >= refreshFrame && acked < frameId);
+                        bool unchanged = false;
+                        byte[]? v2Frame = encoder.CaptureStream(captureMode, codec, candidateId, acked, forceKey, out unchanged);
+                        if (unchanged) {
+                            captureErrors = 0;
+                            quiet = Math.Min(quiet + 1, 4);
+                            nextFrameUs = Stopwatch.GetMicroseconds()
+                                + DeskSession.StreamIntervalUs(captureMode, codec, maxFps, 0, link.relayed, quiet, this.Control());
+                        } else if (v2Frame == null) {
+                            captureErrors++;
+                            if (captureErrors >= 15) {
+                                this.End("无法采集主屏，已停止共享。");
+                                return;
+                            }
+                            nextFrameUs = Stopwatch.GetMicroseconds() + 33000L;
+                        } else {
+                            captureErrors = 0;
+                            forceKeyNext = false;
+                            quiet = 0;
+                            frameId = candidateId;
+                            refreshFrame = now + 2500;
+                            byte[] sendBytes = v2Frame!;
+                            int maxBytes = sendBytes.Length > PeerLink.MaxFrame ? PeerLink.MaxV2Frame : PeerLink.MaxFrame;
+                            nextFrameUs = Stopwatch.GetMicroseconds()
+                                + DeskSession.StreamIntervalUs(captureMode, codec, maxFps, sendBytes.Length, link.relayed, 0, this.Control());
+                            if (behind && nextFrameUs < Stopwatch.GetMicroseconds() + 120000L) {
+                                nextFrameUs = Stopwatch.GetMicroseconds() + 120000L;
+                            }
+                            long sliceBurstStartUs = Stopwatch.GetMicroseconds();
+                            for (int offset = 0; offset < sendBytes.Length && this.MayStream(epoch); offset += PeerLink.Chunk) {
+                                if (!link.SliceLimit(sendBytes, frameId, offset, maxBytes)) { break; }
+                                int chunkIdx = offset / PeerLink.Chunk;
+                                // Pace large keyframes cleanly without 15ms OS Sleep quantization on small P/delta frames.
+                                if (chunkIdx > 0 && (chunkIdx & 31) == 31) {
+                                    long targetElapsedUs = (long)chunkIdx * (link.relayed ? 450L : 80L);
+                                    if (Stopwatch.GetMicroseconds() - sliceBurstStartUs < targetElapsedUs) {
+                                        Thread.Sleep(1);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        byte[]? frame = encoder.Capture(captureMode);
+                        if (frame == null) {
+                            captureErrors++;
+                            if (captureErrors >= 3) {
+                                this.End("无法采集主屏，已停止共享。");
+                                return;
+                            }
+                            nextFrameUs = Stopwatch.GetMicroseconds() + 50000L;
+                        } else {
+                            captureErrors = 0;
+                            byte[] legacyBytes = frame!;
+                            // A periodic full frame also repairs a lost UDP slice on a static desktop.
+                            bool unchanged = previous != null && previous!.Length == legacyBytes.Length &&
+                                NativeMemory.Compare((nint)previous!, (nint)legacyBytes, legacyBytes.Length) == 0;
+                            quiet = unchanged ? Math.Min(quiet + 1, 4) : 0;
+                            long waitMs = (long)DeskSession.FrameInterval(mode, legacyBytes.Length, link.relayed, quiet, this.Control());
+                            if (behind && waitMs < 160L) { waitMs = 160L; }
+                            nextFrameUs = nowUs + waitMs * 1000L;
+                            if (unchanged && now < refreshFrame) {
+                                Thread.Sleep(5);
+                                continue;
+                            }
+                            previous = legacyBytes;
+                            refreshFrame = now + 2500;
+                            frameId++;
+                            for (int offset = 0; offset < legacyBytes.Length && this.MayStream(epoch); offset += PeerLink.Chunk) {
+                                if (!link.Slice(legacyBytes, frameId, offset)) { break; }
+                                if ((offset / PeerLink.Chunk) % 16 == 15) { Thread.Sleep(1); }
+                            }
+                        }
                     }
                 }
             }
-            Thread.Sleep(this.State() == 3 ? 5 : 20);
+            int currentState = this.State();
+            if (currentState != 3) {
+                Thread.Sleep(20);
+            } else if (this.ActiveCodec() > Frames.CodecLegacy) {
+                Thread.Sleep(1);
+            } else {
+                Thread.Sleep(5);
+            }
         }
     }
 }

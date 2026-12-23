@@ -11,10 +11,10 @@ using Zan.Gui.Platform.Android;
 public class DevicePanel {
     private App? window;
     private Control? root;
-    private Control history;
+    private Control history = new Control();
     private DeskSession session;
     private DeskTabs tabs;
-    private DeviceStore store;
+    private DeviceStore store = new DeviceStore("", false);
     private DeviceList cloud = new DeviceList();
     private DeviceRequest? job;
     private List<string> pending = new List<string>();
@@ -90,22 +90,27 @@ public class DevicePanel {
         this.Send(this.Bound(key) ? "unbind" : "bind");
     }
 
-    private Input alias;
-    private Input server;
-    private Input username;
-    private Input password;
+    private Input alias = new Input();
+    private Input server = new Input();
+    private Input username = new Input();
+    private Input password = new Input();
+
+    public DevicePanel(DeskTabs sessions) {
+        tabs = sessions;
+        session = sessions.home;
+    }
 
     private static string Folder() {
 #if ANDROID || IOS
-        string baseDir = Platform.AppFilesDir();
+        string? baseDir = Platform.AppFilesDir();
 #elif WINDOWS
-        string baseDir = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        string? baseDir = Environment.GetEnvironmentVariable("LOCALAPPDATA");
 #else
-        string baseDir = Environment.GetEnvironmentVariable("HOME");
-        if (baseDir != null && baseDir != "") { baseDir = Path.Combine(baseDir, ".local/share"); }
+        string? baseDir = Environment.GetEnvironmentVariable("HOME");
+        if (baseDir != null && baseDir != "") { baseDir = Path.Combine(baseDir!, ".local/share"); }
 #endif
         if (baseDir == null || baseDir == "") { return ""; }
-        return Path.Combine(baseDir, "ZanDesk");
+        return Path.Combine(baseDir!, "ZanDesk");
     }
 
     public void Bind(HtmlHandlers handlers) {
@@ -240,11 +245,11 @@ public class DevicePanel {
                 int at = page * 4 + i;
                 string suffix = Convert.ToString(i);
                 this.Show("device-row-" + suffix, at < count);
-                AssistedDevice d = at < count ? data.rows[at] : null;
-                this.LabelText("device-note-" + suffix, d == null ? "" : (d.note == "" ? "未添加备注" : d.note));
-                this.LabelText("device-id-" + suffix, d == null ? "" : this.Caption(d));
-                this.Show("direct-" + suffix, d != null && d.id != store.id);
-                this.ButtonText("direct-" + suffix, d != null && store.Address(d.id) != "" ? "内网重连" : "重连");
+                AssistedDevice? d = at < count ? data.rows[at] : null;
+                this.LabelText("device-note-" + suffix, d == null ? "" : (d!.note == "" ? "未添加备注" : d!.note));
+                this.LabelText("device-id-" + suffix, d == null ? "" : this.Caption(d!));
+                this.Show("direct-" + suffix, d != null && d!.id != store.id);
+                this.ButtonText("direct-" + suffix, d != null && store.Address(d!.id) != "" ? "内网重连" : "重连");
             }
             this.Show("device-pages", count > 4);
             this.Show("previous-page", page > 0);
@@ -270,7 +275,7 @@ public class DevicePanel {
 
     private void ClearPassword() {
 #if ANDROID
-        ((DeskAndroidInput)password).DiscardEdit();
+        if (password is DeskAndroidInput) { ((DeskAndroidInput)password).DiscardEdit(); }
 #endif
         password.reveal = false;
         password.SetText("");

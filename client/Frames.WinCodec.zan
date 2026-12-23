@@ -1,0 +1,738 @@
+#if WINDOWS
+using System;
+using Zan.Drawing;
+
+internal delegate int MfStartupFn(uint version, uint flags);
+internal delegate int MfEnumExFn(nint categoryGuid, uint flags, nint inputType, nint outputType, nint ppActivates, nint pCount);
+internal delegate int MfCreateMediaTypeFn(nint ppType);
+internal delegate int MfCreateSampleFn(nint ppSample);
+internal delegate int MfCreateMemBufFn(uint maxLen, nint ppBuffer);
+internal delegate int AttrGetU32Fn(nint self, nint keyGuid, nint outVal);
+internal delegate int AttrGetU64Fn(nint self, nint keyGuid, nint outVal);
+internal delegate int AttrSetU32Fn(nint self, nint keyGuid, uint val);
+internal delegate int AttrSetU64Fn(nint self, nint keyGuid, ulong val);
+internal delegate int AttrSetGuidFn(nint self, nint keyGuid, nint valGuid);
+internal delegate int ActivateObjFn(nint self, nint riid, nint ppv);
+internal delegate int ShutdownObjFn(nint self);
+internal delegate int MftGetAttrFn(nint self, nint ppAttr);
+internal delegate int MftGetOutInfoFn(nint self, uint streamId, nint pInfo);
+internal delegate int MftAvailTypeFn(nint self, uint streamId, uint typeIdx, nint ppType);
+internal delegate int MftSetTypeFn(nint self, uint streamId, nint pType, uint flags);
+internal delegate int MftMessageFn(nint self, int msg, nint param);
+internal delegate int MftInputFn(nint self, uint streamId, nint sample, uint flags);
+internal delegate int MftOutputFn(nint self, uint flags, uint count, nint outBuffers, nint pStatus);
+internal delegate int SampleSetTimeFn(nint self, long hns);
+internal delegate int SampleBufFn(nint self, nint ppOrBuf);
+internal delegate int BufLockFn(nint self, nint ppBytes, nint pMax, nint pCur);
+internal delegate int BufUnlockFn(nint self);
+internal delegate int BufSetLenFn(nint self, uint len);
+internal delegate int CodecApiVarFn(nint self, nint apiGuid, nint variantPtr);
+internal delegate int EventGetFn(nint self, uint flags, nint ppEvent);
+internal delegate int EventTypeFn(nint self, nint pMet);
+
+public partial class Frames {
+    [DllImport("ole32", EntryPoint = "CoTaskMemFree")]
+    private static extern void WinCoTaskMemFree(nint ptr);
+
+    private const uint MfSdkVersion = 0x00020070U;
+    private const uint MftEnumFlagHardware = 0x00000004U;
+    private const uint MftEnumFlagAsyncMft = 0x00000002U;
+    private const uint MftEnumFlagSynchMft = 0x00000001U;
+    private const uint MftEnumFlagSortAndFilter = 0x00000040U;
+    private const int MfNeedMoreInput = unchecked((int)0xC00D6D72);
+    private const int MfStreamChange = unchecked((int)0xC00D6D61);
+
+    private static nint mfPlatLib;
+    private static bool mfPlatStarted;
+    private static bool mfPlatChecked;
+
+    // Encoder MFT state.
+    private nint mfEncActivate;
+    private nint mfEncoder;
+    private nint mfEncCodecApi;
+    private nint mfEncEvents;
+    private bool mfEncAsync;
+    private int mfEncNeedInput;
+    private int mfEncCodec;
+    private int mfEncW;
+    private int mfEncH;
+    private long mfEncPtsHns;
+
+    // Decoder MFT state.
+    private nint mfDecActivate;
+    private nint mfDecoder;
+    private nint mfDecEvents;
+    private bool mfDecAsync;
+    private int mfDecNeedInput;
+    private int mfDecCodec;
+    private int mfDecW;
+    private int mfDecH;
+
+    private static bool EnsureMfPlat() {
+        if (!Frames.mfPlatChecked) {
+            Frames.mfPlatChecked = true;
+            Frames.mfPlatLib = Interop.Load("mfplat.dll");
+            if (Frames.mfPlatLib != 0) {
+                nint startup = Interop.Symbol(Frames.mfPlatLib, "MFStartup");
+                if (startup != 0 && ((MfStartupFn)startup)(Frames.MfSdkVersion, 1U) >= 0) {
+                    Frames.mfPlatStarted = true;
+                }
+            }
+        }
+        return Frames.mfPlatStarted && Frames.mfPlatLib != 0;
+    }
+
+    private static string SubtypeGuid(int codec) {
+        if (codec == Frames.CodecHevc) { return "43564548-0000-0010-8000-00aa00389b71"; } // 'HEVC'
+        if (codec == Frames.CodecH264) { return "34363248-0000-0010-8000-00aa00389b71"; } // 'H264'
+        return "3231564e-0000-0010-8000-00aa00389b71"; // 'NV12'
+    }
+
+    private static int ProbeWindowsHwCodecs(bool sender) {
+        if (!Frames.EnsureMfPlat()) { return 0; }
+        int mask = 0;
+        if (Frames.CanActivateMfTransform(sender, Frames.CodecH264)) { mask |= Frames.MaskH264; }
+        if (Frames.CanActivateMfTransform(sender, Frames.CodecHevc)) { mask |= Frames.MaskHevc; }
+        return mask;
+    }
+
+    private static bool CanActivateMfTransform(bool encoder, int codec) {
+        nint activate = 0;
+        nint mft = Frames.ActivateHardwareMft(encoder, codec, out activate);
+        if (mft == 0) { return false; }
+        Frames.ShutdownMfPair(ref mft, ref activate);
+        return true;
+    }
+
+    private static void ShutdownMfPair(ref nint mft, ref nint activate) {
+        Frames.SafeComRelease(ref mft);
+        if (activate != 0) {
+            nint shut = Frames.VtblSlot(activate, 34);
+            if (shut != 0) { ((ShutdownObjFn)shut)(activate); }
+            Frames.SafeComRelease(ref activate);
+        }
+    }
+
+    private static nint ActivateHardwareMft(bool encoder, int codec, out nint chosenActivate) {
+        chosenActivate = 0;
+        nint enumSym = Interop.Symbol(Frames.mfPlatLib, "MFTEnumEx");
+        if (enumSym == 0) { return 0; }
+        nint mem = NativeMemory.Alloc(96);
+        if (mem == 0) { return 0; }
+        try {
+            NativeMemory.Fill(mem, 0, 96);
+            // MFT_CATEGORY_VIDEO_ENCODER or MFT_CATEGORY_VIDEO_DECODER
+            Frames.WriteWinGuid(mem, encoder
+                ? "f79eac7d-e545-4387-bdee-d647d7bde42a"
+                : "d6c02d4b-6833-45b4-971a-05a4b04bab91");
+            // MFT_REGISTER_TYPE_INFO (guidMajorType + guidSubtype = 32 bytes each)
+            Frames.WriteWinGuid(mem + 16, "73646976-0000-0010-8000-00aa00389b71"); // MFMediaType_Video
+            Frames.WriteWinGuid(mem + 32, Frames.SubtypeGuid(encoder ? 0 : codec));
+            Frames.WriteWinGuid(mem + 48, "73646976-0000-0010-8000-00aa00389b71");
+            Frames.WriteWinGuid(mem + 64, Frames.SubtypeGuid(encoder ? codec : 0));
+
+            uint flags = encoder
+                ? (Frames.MftEnumFlagHardware | Frames.MftEnumFlagAsyncMft | Frames.MftEnumFlagSortAndFilter)
+                : (Frames.MftEnumFlagHardware | Frames.MftEnumFlagSynchMft | Frames.MftEnumFlagAsyncMft | Frames.MftEnumFlagSortAndFilter);
+            int hr = ((MfEnumExFn)enumSym)(mem, flags, mem + 16, mem + 48, mem + 80, mem + 88);
+            nint listPtr = Marshal.ReadIntPtr(mem, 80);
+            int count = Marshal.ReadInt32(mem, 88);
+            if (hr < 0 || listPtr == 0 || count <= 0) {
+                if (listPtr != 0) { Frames.WinCoTaskMemFree(listPtr); }
+                return 0;
+            }
+            nint activated = 0;
+            try {
+                // IID_IMFTransform = bf94c121-5b05-4e6f-8000-ba598961414d
+                Frames.WriteWinGuid(mem, "bf94c121-5b05-4e6f-8000-ba598961414d");
+                for (int i = 0; i < count; i++) {
+                    nint item = Marshal.ReadIntPtr(listPtr, i * 8);
+                    if (item == 0) { continue; }
+                    if (activated == 0) {
+                        Marshal.WriteIntPtr(mem, 16, 0);
+                        nint actFn = Frames.VtblSlot(item, 33);
+                        if (actFn != 0 && ((ActivateObjFn)actFn)(item, mem, mem + 16) >= 0) {
+                            activated = Marshal.ReadIntPtr(mem, 16);
+                            if (activated != 0) {
+                                chosenActivate = item;
+                                continue;
+                            }
+                        }
+                    }
+                    Frames.SafeComRelease(ref item);
+                }
+            } finally {
+                Frames.WinCoTaskMemFree(listPtr);
+            }
+            return activated;
+        } finally {
+            NativeMemory.Free(mem);
+        }
+    }
+
+    private void ResetWindowsCodecs() {
+        Frames.SafeComRelease(ref mfEncEvents);
+        Frames.SafeComRelease(ref mfEncCodecApi);
+        Frames.ShutdownMfPair(ref mfEncoder, ref mfEncActivate);
+        mfEncAsync = false;
+        mfEncNeedInput = 0;
+        mfEncCodec = 0;
+        mfEncW = 0;
+        mfEncH = 0;
+        mfEncPtsHns = 0;
+
+        Frames.SafeComRelease(ref mfDecEvents);
+        Frames.ShutdownMfPair(ref mfDecoder, ref mfDecActivate);
+        mfDecAsync = false;
+        mfDecNeedInput = 0;
+        mfDecCodec = 0;
+        mfDecW = 0;
+        mfDecH = 0;
+    }
+
+    private static bool UnlockAsyncMft(nint mft, out nint eventGen) {
+        eventGen = 0;
+        nint attrFn = Frames.VtblSlot(mft, 8);
+        if (attrFn == 0) { return false; }
+        nint mem = NativeMemory.Alloc(32);
+        if (mem == 0) { return false; }
+        nint attrs = 0;
+        try {
+            NativeMemory.Fill(mem, 0, 32);
+            if (((MftGetAttrFn)attrFn)(mft, mem) < 0) { return false; }
+            attrs = Marshal.ReadIntPtr(mem, 0);
+            if (attrs == 0) { return false; }
+            // MF_TRANSFORM_ASYNC = f81a699a-649a-497d-8c73-29f8fed6ad7a
+            Frames.WriteWinGuid(mem + 8, "f81a699a-649a-497d-8c73-29f8fed6ad7a");
+            nint getU32 = Frames.VtblSlot(attrs, 7);
+            if (getU32 == 0 || ((AttrGetU32Fn)getU32)(attrs, mem + 8, mem + 24) < 0 || Marshal.ReadInt32(mem, 24) == 0) {
+                return false;
+            }
+            // MF_TRANSFORM_ASYNC_UNLOCK = e5666d6b-3422-4eb6-a421-da7db1f8e207
+            Frames.WriteWinGuid(mem + 8, "e5666d6b-3422-4eb6-a421-da7db1f8e207");
+            nint setU32 = Frames.VtblSlot(attrs, 21);
+            if (setU32 == 0 || ((AttrSetU32Fn)setU32)(attrs, mem + 8, 1U) < 0) { return false; }
+            eventGen = Frames.QueryComInterface(mft, "2cd0bd52-bcd5-4b89-b62c-eadc0c031e7d");
+            return eventGen != 0;
+        } finally {
+            Frames.SafeComRelease(ref attrs);
+            NativeMemory.Free(mem);
+        }
+    }
+
+    private static nint CreateMfVideoType(int codec, int w, int h, int fps, int bitrate) {
+        nint createSym = Interop.Symbol(Frames.mfPlatLib, "MFCreateMediaType");
+        if (createSym == 0) { return 0; }
+        nint mem = NativeMemory.Alloc(48);
+        if (mem == 0) { return 0; }
+        try {
+            NativeMemory.Fill(mem, 0, 48);
+            if (((MfCreateMediaTypeFn)createSym)(mem) < 0) { return 0; }
+            nint mt = Marshal.ReadIntPtr(mem, 0);
+            if (mt == 0) { return 0; }
+            AttrSetGuidFn setGuid = (AttrSetGuidFn)Frames.VtblSlot(mt, 24);
+            AttrSetU32Fn setU32 = (AttrSetU32Fn)Frames.VtblSlot(mt, 21);
+            AttrSetU64Fn setU64 = (AttrSetU64Fn)Frames.VtblSlot(mt, 22);
+
+            // MF_MT_MAJOR_TYPE = 48eba18e-f8c9-4687-bf11-0a74c9f96a8f -> MFMediaType_Video
+            Frames.WriteWinGuid(mem + 8, "48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
+            Frames.WriteWinGuid(mem + 24, "73646976-0000-0010-8000-00aa00389b71");
+            setGuid(mt, mem + 8, mem + 24);
+
+            // MF_MT_SUBTYPE = f7e34c9a-42e8-4714-b74b-cb29d72c35e5
+            Frames.WriteWinGuid(mem + 8, "f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
+            Frames.WriteWinGuid(mem + 24, Frames.SubtypeGuid(codec));
+            setGuid(mt, mem + 8, mem + 24);
+
+            // MF_MT_FRAME_SIZE = 1652c33d-d6b2-4012-b834-72030849a37d
+            Frames.WriteWinGuid(mem + 8, "1652c33d-d6b2-4012-b834-72030849a37d");
+            setU64(mt, mem + 8, ((ulong)w << 32) | (uint)h);
+
+            // MF_MT_FRAME_RATE = c459a2e8-3d2c-4e44-b132-fee5156c7bb0
+            Frames.WriteWinGuid(mem + 8, "c459a2e8-3d2c-4e44-b132-fee5156c7bb0");
+            setU64(mt, mem + 8, ((ulong)fps << 32) | 1UL);
+
+            // MF_MT_INTERLACE_MODE = e2724bb8-e676-4806-b4b2-a8d6efb44ccd (2 = Progressive)
+            Frames.WriteWinGuid(mem + 8, "e2724bb8-e676-4806-b4b2-a8d6efb44ccd");
+            setU32(mt, mem + 8, 2U);
+
+            if (codec > 0 && bitrate > 0) {
+                // MF_MT_AVG_BITRATE = 20332624-fb0d-4d9e-bd0d-cbf6786c102e
+                Frames.WriteWinGuid(mem + 8, "20332624-fb0d-4d9e-bd0d-cbf6786c102e");
+                setU32(mt, mem + 8, (uint)bitrate);
+            }
+            return mt;
+        } finally {
+            NativeMemory.Free(mem);
+        }
+    }
+
+    private static void SetCodecApiBool(nint codecApi, string guid, bool val) {
+        if (codecApi == 0) { return; }
+        nint mem = NativeMemory.Alloc(48);
+        if (mem == 0) { return; }
+        try {
+            NativeMemory.Fill(mem, 0, 48);
+            Frames.WriteWinGuid(mem, guid);
+            NativeMemory.At<ushort>(mem + (nint)16, 0L) = 11; // VT_BOOL
+            NativeMemory.At<short>(mem + (nint)24, 0L) = (short)(val ? -1 : 0);
+            nint setFn = Frames.VtblSlot(codecApi, 9);
+            if (setFn != 0) { ((CodecApiVarFn)setFn)(codecApi, mem, mem + 16); }
+        } finally {
+            NativeMemory.Free(mem);
+        }
+    }
+
+    private static bool SetCodecApiUInt32Verified(nint codecApi, string guid, uint val, bool verifyReadback) {
+        if (codecApi == 0) { return false; }
+        nint mem = NativeMemory.Alloc(64);
+        if (mem == 0) { return false; }
+        try {
+            NativeMemory.Fill(mem, 0, 64);
+            Frames.WriteWinGuid(mem, guid);
+            NativeMemory.At<ushort>(mem + (nint)16, 0L) = 19; // VT_UI4
+            Marshal.WriteInt32(mem, 24, (int)val);
+            nint setFn = Frames.VtblSlot(codecApi, 9);
+            if (setFn == 0 || ((CodecApiVarFn)setFn)(codecApi, mem, mem + 16) < 0) { return false; }
+            if (!verifyReadback) { return true; }
+            nint getFn = Frames.VtblSlot(codecApi, 8);
+            if (getFn == 0 || ((CodecApiVarFn)getFn)(codecApi, mem, mem + 40) < 0) { return false; }
+            return NativeMemory.At<ushort>(mem + (nint)40, 0L) == 19 && Marshal.ReadInt32(mem, 48) > 0;
+        } finally {
+            NativeMemory.Free(mem);
+        }
+    }
+
+    private bool EnsureMfEncoder(int codec, int w, int h, int mode) {
+        if (mfEncoder != 0 && mfEncCodec == codec && mfEncW == w && mfEncH == h) { return true; }
+        Frames.SafeComRelease(ref mfEncEvents);
+        Frames.SafeComRelease(ref mfEncCodecApi);
+        Frames.ShutdownMfPair(ref mfEncoder, ref mfEncActivate);
+        mfEncAsync = false;
+        mfEncNeedInput = 0;
+        if (!Frames.EnsureMfPlat()) { return false; }
+
+        mfEncoder = Frames.ActivateHardwareMft(true, codec, out mfEncActivate);
+        if (mfEncoder == 0) { return false; }
+
+        nint outType = 0;
+        nint inType = 0;
+        bool ready = false;
+        try {
+            mfEncAsync = Frames.UnlockAsyncMft(mfEncoder, out mfEncEvents);
+            mfEncCodecApi = Frames.QueryComInterface(mfEncoder, "901db4c7-31ce-41a2-85dc-8fa0bf41b8da");
+
+            int bps = mode == 3 ? 12000000 : (mode == 2 ? 6000000 : 2500000);
+            // CODECAPI_AVLowLatencyMode = 9c27891a-ed7a-40e1-88e8-b22727a024ee
+            Frames.SetCodecApiBool(mfEncCodecApi, "9c27891a-ed7a-40e1-88e8-b22727a024ee", true);
+            // CODECAPI_AVEncMPVDefaultBPictureCount = 8d390aac-dc5c-4200-b57f-814d04babab2 -> 0 B-frames
+            Frames.SetCodecApiUInt32Verified(mfEncCodecApi, "8d390aac-dc5c-4200-b57f-814d04babab2", 0U, false);
+            // CODECAPI_AVEncCommonBufferSize = e167b67a-32f8-4014-86ba-c188eb1f403f -> 300ms clamped & readback verified
+            uint bufBytes = (uint)Math.Clamp((bps / 8) * 300 / 1000, 4096, 131072);
+            Frames.SetCodecApiUInt32Verified(mfEncCodecApi, "e167b67a-32f8-4014-86ba-c188eb1f403f", bufBytes, true);
+
+            outType = Frames.CreateMfVideoType(codec, w, h, 60, bps);
+            inType = Frames.CreateMfVideoType(0, w, h, 60, 0);
+            if (outType == 0 || inType == 0) { return false; }
+
+            MftSetTypeFn setOut = (MftSetTypeFn)Frames.VtblSlot(mfEncoder, 16);
+            MftSetTypeFn setIn = (MftSetTypeFn)Frames.VtblSlot(mfEncoder, 15);
+            if (setOut(mfEncoder, 0U, outType, 0U) < 0 || setIn(mfEncoder, 0U, inType, 0U) < 0) {
+                return false;
+            }
+            MftMessageFn msg = (MftMessageFn)Frames.VtblSlot(mfEncoder, 23);
+            msg(mfEncoder, 0x10000000, 0); // MFT_MESSAGE_NOTIFY_BEGIN_STREAMING
+            msg(mfEncoder, 0x10000003, 0); // MFT_MESSAGE_NOTIFY_START_OF_STREAM
+            mfEncCodec = codec;
+            mfEncW = w;
+            mfEncH = h;
+            mfEncPtsHns = 0;
+            ready = true;
+            return true;
+        } finally {
+            Frames.SafeComRelease(ref inType);
+            Frames.SafeComRelease(ref outType);
+            if (!ready) {
+                Frames.SafeComRelease(ref mfEncEvents);
+                Frames.SafeComRelease(ref mfEncCodecApi);
+                Frames.ShutdownMfPair(ref mfEncoder, ref mfEncActivate);
+            }
+        }
+    }
+
+    private byte[]? EncodeWindowsHardware(ImageBuffer work, int codec, int mode, bool forceKey, out bool isKeyframe) {
+        isKeyframe = false;
+        if (!this.EnsureMfEncoder(codec, work.Width, work.Height, mode)) { return null; }
+        if (forceKey && mfEncCodecApi != 0) {
+            // CODECAPI_AVEncVideoForceKeyFrame = 398c1b98-8353-475a-9ef2-8f265d263cf5
+            Frames.SetCodecApiUInt32Verified(mfEncCodecApi, "398c1b98-8353-475a-9ef2-8f265d263cf5", 1U, false);
+        }
+
+        int nv12Size = work.Width * work.Height * 3 / 2;
+        nint sample = Frames.CreateMfMemorySample(nv12Size, out nint mediaBuf, out nint lockedPtr);
+        if (sample == 0) { return null; }
+        try {
+            bool ok = Frames.BgraToNv12(work, lockedPtr, work.Width, lockedPtr + (nint)(work.Width * work.Height), work.Width);
+            ((BufUnlockFn)Frames.VtblSlot(mediaBuf, 4))(mediaBuf);
+            ((BufSetLenFn)Frames.VtblSlot(mediaBuf, 6))(mediaBuf, (uint)nv12Size);
+            if (!ok) { return null; }
+
+            ((SampleSetTimeFn)Frames.VtblSlot(sample, 36))(sample, mfEncPtsHns);
+            ((SampleSetTimeFn)Frames.VtblSlot(sample, 38))(sample, 166666L);
+            mfEncPtsHns += 166666L;
+
+            if (mfEncAsync) {
+                Frames.DrainMfEvents(mfEncEvents, ref mfEncNeedInput, out bool _);
+                if (mfEncNeedInput <= 0 && !Frames.WaitMfEvent(mfEncEvents, 601, ref mfEncNeedInput)) {
+                    return null;
+                }
+                mfEncNeedInput--;
+            }
+
+            if (((MftInputFn)Frames.VtblSlot(mfEncoder, 24))(mfEncoder, 0U, sample, 0U) < 0) {
+                return null;
+            }
+        } finally {
+            Frames.SafeComRelease(ref mediaBuf);
+            Frames.SafeComRelease(ref sample);
+        }
+
+        if (mfEncAsync) {
+            int dummy = mfEncNeedInput;
+            if (!Frames.WaitMfEvent(mfEncEvents, 602, ref dummy)) {
+                mfEncNeedInput = dummy;
+                return null;
+            }
+            mfEncNeedInput = dummy;
+        }
+
+        byte[]? bitstream = Frames.PullMfOutputBytes(mfEncoder, 262144, out bool cleanPoint);
+        isKeyframe = cleanPoint || forceKey;
+        return bitstream;
+    }
+
+    private bool EnsureMfDecoder(int codec, int w, int h) {
+        if (mfDecoder != 0 && mfDecCodec == codec && mfDecW == w && mfDecH == h) { return true; }
+        Frames.SafeComRelease(ref mfDecEvents);
+        Frames.ShutdownMfPair(ref mfDecoder, ref mfDecActivate);
+        mfDecAsync = false;
+        mfDecNeedInput = 0;
+        if (!Frames.EnsureMfPlat()) { return false; }
+
+        mfDecoder = Frames.ActivateHardwareMft(false, codec, out mfDecActivate);
+        if (mfDecoder == 0) { return false; }
+
+        nint inType = 0;
+        nint outType = 0;
+        bool ready = false;
+        try {
+            mfDecAsync = Frames.UnlockAsyncMft(mfDecoder, out mfDecEvents);
+            nint decApi = Frames.QueryComInterface(mfDecoder, "901db4c7-31ce-41a2-85dc-8fa0bf41b8da");
+            if (decApi != 0) {
+                Frames.SetCodecApiBool(decApi, "9c27891a-ed7a-40e1-88e8-b22727a024ee", true);
+                Frames.SafeComRelease(ref decApi);
+            }
+
+            inType = Frames.CreateMfVideoType(codec, w, h, 60, 0);
+            if (inType == 0 || ((MftSetTypeFn)Frames.VtblSlot(mfDecoder, 15))(mfDecoder, 0U, inType, 0U) < 0) {
+                return false;
+            }
+            if (!Frames.SelectNv12DecoderOutput(mfDecoder, w, h)) { return false; }
+
+            MftMessageFn msg = (MftMessageFn)Frames.VtblSlot(mfDecoder, 23);
+            msg(mfDecoder, 0x10000000, 0);
+            msg(mfDecoder, 0x10000003, 0);
+            mfDecCodec = codec;
+            mfDecW = w;
+            mfDecH = h;
+            ready = true;
+            return true;
+        } finally {
+            Frames.SafeComRelease(ref outType);
+            Frames.SafeComRelease(ref inType);
+            if (!ready) {
+                Frames.SafeComRelease(ref mfDecEvents);
+                Frames.ShutdownMfPair(ref mfDecoder, ref mfDecActivate);
+            }
+        }
+    }
+
+    private static bool SelectNv12DecoderOutput(nint decoder, int w, int h) {
+        nint mem = NativeMemory.Alloc(40);
+        if (mem == 0) { return false; }
+        try {
+            MftAvailTypeFn avail = (MftAvailTypeFn)Frames.VtblSlot(decoder, 14);
+            MftSetTypeFn setOut = (MftSetTypeFn)Frames.VtblSlot(decoder, 16);
+            for (uint idx = 0U; idx < 16U; idx++) {
+                Marshal.WriteIntPtr(mem, 0, 0);
+                if (avail(decoder, 0U, idx, mem) < 0) { break; }
+                nint candidate = Marshal.ReadIntPtr(mem, 0);
+                if (candidate == 0) { continue; }
+                try {
+                    Frames.WriteWinGuid(mem + 8, "f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
+                    nint getGuid = Frames.VtblSlot(candidate, 10);
+                    if (getGuid != 0 && ((ComQiFn)getGuid)(candidate, mem + 8, mem + 24) >= 0) {
+                        // First 4 bytes of NV12 GUID = 'NV12' little-endian 0x3231564E
+                        if (Marshal.ReadInt32(mem, 24) == 0x3231564E && setOut(decoder, 0U, candidate, 0U) >= 0) {
+                            return true;
+                        }
+                    }
+                } finally {
+                    Frames.SafeComRelease(ref candidate);
+                }
+            }
+            nint explicitNv12 = Frames.CreateMfVideoType(0, w, h, 60, 0);
+            if (explicitNv12 == 0) { return false; }
+            try {
+                return setOut(decoder, 0U, explicitNv12, 0U) >= 0;
+            } finally {
+                Frames.SafeComRelease(ref explicitNv12);
+            }
+        } finally {
+            NativeMemory.Free(mem);
+        }
+    }
+
+    private ImageBuffer? DecodeWindowsHardware(byte[] packet, int offset, int length, int codec, int width, int height, bool isKeyframe) {
+        if (length <= 4 || !this.EnsureMfDecoder(codec, width, height)) { return null; }
+
+        nint sample = Frames.CreateMfMemorySample(length, out nint mediaBuf, out nint lockedPtr);
+        if (sample == 0) { return null; }
+        try {
+            NativeMemory.Copy(lockedPtr, (nint)packet + (nint)offset, length);
+            ((BufUnlockFn)Frames.VtblSlot(mediaBuf, 4))(mediaBuf);
+            ((BufSetLenFn)Frames.VtblSlot(mediaBuf, 6))(mediaBuf, (uint)length);
+
+            if (mfDecAsync) {
+                Frames.DrainMfEvents(mfDecEvents, ref mfDecNeedInput, out bool streamChanged);
+                if (streamChanged) { Frames.SelectNv12DecoderOutput(mfDecoder, width, height); }
+                if (mfDecNeedInput <= 0 && !Frames.WaitMfEvent(mfDecEvents, 601, ref mfDecNeedInput)) { return null; }
+                mfDecNeedInput--;
+            }
+
+            if (((MftInputFn)Frames.VtblSlot(mfDecoder, 24))(mfDecoder, 0U, sample, 0U) < 0) {
+                return null;
+            }
+        } finally {
+            Frames.SafeComRelease(ref mediaBuf);
+            Frames.SafeComRelease(ref sample);
+        }
+
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (mfDecAsync) {
+                int need = mfDecNeedInput;
+                bool hasOut = Frames.WaitMfEventOrChange(mfDecEvents, ref need, out bool changed);
+                mfDecNeedInput = need;
+                if (changed) {
+                    Frames.SelectNv12DecoderOutput(mfDecoder, width, height);
+                    continue;
+                }
+                if (!hasOut) { return null; }
+            }
+            int nv12Min = width * height * 3 / 2;
+            byte[]? rawNv12 = Frames.PullMfOutputStreamChangeAware(mfDecoder, nv12Min * 2, width, height);
+            if (rawNv12 != null && rawNv12!.Length >= nv12Min) {
+                int stride = width;
+                // Account for 16-row height alignment padding (e.g. 1088 vs 1080) emitted by GPU decoders.
+                int alignedH = (rawNv12!.Length * 2) / (3 * stride);
+                if (alignedH < height) { alignedH = height; }
+                nint basePtr = (nint)rawNv12!;
+                return Frames.Nv12ToBgra(basePtr, stride, basePtr + (nint)(stride * alignedH), stride, width, height);
+            }
+            break;
+        }
+        return null;
+    }
+
+    private static nint CreateMfMemorySample(int capacity, out nint outBuffer, out nint outPtr) {
+        outBuffer = 0;
+        outPtr = 0;
+        nint smpSym = Interop.Symbol(Frames.mfPlatLib, "MFCreateSample");
+        nint bufSym = Interop.Symbol(Frames.mfPlatLib, "MFCreateMemoryBuffer");
+        if (smpSym == 0 || bufSym == 0) { return 0; }
+        nint cell = NativeMemory.Alloc(32);
+        if (cell == 0) { return 0; }
+        try {
+            NativeMemory.Fill(cell, 0, 32);
+            if (((MfCreateSampleFn)smpSym)(cell) < 0 || ((MfCreateMemBufFn)bufSym)((uint)capacity, cell + 8) < 0) {
+                nint s0 = Marshal.ReadIntPtr(cell, 0);
+                nint b0 = Marshal.ReadIntPtr(cell, 8);
+                Frames.SafeComRelease(ref b0);
+                Frames.SafeComRelease(ref s0);
+                return 0;
+            }
+            nint smp = Marshal.ReadIntPtr(cell, 0);
+            nint buf = Marshal.ReadIntPtr(cell, 8);
+            if (((SampleBufFn)Frames.VtblSlot(smp, 42))(smp, buf) < 0
+                || ((BufLockFn)Frames.VtblSlot(buf, 3))(buf, cell + 16, cell + 24, cell + 28) < 0) {
+                Frames.SafeComRelease(ref buf);
+                Frames.SafeComRelease(ref smp);
+                return 0;
+            }
+            outBuffer = buf;
+            outPtr = Marshal.ReadIntPtr(cell, 16);
+            return smp;
+        } finally {
+            NativeMemory.Free(cell);
+        }
+    }
+
+    private static void DrainMfEvents(nint eventGen, ref int needInput, out bool streamChanged) {
+        streamChanged = false;
+        if (eventGen == 0) { return; }
+        nint cell = NativeMemory.Alloc(16);
+        if (cell == 0) { return; }
+        try {
+            EventGetFn getEv = (EventGetFn)Frames.VtblSlot(eventGen, 3);
+            for (int i = 0; i < 16; i++) {
+                Marshal.WriteIntPtr(cell, 0, 0);
+                // MF_EVENT_FLAG_NO_WAIT = 1
+                if (getEv(eventGen, 1U, cell) < 0) { break; }
+                nint ev = Marshal.ReadIntPtr(cell, 0);
+                if (ev == 0) { break; }
+                Marshal.WriteInt32(cell, 8, 0);
+                ((EventTypeFn)Frames.VtblSlot(ev, 33))(ev, cell + 8);
+                int met = Marshal.ReadInt32(cell, 8);
+                Frames.SafeComRelease(ref ev);
+                if (met == 601) { needInput++; }
+                else if (met == 604) { streamChanged = true; }
+            }
+        } finally {
+            NativeMemory.Free(cell);
+        }
+    }
+
+    private static bool WaitMfEvent(nint eventGen, int targetMet, ref int needInput) {
+        if (eventGen == 0) { return false; }
+        nint cell = NativeMemory.Alloc(16);
+        if (cell == 0) { return false; }
+        try {
+            EventGetFn getEv = (EventGetFn)Frames.VtblSlot(eventGen, 3);
+            for (int i = 0; i < 16; i++) {
+                Marshal.WriteIntPtr(cell, 0, 0);
+                if (getEv(eventGen, 0U, cell) < 0) { return false; }
+                nint ev = Marshal.ReadIntPtr(cell, 0);
+                if (ev == 0) { return false; }
+                Marshal.WriteInt32(cell, 8, 0);
+                ((EventTypeFn)Frames.VtblSlot(ev, 33))(ev, cell + 8);
+                int met = Marshal.ReadInt32(cell, 8);
+                Frames.SafeComRelease(ref ev);
+                if (met == targetMet) { return true; }
+                if (met == 601) { needInput++; }
+            }
+            return false;
+        } finally {
+            NativeMemory.Free(cell);
+        }
+    }
+
+    private static bool WaitMfEventOrChange(nint eventGen, ref int needInput, out bool changed) {
+        changed = false;
+        if (eventGen == 0) { return false; }
+        nint cell = NativeMemory.Alloc(16);
+        if (cell == 0) { return false; }
+        try {
+            EventGetFn getEv = (EventGetFn)Frames.VtblSlot(eventGen, 3);
+            for (int i = 0; i < 16; i++) {
+                Marshal.WriteIntPtr(cell, 0, 0);
+                if (getEv(eventGen, 1U, cell) < 0) {
+                    if (getEv(eventGen, 0U, cell) < 0) { return false; }
+                }
+                nint ev = Marshal.ReadIntPtr(cell, 0);
+                if (ev == 0) { return false; }
+                Marshal.WriteInt32(cell, 8, 0);
+                ((EventTypeFn)Frames.VtblSlot(ev, 33))(ev, cell + 8);
+                int met = Marshal.ReadInt32(cell, 8);
+                Frames.SafeComRelease(ref ev);
+                if (met == 604) { changed = true; return false; }
+                if (met == 602) { return true; }
+                if (met == 601) { needInput++; }
+            }
+            return false;
+        } finally {
+            NativeMemory.Free(cell);
+        }
+    }
+
+    private static byte[]? PullMfOutputStreamChangeAware(nint mft, int defaultAlloc, int w, int h) {
+        byte[]? res = Frames.PullMfOutputInternal(mft, defaultAlloc, out bool _, out int hr);
+        if (hr == Frames.MfStreamChange) {
+            if (Frames.SelectNv12DecoderOutput(mft, w, h)) {
+                res = Frames.PullMfOutputInternal(mft, defaultAlloc, out bool _, out hr);
+            }
+        }
+        return res;
+    }
+
+    private static byte[]? PullMfOutputBytes(nint mft, int defaultAlloc, out bool cleanPoint) {
+        return Frames.PullMfOutputInternal(mft, defaultAlloc, out cleanPoint, out int _);
+    }
+
+    private static byte[]? PullMfOutputInternal(nint mft, int defaultAlloc, out bool cleanPoint, out int outHr) {
+        cleanPoint = false;
+        outHr = -1;
+        nint scratch = NativeMemory.Alloc(96);
+        if (scratch == 0) { return null; }
+        nint allocSample = 0;
+        nint allocBuf = 0;
+        nint outSample = 0;
+        nint contigBuf = 0;
+        try {
+            NativeMemory.Fill(scratch, 0, 96);
+            ((MftGetOutInfoFn)Frames.VtblSlot(mft, 7))(mft, 0U, scratch);
+            int streamFlags = Marshal.ReadInt32(scratch, 0);
+            int cbSize = Marshal.ReadInt32(scratch, 4);
+            bool providesSamples = (streamFlags & 0x300) != 0;
+            if (!providesSamples) {
+                int cap = cbSize > 0 ? cbSize : defaultAlloc;
+                allocSample = Frames.CreateMfMemorySample(cap, out allocBuf, out nint _);
+                if (allocSample == 0) { return null; }
+                ((BufUnlockFn)Frames.VtblSlot(allocBuf, 4))(allocBuf);
+                Marshal.WriteIntPtr(scratch, 16 + 8, allocSample);
+            }
+
+            outHr = ((MftOutputFn)Frames.VtblSlot(mft, 25))(mft, 0U, 1U, scratch + 16, scratch + 48);
+            nint events = Marshal.ReadIntPtr(scratch, 16 + 24);
+            Frames.SafeComRelease(ref events);
+            outSample = Marshal.ReadIntPtr(scratch, 16 + 8);
+            if (providesSamples && outSample == allocSample) { outSample = 0; }
+
+            if (outHr < 0) {
+                if (providesSamples) { Frames.SafeComRelease(ref outSample); }
+                return null;
+            }
+            nint targetSample = providesSamples ? outSample : allocSample;
+            if (targetSample == 0) { return null; }
+
+            // Check MFSampleExtension_CleanPoint = 9cdf01d8-a0f0-43ba-b077-eaa06cbd728a
+            Frames.WriteWinGuid(scratch + 56, "9cdf01d8-a0f0-43ba-b077-eaa06cbd728a");
+            nint getU32 = Frames.VtblSlot(targetSample, 7);
+            if (getU32 != 0 && ((AttrGetU32Fn)getU32)(targetSample, scratch + 56, scratch + 72) >= 0) {
+                cleanPoint = Marshal.ReadInt32(scratch, 72) != 0;
+            }
+
+            if (((SampleBufFn)Frames.VtblSlot(targetSample, 41))(targetSample, scratch + 80) < 0) { return null; }
+            contigBuf = Marshal.ReadIntPtr(scratch, 80);
+            if (contigBuf == 0 || ((BufLockFn)Frames.VtblSlot(contigBuf, 3))(contigBuf, scratch + 56, scratch + 64, scratch + 68) < 0) {
+                return null;
+            }
+            try {
+                nint ptr = Marshal.ReadIntPtr(scratch, 56);
+                int curLen = Marshal.ReadInt32(scratch, 68);
+                if (ptr == 0 || curLen <= 0 || curLen > Frames.MaxV2Bytes * 8) { return null; }
+                byte[] copy = new byte[curLen];
+                NativeMemory.Copy((nint)copy, ptr, curLen);
+                return copy;
+            } finally {
+                ((BufUnlockFn)Frames.VtblSlot(contigBuf, 4))(contigBuf);
+            }
+        } finally {
+            Frames.SafeComRelease(ref contigBuf);
+            if (outSample != 0 && outSample != allocSample) { Frames.SafeComRelease(ref outSample); }
+            Frames.SafeComRelease(ref allocBuf);
+            Frames.SafeComRelease(ref allocSample);
+            NativeMemory.Free(scratch);
+        }
+    }
+}
+#endif

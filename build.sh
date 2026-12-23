@@ -25,7 +25,7 @@ client() {
     local verbose=()
     if [[ -n ${ZANDESK_DEPS_FILE:-} ]]; then deps=(--emit-deps "$ZANDESK_DEPS_FILE"); fi
     if [[ -n ${ZANDESK_VERBOSE:-} ]]; then verbose=(--verbose); fi
-    compile "${deps[@]}" "${verbose[@]}" client/AssistTools.zan client/DeskSession.zan client/DeskTabs.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan client/Frames*.zan client/Pairing.zan client/PeerLink.zan \
+    compile ${deps[@]+"${deps[@]}"} ${verbose[@]+"${verbose[@]}"} client/AssistTools.zan client/DeskSession.zan client/DeskTabs.zan client/FileTransfer.zan client/Device*.zan client/Desktop.zan client/DeskFileClipboard.zan client/Frames*.zan client/Pairing.zan client/PeerLink.zan \
         helper/MouseOutput.zan "${window_assets[@]}" --embed config/app.json=client-defaults.json "$@"
 }
 server() {

@@ -94,8 +94,16 @@ class ClientCompatibility {
         ClientCompatibility.Check(session.TakeImage() == null && !session.Key(13) && !session.SendClipboard("late"), "After close");
     }
     static void Main() {
+        try { ClientCompatibility.Run(); }
+        catch (Exception error) {
+            Console.WriteLine("FAIL compatibility test: " + error.Message);
+            Environment.Exit(1);
+        }
+    }
+
+    private static void Run() {
         DeskSession session = new DeskSession();
-        string role = Environment.GetEnvironmentVariable("ZANDESK_TEST_ROLE");
+        string role = Environment.GetEnvironmentVariable("ZANDESK_TEST_ROLE") ?? "";
         bool deny = File.Exists("deny");
         bool relay = File.Exists("relay");
         try {

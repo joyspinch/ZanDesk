@@ -7,7 +7,7 @@ using Zan.Json;
 class MouseOutput {
     public static int calls;
     public static bool Key(int key) { MouseOutput.calls++; return key == 13; }
-    public static bool TypeText(string text) { throw new Exception("Invalid text accepted"); }
+    public static bool TypeText(string? text) { throw new Exception("Invalid text accepted"); }
     public static bool Click(int x, int y, bool right) { return false; }
     public static bool DoubleClick(int x, int y) { return false; }
     public static bool Move(int x, int y) { return false; }
@@ -134,7 +134,7 @@ class LinkTest {
             LinkTest.Check(a.authenticated && !a.proofFailed, "Guest SRP proof");
             a.Send(PeerLink.View, 0, 0, 0);
             LinkTest.Check(LinkTest.Next(b)[0] == PeerLink.View, "Host reply");
-            byte[] data = RandomNumberGenerator.GetBytes(2457);
+            byte[] data = RandomNumberGenerator.GetBytes(2457) ?? new byte[2457];
             FrameReader reader = new FrameReader();
             a.Slice(data, 1, 1100);
             a.Slice(data, 1, 1100);

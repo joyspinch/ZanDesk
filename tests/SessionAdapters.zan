@@ -4,9 +4,34 @@ using Zan.Drawing;
 
 // Compile without the platform adapters. This test never captures a desktop
 // or sends an input event to the OS.
-public class Frames {
+public class Frames : IDisposable {
+    public const int MaxBytes = 200000;
+    public const int MaxV2Bytes = 524288;
+    public const int CodecLegacy = 0;
+    public const int CodecDirtyStrip = 1;
+    public const int CodecH264 = 2;
+    public const int CodecHevc = 3;
+    public const int MaskDirtyStrip = 1;
+    public const int MaskH264 = 2;
+    public const int MaskHevc = 4;
+
     public static int captures;
     public static bool Supported() { return true; }
+    public static int LocalCodecMask(bool sender) { return 0; }
+    public static int NegotiateCodec(int hostSendMask, int viewerRecvMask) {
+        int common = hostSendMask & viewerRecvMask;
+        if ((common & Frames.MaskHevc) != 0) { return Frames.CodecHevc; }
+        if ((common & Frames.MaskH264) != 0) { return Frames.CodecH264; }
+        if ((common & Frames.MaskDirtyStrip) != 0) { return Frames.CodecDirtyStrip; }
+        return Frames.CodecLegacy;
+    }
+    public static string CodecName(int codec) {
+        if (codec == Frames.CodecHevc) { return "HEVC"; }
+        if (codec == Frames.CodecH264) { return "H.264"; }
+        if (codec == Frames.CodecDirtyStrip) { return "增量"; }
+        return "JPEG";
+    }
+    public void Dispose() {}
 #if ZANDESK_BASELINE
     public static byte[] Capture() {
 #else
@@ -19,8 +44,19 @@ public class Frames {
         }
         return new byte[2300];
     }
-    public static ImageBuffer Decode(byte[] bytes) {
-        if (bytes.Length != 2300) { return null; }
+#if !ZANDESK_BASELINE
+    public byte[]? CaptureStream(int mode, int codec, int frameId, int ackedFrameId, bool forceKey, out bool unchanged) {
+        unchanged = false;
+        return this.Capture(mode);
+    }
+    public ImageBuffer? DecodeStream(byte[]? bytes, int frameId, out bool requestPli) {
+        requestPli = false;
+        if (bytes == null) { return null; }
+        return Frames.Decode(bytes!);
+    }
+#endif
+    public static ImageBuffer? Decode(byte[]? bytes) {
+        if (bytes == null || bytes!.Length != 2300) { return null; }
         return new ImageBuffer(16, 9);
     }
 }
@@ -37,7 +73,7 @@ public class MouseOutput {
     public static bool Scroll(int x, int y, int steps) { return MouseOutput.Record(steps > 0 ? "U" : "S", x == 10 && y == 20 && (steps == 5 || steps == -1)); }
     public static bool Drag(int x, int y, int a, int b) { return MouseOutput.Record("G", x == 12 && y == 34 && a == 56 && b == 78); }
     public static bool Key(int key) { return MouseOutput.Record(key == 13 ? "E" : "C", key == 13 || key == 323); }
-    public static bool TypeText(string text) { return MouseOutput.Record("T", text == "售后 A🙂"); }
+    public static bool TypeText(string? text) { return MouseOutput.Record("T", text == "售后 A🙂"); }
     public static bool Click(int x, int y, bool right) {
         if (x == 510 && y == 9900 && right) { File.WriteAllText("clicked", "right"); }
         else { File.WriteAllText("unexpected", "denied"); }

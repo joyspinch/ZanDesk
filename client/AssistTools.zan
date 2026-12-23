@@ -5,7 +5,7 @@ using System.Text;
 class ToolRequest {
     public int id;
     public int op;
-    public byte[] data;
+    public byte[] data = new byte[0];
     public int offset;
     public int attempts;
     public long retryAt;

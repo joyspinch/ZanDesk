@@ -37,37 +37,39 @@ public class CodecBenchmark {
         long bytes = 0;
         long elapsed = 0;
         int overBudget = 0;
-        Frames encoder = new Frames();
-        using (ImageBuffer input = new ImageBuffer(1920, 1080)) {
-            CodecBenchmark.Office(input, 0);
-            for (int i = 0; i <= samples; i++) {
-                if (scroll) { CodecBenchmark.Office(input, i); }
-                int x = 268 + i * 24;
-                if (i > 0) { input.FillRect(x - 24, 64, 20, 20, 0xFFF6F8FB); }
-                input.FillRect(x, 64, 20, 20, 0xFF103050);
-                long start = Stopwatch.GetMicroseconds();
-                byte[]? data = encoder.Compress(input, 3);
-                long mid = Stopwatch.GetMicroseconds();
-                if (data == null || data.Length > 200000 || encoder.Encodes != i + 1) {
-                    Console.WriteLine("FAIL changed frame encode or stale cache"); Environment.Exit(1); return;
-                }
-                ImageBuffer? result = Frames.Decode(data);
-                long end = Stopwatch.GetMicroseconds();
-                if (result == null) { Console.WriteLine("FAIL changed frame decode"); Environment.Exit(1); return; }
-                using (result) {
-                    if (result.Width != 1920 || result.Height != 1080 ||
-                        (result.GetPixel(x + 10, 74) & 255) > 128 ||
-                        (i > 0 && (result.GetPixel(x - 14, 74) & 255) < 200)) {
-                        Console.WriteLine("FAIL resolution or moving marker"); Environment.Exit(1); return;
+        using (Frames encoder = new Frames()) {
+            using (ImageBuffer input = new ImageBuffer(1920, 1080)) {
+                CodecBenchmark.Office(input, 0);
+                for (int i = 0; i <= samples; i++) {
+                    if (scroll) { CodecBenchmark.Office(input, i); }
+                    int x = 268 + i * 24;
+                    if (i > 0) { input.FillRect(x - 24, 64, 20, 20, 0xFFF6F8FB); }
+                    input.FillRect(x, 64, 20, 20, 0xFF103050);
+                    long start = Stopwatch.GetMicroseconds();
+                    byte[]? data = encoder.Compress(input, 3);
+                    long mid = Stopwatch.GetMicroseconds();
+                    if (data == null || data!.Length > 200000 || encoder.Encodes != i + 1) {
+                        Console.WriteLine("FAIL changed frame encode or stale cache"); Environment.Exit(1); return;
                     }
+                    byte[] jpg = data!;
+                    ImageBuffer? result = Frames.Decode(jpg);
+                    long end = Stopwatch.GetMicroseconds();
+                    if (result == null) { Console.WriteLine("FAIL changed frame decode"); Environment.Exit(1); return; }
+                    using (result!) {
+                        if (result!.Width != 1920 || result!.Height != 1080 ||
+                            (result!.GetPixel(x + 10, 74) & 255) > 128 ||
+                            (i > 0 && (result!.GetPixel(x - 14, 74) & 255) < 200)) {
+                            Console.WriteLine("FAIL resolution or moving marker"); Environment.Exit(1); return;
+                        }
+                    }
+                    if (i == 0) { continue; }
+                    encode[i - 1] = mid - start;
+                    decode[i - 1] = end - mid;
+                    combined[i - 1] = end - start;
+                    elapsed += end - start;
+                    bytes += jpg.Length;
+                    if ((end - start) * 30 > 1000000) { overBudget++; }
                 }
-                if (i == 0) { continue; }
-                encode[i - 1] = mid - start;
-                decode[i - 1] = end - mid;
-                combined[i - 1] = end - start;
-                elapsed += end - start;
-                bytes += data.Length;
-                if ((end - start) * 30 > 1000000) { overBudget++; }
             }
         }
         string scene = scroll ? "row-scroll" : "local-marker";
@@ -76,6 +78,74 @@ public class CodecBenchmark {
             " decodeP95Us=" + Convert.ToString(CodecBenchmark.P95(decode)) +
             " serialP95Us=" + Convert.ToString(CodecBenchmark.P95(combined)) +
             " serialTotalUs=" + Convert.ToString(elapsed) + " serialOver30FpsBudget=" + Convert.ToString(overBudget) +
+            " meanBytes=" + Convert.ToString(bytes / samples));
+    }
+
+    // Production v2 stream pipeline benchmark (Frames.CompressStream + Frames.DecodeStream).
+    private static void StreamDirtyMotion(bool dualBand) {
+        int samples = 60;
+        long[] encode = new long[samples];
+        long[] decode = new long[samples];
+        long[] combined = new long[samples];
+        long bytes = 0;
+        long elapsed = 0;
+        int over144Budget = 0;
+        using (Frames host = new Frames()) {
+            using (Frames viewer = new Frames()) {
+                using (ImageBuffer input = new ImageBuffer(1920, 1080)) {
+                    CodecBenchmark.Office(input, 0);
+                    int acked = 0;
+                    for (int i = 0; i <= samples; i++) {
+                        int frameId = i + 1;
+                        int x = 268 + i * 24;
+                        if (i > 0) { input.FillRect(x - 24, 64, 20, 20, 0xFFF6F8FB); }
+                        input.FillRect(x, 64, 20, 20, 0xFF103050);
+                        int bx = 1760 - i * 20;
+                        if (dualBand) {
+                            if (i > 0) { input.FillRect(bx + 20, 1030, 24, 18, 0xFFF6F8FB); }
+                            input.FillRect(bx, 1030, 24, 18, 0xFF1D4ED8);
+                        }
+                        bool unchanged = false;
+                        long start = Stopwatch.GetMicroseconds();
+                        byte[]? pkt = host.CompressStream(input, 3, Frames.CodecDirtyStrip, frameId, acked, i == 0, out unchanged);
+                        long mid = Stopwatch.GetMicroseconds();
+                        if (pkt == null || unchanged) {
+                            Console.WriteLine("FAIL v2 stream encode"); Environment.Exit(1); return;
+                        }
+                        bool wantPli = false;
+                        ImageBuffer? view = viewer.DecodeStream(pkt, frameId, out wantPli);
+                        long end = Stopwatch.GetMicroseconds();
+                        if (view == null || wantPli) {
+                            Console.WriteLine("FAIL v2 stream decode"); Environment.Exit(1); return;
+                        }
+                        using (view!) {
+                            if (view!.Width != 1920 || view!.Height != 1080 ||
+                                (view!.GetPixel(x + 10, 74) & 255) > 128 ||
+                                (i > 0 && (view!.GetPixel(x - 14, 74) & 255) < 200)) {
+                                Console.WriteLine("FAIL v2 marker verification"); Environment.Exit(1); return;
+                            }
+                            if (dualBand && ((view!.GetPixel(bx + 10, 1038) >> 16) & 255) > 80) {
+                                Console.WriteLine("FAIL v2 second band verification"); Environment.Exit(1); return;
+                            }
+                        }
+                        acked = frameId;
+                        if (i == 0) { continue; }
+                        encode[i - 1] = mid - start;
+                        decode[i - 1] = end - mid;
+                        combined[i - 1] = end - start;
+                        elapsed += end - start;
+                        bytes += pkt!.Length;
+                        if ((end - start) * 144 > 1000000) { over144Budget++; }
+                    }
+                }
+            }
+        }
+        string scene = dualBand ? "v2-dirty-dualband" : "v2-dirty-marker";
+        Console.WriteLine("scene=" + scene + " output=1920x1080 frames=" + Convert.ToString(samples) +
+            " encodeP95Us=" + Convert.ToString(CodecBenchmark.P95(encode)) +
+            " decodeP95Us=" + Convert.ToString(CodecBenchmark.P95(decode)) +
+            " serialP95Us=" + Convert.ToString(CodecBenchmark.P95(combined)) +
+            " serialTotalUs=" + Convert.ToString(elapsed) + " serialOver144FpsBudget=" + Convert.ToString(over144Budget) +
             " meanBytes=" + Convert.ToString(bytes / samples));
     }
 
@@ -102,15 +172,16 @@ public class CodecBenchmark {
         using (ImageBuffer strip = input.Crop(0, y, input.Width, height)) {
             byte[]? data = Frames.Encode(strip, 3);
             if (data == null) { return -1; }
+            byte[] jpg = data!;
             if (drop) { return 0; }
-            ImageBuffer? decoded = Frames.Decode(data);
+            ImageBuffer? decoded = Frames.Decode(jpg);
             if (decoded == null) { return -1; }
-            using (decoded) {
-                if (decoded.Width != strip.Width || decoded.Height != strip.Height) { return -1; }
-                display.Blit(decoded, 0, y, false);
+            using (decoded!) {
+                if (decoded!.Width != strip.Width || decoded!.Height != strip.Height) { return -1; }
+                display.Blit(decoded!, 0, y, false);
                 confirmed.Blit(strip, 0, y, false);
             }
-            return data.Length;
+            return jpg.Length;
         }
     }
 
@@ -170,13 +241,14 @@ public class CodecBenchmark {
                 long start = Stopwatch.GetMilliseconds();
                 byte[]? data = Frames.Encode(input, mode);
                 if (data == null) { Console.WriteLine("FAIL encode"); Environment.Exit(1); return; }
+                byte[] jpg = data!;
                 long mid = Stopwatch.GetMilliseconds();
-                ImageBuffer? result = Frames.Decode(data);
+                ImageBuffer? result = Frames.Decode(jpg);
                 if (result == null) { Console.WriteLine("FAIL decode"); Environment.Exit(1); return; }
                 long end = Stopwatch.GetMilliseconds();
-                width = result.Width; height = result.Height;
-                result.Dispose();
-                if (i > 0) { encoding += mid - start; decoding += end - mid; bytes += data.Length; }
+                width = result!.Width; height = result!.Height;
+                result!.Dispose();
+                if (i > 0) { encoding += mid - start; decoding += end - mid; bytes += jpg.Length; }
             }
             Console.WriteLine("mode=" + Convert.ToString(mode) + " output=" + Convert.ToString(width) + "x" + Convert.ToString(height) +
                 " frames=" + Convert.ToString(samples) + " totalEncodeMs=" + Convert.ToString(encoding) + " totalDecodeMs=" + Convert.ToString(decoding) +
@@ -189,16 +261,19 @@ public class CodecBenchmark {
         if (CodecBenchmark.P95(ranks) != 57) { Environment.Exit(1); }
         using (ImageBuffer still = new ImageBuffer(1920, 1080)) {
             still.Clear(0xFF103050);
-            Frames encoder = new Frames();
-            encoder.Compress(still, 3);
-            long start = Stopwatch.GetMilliseconds();
-            for (int i = 0; i < 120; i++) { encoder.Compress(still, 3); }
-            if (encoder.Encodes != 1) { Environment.Exit(1); }
-            Console.WriteLine("static1080p cache hits=120 totalMs=" + Convert.ToString(Stopwatch.GetMilliseconds() - start));
+            using (Frames encoder = new Frames()) {
+                encoder.Compress(still, 3);
+                long start = Stopwatch.GetMilliseconds();
+                for (int i = 0; i < 120; i++) { encoder.Compress(still, 3); }
+                if (encoder.Encodes != 1) { Environment.Exit(1); }
+                Console.WriteLine("static1080p cache hits=120 totalMs=" + Convert.ToString(Stopwatch.GetMilliseconds() - start));
+            }
         }
         for (int mode = 0; mode <= 3; mode++) { CodecBenchmark.Measure(mode); }
         CodecBenchmark.Motion(false);
         CodecBenchmark.Motion(true);
         CodecBenchmark.StripTrial();
+        CodecBenchmark.StreamDirtyMotion(false);
+        CodecBenchmark.StreamDirtyMotion(true);
     }
 }

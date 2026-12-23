@@ -1,6 +1,24 @@
 #if WINDOWS
 using System;
 using Zan.Drawing;
+using Zan.Drawing.Imaging;
+
+internal delegate int D3d11CreateDeviceFn(nint adapter, int driverType, nint software, uint flags,
+    nint featureLevels, uint levels, uint sdkVersion, nint outDevice, nint outLevel, nint outContext);
+internal delegate int ComQiFn(nint self, nint riid, nint ppv);
+internal delegate uint ComRelFn(nint self);
+internal delegate int DxgiGetParentFn(nint self, nint riid, nint ppParent);
+internal delegate int DxgiEnumOutputsFn(nint self, uint index, nint ppOutput);
+internal delegate int DxgiGetDescFn(nint self, nint pDesc);
+internal delegate int DxgiDuplicateFn(nint self, nint device, nint ppDupl);
+internal delegate int DuplAcquireFn(nint self, uint timeoutMs, nint pInfo, nint ppResource);
+internal delegate int DuplRectsFn(nint self, uint bufSize, nint pBuf, nint pRequired);
+internal delegate int DuplReleaseFn(nint self);
+internal delegate int D3dCreateTex2DFn(nint self, nint pDesc, nint pInitial, nint ppTex);
+internal delegate int D3dMapFn(nint self, nint resource, uint sub, int mapType, uint flags, nint pMapped);
+internal delegate void D3dUnmapFn(nint self, nint resource, uint sub);
+internal delegate void D3dCopyRegionFn(nint self, nint dst, uint dstSub, uint dstX, uint dstY, uint dstZ, nint src, uint srcSub, nint pBox);
+internal delegate void D3dCopyResFn(nint self, nint dst, nint src);
 
 public partial class Frames {
     [DllImport("user32", EntryPoint = "GetSystemMetrics")]
@@ -40,53 +58,426 @@ public partial class Frames {
     [DllImport("gdi32", EntryPoint = "GdiFlush")]
     private static extern int GdiFlush();
 
-    private static int PrimaryWidth() { return Frames.GetSystemMetrics(0); } // SM_CXSCREEN
-    private static int PrimaryHeight() { return Frames.GetSystemMetrics(1); } // SM_CYSCREEN
+    private const int DxgiWaitTimeout = unchecked((int)0x887A0027);
 
-    private static ImageBuffer? CapturePrimary(int maxWidth, int maxHeight) {
+    private static nint winD3d11Lib;
+    private static bool winD3d11Checked;
+
+    // Persistent DXGI output duplication state.
+    private nint d3dDevice;
+    private nint d3dContext;
+    private nint dxgiDupl;
+    private nint stagingTex;
+    private int stagingW;
+    private int stagingH;
+    private bool stagingReady;
+    private long dxgiRetryAfterMs;
+    private nint dirtyMetaBuf;
+    private int dirtyMetaCap;
+
+    // Persistent GDI DIB state for zero-allocation fallback.
+    private nint gdiMemDc;
+    private nint gdiBitmap;
+    private nint gdiPrevObj;
+    private nint gdiBits;
+    private int gdiW;
+    private int gdiH;
+
+    private static int PrimaryWidth() { return Frames.GetSystemMetrics(0); }
+    private static int PrimaryHeight() { return Frames.GetSystemMetrics(1); }
+
+    internal static nint VtblSlot(nint iface, int index) {
+        if (iface == 0) { return 0; }
+        nint vtbl = Marshal.ReadIntPtr(iface, 0);
+        return vtbl == 0 ? 0 : Marshal.ReadIntPtr(vtbl, index * 8);
+    }
+
+    internal static void SafeComRelease(ref nint iface) {
+        if (iface != 0) {
+            nint fn = Frames.VtblSlot(iface, 2);
+            nint ptr = iface;
+            iface = 0;
+            if (fn != 0) { ((ComRelFn)fn)(ptr); }
+        }
+    }
+
+    internal static nint QueryComInterface(nint iface, string guidText) {
+        if (iface == 0) { return 0; }
+        nint fn = Frames.VtblSlot(iface, 0);
+        if (fn == 0) { return 0; }
+        nint mem = NativeMemory.Alloc(24);
+        if (mem == 0) { return 0; }
+        try {
+            NativeMemory.Fill(mem, 0, 24);
+            Frames.WriteWinGuid(mem, guidText);
+            int hr = ((ComQiFn)fn)(iface, mem, mem + 16);
+            return hr >= 0 ? Marshal.ReadIntPtr(mem, 16) : 0;
+        } finally {
+            NativeMemory.Free(mem);
+        }
+    }
+
+    internal static void WriteWinGuid(nint dst, string text) {
+        Marshal.WriteInt32(dst, 0, Frames.ParseHex(text, 0, 8));
+        NativeMemory.At<short>(dst + (nint)4, 0L) = (short)Frames.ParseHex(text, 9, 4);
+        NativeMemory.At<short>(dst + (nint)6, 0L) = (short)Frames.ParseHex(text, 14, 4);
+        NativeMemory.At<byte>(dst + (nint)8, 0L) = (byte)Frames.ParseHex(text, 19, 2);
+        NativeMemory.At<byte>(dst + (nint)9, 0L) = (byte)Frames.ParseHex(text, 21, 2);
+        for (int i = 0; i < 6; i++) {
+            NativeMemory.At<byte>(dst + (nint)(10 + i), 0L) = (byte)Frames.ParseHex(text, 24 + i * 2, 2);
+        }
+    }
+
+    private static int ParseHex(string s, int off, int len) {
+        int v = 0;
+        for (int i = 0; i < len; i++) {
+            int c = s[off + i] & 255;
+            int d = (c >= 48 && c <= 57) ? (c - 48) : ((c >= 97 && c <= 102) ? (c - 87) : ((c >= 65 && c <= 70) ? (c - 55) : 0));
+            v = (v << 4) | d;
+        }
+        return v;
+    }
+
+    private void ReleaseDxgi() {
+        stagingReady = false;
+        stagingW = 0;
+        stagingH = 0;
+        Frames.SafeComRelease(ref stagingTex);
+        Frames.SafeComRelease(ref dxgiDupl);
+        Frames.SafeComRelease(ref d3dContext);
+        Frames.SafeComRelease(ref d3dDevice);
+        if (dirtyMetaBuf != 0) {
+            NativeMemory.Free(dirtyMetaBuf);
+            dirtyMetaBuf = 0;
+            dirtyMetaCap = 0;
+        }
+    }
+
+    private void ReleaseGdi() {
+        if (gdiPrevObj != 0 && gdiPrevObj != (nint)(-1) && gdiMemDc != 0) {
+            Frames.SelectObject(gdiMemDc, gdiPrevObj);
+        }
+        gdiPrevObj = 0;
+        if (gdiMemDc != 0) { Frames.DeleteDC(gdiMemDc); gdiMemDc = 0; }
+        if (gdiBitmap != 0) { Frames.DeleteObject(gdiBitmap); gdiBitmap = 0; }
+        gdiBits = 0;
+        gdiW = 0;
+        gdiH = 0;
+    }
+
+    private void ReleaseWindows() {
+        this.ResetWindowsCodecs();
+        this.ReleaseDxgi();
+        this.ReleaseGdi();
+    }
+
+    private static bool EnsureD3d11Library() {
+        if (!Frames.winD3d11Checked) {
+            Frames.winD3d11Lib = Interop.Load("d3d11.dll");
+            Frames.winD3d11Checked = true;
+        }
+        return Frames.winD3d11Lib != 0;
+    }
+
+    private ImageBuffer? CaptureWindowsImage(int maxWidth, int maxHeight, bool allowStaticSkip, out bool staticHit) {
+        staticHit = false;
+        long now = Stopwatch.GetMilliseconds();
+        if (now >= dxgiRetryAfterMs) {
+            ImageBuffer? dxgiImg = this.TryCaptureDxgi(maxWidth, maxHeight, allowStaticSkip, out staticHit);
+            if (staticHit || dxgiImg != null) { return dxgiImg; }
+        }
+        return this.CapturePersistentGdi(maxWidth, maxHeight);
+    }
+
+    private bool EnsureDxgiDuplication(int expectedW, int expectedH) {
+        if (dxgiDupl != 0 && d3dDevice != 0 && d3dContext != 0) { return true; }
+        this.ReleaseDxgi();
+        if (!Frames.EnsureD3d11Library()) {
+            dxgiRetryAfterMs = Stopwatch.GetMilliseconds() + 5000L;
+            return false;
+        }
+        nint createSym = Interop.Symbol(Frames.winD3d11Lib, "D3D11CreateDevice");
+        if (createSym == 0) {
+            dxgiRetryAfterMs = Stopwatch.GetMilliseconds() + 5000L;
+            return false;
+        }
+
+        nint scratch = NativeMemory.Alloc(128);
+        if (scratch == 0) { return false; }
+        nint dxgiDev = 0;
+        nint adapter = 0;
+        nint output = 0;
+        nint output1 = 0;
+        try {
+            NativeMemory.Fill(scratch, 0, 128);
+            // Feature levels 11.1, 11.0; D3D_DRIVER_TYPE_HARDWARE = 1, BGRA_SUPPORT = 0x20, SDK = 7
+            Marshal.WriteInt32(scratch, 0, 0xB100);
+            Marshal.WriteInt32(scratch, 4, 0xB000);
+            int hr = ((D3d11CreateDeviceFn)createSym)(0, 1, 0, 0x20U, scratch, 2U, 7U, scratch + 16, scratch + 24, scratch + 32);
+            if (hr < 0) { return false; }
+            d3dDevice = Marshal.ReadIntPtr(scratch, 16);
+            d3dContext = Marshal.ReadIntPtr(scratch, 32);
+            if (d3dDevice == 0 || d3dContext == 0) { return false; }
+
+            dxgiDev = Frames.QueryComInterface(d3dDevice, "54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+            if (dxgiDev == 0) { return false; }
+            Frames.WriteWinGuid(scratch, "2411e7e1-12ac-4ccf-bd14-9798e8534dc0");
+            nint getParent = Frames.VtblSlot(dxgiDev, 6);
+            if (getParent == 0 || ((DxgiGetParentFn)getParent)(dxgiDev, scratch, scratch + 16) < 0) { return false; }
+            adapter = Marshal.ReadIntPtr(scratch, 16);
+            if (adapter == 0) { return false; }
+
+            nint enumOut = Frames.VtblSlot(adapter, 7);
+            if (enumOut == 0 || ((DxgiEnumOutputsFn)enumOut)(adapter, 0U, scratch + 24) < 0) { return false; }
+            output = Marshal.ReadIntPtr(scratch, 24);
+            if (output == 0) { return false; }
+
+            // Verify identity rotation and matching primary dimensions so input coordinates align.
+            nint getDesc = Frames.VtblSlot(output, 7);
+            if (getDesc == 0 || ((DxgiGetDescFn)getDesc)(output, scratch + 32) < 0) { return false; }
+            int left = Marshal.ReadInt32(scratch, 32 + 64);
+            int top = Marshal.ReadInt32(scratch, 32 + 68);
+            int right = Marshal.ReadInt32(scratch, 32 + 72);
+            int bottom = Marshal.ReadInt32(scratch, 32 + 76);
+            int rotation = Marshal.ReadInt32(scratch, 32 + 84);
+            if (left != 0 || top != 0 || (right - left) != expectedW || (bottom - top) != expectedH || rotation != 1) {
+                return false;
+            }
+
+            output1 = Frames.QueryComInterface(output, "00cddea8-939b-4b83-a340-a685226666cc");
+            if (output1 == 0) { return false; }
+            nint dupFn = Frames.VtblSlot(output1, 22);
+            if (dupFn == 0 || ((DxgiDuplicateFn)dupFn)(output1, d3dDevice, scratch + 16) < 0) { return false; }
+            dxgiDupl = Marshal.ReadIntPtr(scratch, 16);
+            return dxgiDupl != 0;
+        } finally {
+            Frames.SafeComRelease(ref output1);
+            Frames.SafeComRelease(ref output);
+            Frames.SafeComRelease(ref adapter);
+            Frames.SafeComRelease(ref dxgiDev);
+            NativeMemory.Free(scratch);
+            if (dxgiDupl == 0) {
+                this.ReleaseDxgi();
+                dxgiRetryAfterMs = Stopwatch.GetMilliseconds() + 1000L;
+            }
+        }
+    }
+
+    private bool EnsureStagingTexture(int w, int h) {
+        if (stagingTex != 0 && stagingW == w && stagingH == h) { return true; }
+        Frames.SafeComRelease(ref stagingTex);
+        stagingReady = false;
+        nint desc = NativeMemory.Alloc(56);
+        if (desc == 0) { return false; }
+        try {
+            NativeMemory.Fill(desc, 0, 56);
+            Marshal.WriteInt32(desc, 0, w);
+            Marshal.WriteInt32(desc, 4, h);
+            Marshal.WriteInt32(desc, 8, 1);
+            Marshal.WriteInt32(desc, 12, 1);
+            Marshal.WriteInt32(desc, 16, 87);      // DXGI_FORMAT_B8G8R8A8_UNORM
+            Marshal.WriteInt32(desc, 20, 1);       // SampleDesc.Count = 1
+            Marshal.WriteInt32(desc, 28, 3);       // D3D11_USAGE_STAGING
+            Marshal.WriteInt32(desc, 36, 0x20000); // D3D11_CPU_ACCESS_READ
+            nint fn = Frames.VtblSlot(d3dDevice, 5);
+            if (fn == 0 || ((D3dCreateTex2DFn)fn)(d3dDevice, desc, 0, desc + 48) < 0) { return false; }
+            stagingTex = Marshal.ReadIntPtr(desc, 48);
+            if (stagingTex == 0) { return false; }
+            stagingW = w;
+            stagingH = h;
+            return true;
+        } finally {
+            NativeMemory.Free(desc);
+        }
+    }
+
+    private ImageBuffer? TryCaptureDxgi(int maxWidth, int maxHeight, bool allowStaticSkip, out bool staticHit) {
+        staticHit = false;
+        int srcW = Frames.PrimaryWidth();
+        int srcH = Frames.PrimaryHeight();
+        if (srcW <= 0 || srcH <= 0 || !this.EnsureDxgiDuplication(srcW, srcH) || !this.EnsureStagingTexture(srcW, srcH)) {
+            return null;
+        }
+
+        nint scratch = NativeMemory.Alloc(96);
+        if (scratch == 0) { return null; }
+        nint desktopRes = 0;
+        nint desktopTex = 0;
+        bool frameAcquired = false;
+        try {
+            NativeMemory.Fill(scratch, 0, 96);
+            uint waitMs = stagingReady ? 0U : 16U;
+            DuplAcquireFn acquire = (DuplAcquireFn)Frames.VtblSlot(dxgiDupl, 8);
+            int hr = acquire(dxgiDupl, waitMs, scratch, scratch + 48);
+            if (hr == Frames.DxgiWaitTimeout) {
+                if (!stagingReady) { return null; }
+                if (allowStaticSkip) {
+                    staticHit = true;
+                    return null;
+                }
+                return this.ReadStagingToImage(srcW, srcH, maxWidth, maxHeight, scratch + 64);
+            }
+            if (hr < 0) {
+                this.ReleaseDxgi();
+                dxgiRetryAfterMs = Stopwatch.GetMilliseconds() + 500L;
+                return null;
+            }
+            frameAcquired = true;
+            desktopRes = Marshal.ReadIntPtr(scratch, 48);
+            int accumFrames = Marshal.ReadInt32(scratch, 16);
+            int totalMeta = Marshal.ReadInt32(scratch, 40);
+            if (accumFrames == 0 && stagingReady) {
+                if (allowStaticSkip) {
+                    staticHit = true;
+                    return null;
+                }
+                return this.ReadStagingToImage(srcW, srcH, maxWidth, maxHeight, scratch + 64);
+            }
+
+            desktopTex = Frames.QueryComInterface(desktopRes, "6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+            if (desktopTex == 0) { return null; }
+            this.CopyDxgiDirtyRegions(desktopTex, srcW, srcH, totalMeta, scratch + 56);
+            stagingReady = true;
+            return this.ReadStagingToImage(srcW, srcH, maxWidth, maxHeight, scratch + 64);
+        } finally {
+            Frames.SafeComRelease(ref desktopTex);
+            Frames.SafeComRelease(ref desktopRes);
+            if (frameAcquired && dxgiDupl != 0) {
+                nint relFn = Frames.VtblSlot(dxgiDupl, 14);
+                if (relFn != 0) { ((DuplReleaseFn)relFn)(dxgiDupl); }
+            }
+            NativeMemory.Free(scratch);
+        }
+    }
+
+    private void CopyDxgiDirtyRegions(nint srcTex, int w, int h, int metaBytes, nint boxScratch) {
+        bool copiedPartial = false;
+        if (stagingReady && metaBytes > 0 && metaBytes <= 65536) {
+            if (dirtyMetaBuf == 0 || dirtyMetaCap < metaBytes) {
+                if (dirtyMetaBuf != 0) { NativeMemory.Free(dirtyMetaBuf); }
+                dirtyMetaCap = Math.Max(metaBytes, 1024);
+                dirtyMetaBuf = NativeMemory.Alloc(dirtyMetaCap);
+            }
+            if (dirtyMetaBuf != 0) {
+                Marshal.WriteInt32(boxScratch, 0, 0);
+                DuplRectsFn moveFn = (DuplRectsFn)Frames.VtblSlot(dxgiDupl, 10);
+                int mhr = moveFn(dxgiDupl, (uint)dirtyMetaCap, dirtyMetaBuf, boxScratch);
+                int moveUsed = Marshal.ReadInt32(boxScratch, 0);
+                if ((mhr >= 0 || moveUsed == 0) && moveUsed == 0) {
+                    DuplRectsFn dirtyFn = (DuplRectsFn)Frames.VtblSlot(dxgiDupl, 9);
+                    if (dirtyFn(dxgiDupl, (uint)dirtyMetaCap, dirtyMetaBuf, boxScratch) >= 0) {
+                        int dirtyBytes = Marshal.ReadInt32(boxScratch, 0);
+                        int rectCount = dirtyBytes / 16;
+                        if (rectCount > 0 && rectCount <= 64) {
+                            D3dCopyRegionFn copyReg = (D3dCopyRegionFn)Frames.VtblSlot(d3dContext, 46);
+                            for (int i = 0; i < rectCount; i++) {
+                                int rx0 = Math.Clamp(Marshal.ReadInt32(dirtyMetaBuf, i * 16), 0, w);
+                                int ry0 = Math.Clamp(Marshal.ReadInt32(dirtyMetaBuf, i * 16 + 4), 0, h);
+                                int rx1 = Math.Clamp(Marshal.ReadInt32(dirtyMetaBuf, i * 16 + 8), 0, w);
+                                int ry1 = Math.Clamp(Marshal.ReadInt32(dirtyMetaBuf, i * 16 + 12), 0, h);
+                                if (rx1 > rx0 && ry1 > ry0) {
+                                    Marshal.WriteInt32(boxScratch, 0, rx0);
+                                    Marshal.WriteInt32(boxScratch, 4, ry0);
+                                    Marshal.WriteInt32(boxScratch, 8, 0);
+                                    Marshal.WriteInt32(boxScratch, 12, rx1);
+                                    Marshal.WriteInt32(boxScratch, 16, ry1);
+                                    Marshal.WriteInt32(boxScratch, 20, 1);
+                                    copyReg(d3dContext, stagingTex, 0U, (uint)rx0, (uint)ry0, 0U, srcTex, 0U, boxScratch);
+                                }
+                            }
+                            copiedPartial = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!copiedPartial) {
+            D3dCopyResFn copyAll = (D3dCopyResFn)Frames.VtblSlot(d3dContext, 47);
+            copyAll(d3dContext, stagingTex, srcTex);
+        }
+    }
+
+    private ImageBuffer? ReadStagingToImage(int srcW, int srcH, int maxWidth, int maxHeight, nint mappedScratch) {
+        int outW = 0;
+        int outH = 0;
+        Frames.Fit(srcW, srcH, maxWidth, maxHeight, out outW, out outH);
+        D3dMapFn mapFn = (D3dMapFn)Frames.VtblSlot(d3dContext, 14);
+        D3dUnmapFn unmapFn = (D3dUnmapFn)Frames.VtblSlot(d3dContext, 15);
+        NativeMemory.Fill(mappedScratch, 0, 16);
+        if (mapFn(d3dContext, stagingTex, 0U, 1, 0U, mappedScratch) < 0) { return null; }
+        try {
+            nint pData = Marshal.ReadIntPtr(mappedScratch, 0);
+            int rowPitch = Marshal.ReadInt32(mappedScratch, 8);
+            if (pData == 0 || rowPitch < srcW * 4) { return null; }
+            if (srcW == outW && srcH == outH) {
+                ImageBuffer exact = new ImageBuffer(outW, outH);
+                if (exact.IsEmpty) { return null; }
+                NativeMemory.Copy2D(exact.Pixels, exact.Stride, pData, rowPitch, outW * 4, outH);
+                return exact;
+            }
+            using (ImageBuffer full = new ImageBuffer(srcW, srcH)) {
+                if (full.IsEmpty) { return null; }
+                NativeMemory.Copy2D(full.Pixels, full.Stride, pData, rowPitch, srcW * 4, srcH);
+                ImageBuffer scaled = new ImageBuffer(outW, outH);
+                if (scaled.IsEmpty) { return null; }
+                const int AreaFilter = 2;
+                if (!ImageCodec.ResizeArgb(full.Pixels, srcW, srcH, scaled.Pixels, outW, outH, AreaFilter)) {
+                    scaled.Dispose();
+                    return null;
+                }
+                return scaled;
+            }
+        } finally {
+            unmapFn(d3dContext, stagingTex, 0U);
+        }
+    }
+
+    private ImageBuffer? CapturePersistentGdi(int maxWidth, int maxHeight) {
         int sourceWidth = Frames.PrimaryWidth();
         int sourceHeight = Frames.PrimaryHeight();
-        if (sourceWidth <= 0 || sourceHeight <= 0) return null;
+        if (sourceWidth <= 0 || sourceHeight <= 0) { return null; }
         int width = 0;
         int height = 0;
         Frames.Fit(sourceWidth, sourceHeight, maxWidth, maxHeight, out width, out height);
 
         nint screen = Frames.GetDC(0);
-        if (screen == 0) return null;
-        nint dc = 0;
-        nint bitmap = 0;
-        nint previous = 0;
+        if (screen == 0) { return null; }
         try {
-            dc = Frames.CreateCompatibleDC(screen);
-            if (dc == 0) return null;
+            if (gdiMemDc == 0 || gdiBitmap == 0 || gdiBits == 0 || gdiW != width || gdiH != height) {
+                this.ReleaseGdi();
+                gdiMemDc = Frames.CreateCompatibleDC(screen);
+                if (gdiMemDc == 0) { return null; }
+                int[] info = new int[10];
+                info[0] = 40;
+                info[1] = width;
+                info[2] = -height;
+                info[3] = (32 << 16) | 1;
+                nint bits = 0;
+                gdiBitmap = Frames.CreateDIBSection(gdiMemDc, (nint)info, 0, ref bits, 0, 0);
+                if (gdiBitmap == 0 || bits == 0) { this.ReleaseGdi(); return null; }
+                gdiPrevObj = Frames.SelectObject(gdiMemDc, gdiBitmap);
+                if (gdiPrevObj == 0 || gdiPrevObj == (nint)(-1)) { this.ReleaseGdi(); return null; }
+                const int Halftone = 4;
+                if (Frames.SetStretchBltMode(gdiMemDc, Halftone) == 0 || Frames.SetBrushOrgEx(gdiMemDc, 0, 0, 0) == 0) {
+                    this.ReleaseGdi();
+                    return null;
+                }
+                gdiBits = bits;
+                gdiW = width;
+                gdiH = height;
+            }
 
-            // A top-down 32-bit BI_RGB DIB provides packed BGRX in ImageBuffer row order.
-            int[] info = new int[10];
-            info[0] = 40;
-            info[1] = width;
-            info[2] = -height;
-            info[3] = (32 << 16) | 1; // biBitCount and biPlanes
-            nint bits = 0;
-            bitmap = Frames.CreateDIBSection(dc, (nint)info, 0, ref bits, 0, 0);
-            if (bitmap == 0 || bits == 0) return null;
-            previous = Frames.SelectObject(dc, bitmap);
-            if (previous == 0 || previous == (nint)-1) return null;
-
-            const int Halftone = 4;
             const int SrcCopyWithLayeredWindows = 0x40CC0020;
-            if (Frames.SetStretchBltMode(dc, Halftone) == 0 || Frames.SetBrushOrgEx(dc, 0, 0, 0) == 0) return null;
-            if (Frames.StretchBlt(dc, 0, 0, width, height, screen, 0, 0, sourceWidth, sourceHeight, SrcCopyWithLayeredWindows) == 0
-                || Frames.GdiFlush() == 0) return null;
-
+            if (Frames.StretchBlt(gdiMemDc, 0, 0, width, height, screen, 0, 0, sourceWidth, sourceHeight, SrcCopyWithLayeredWindows) == 0
+                || Frames.GdiFlush() == 0) {
+                this.ReleaseGdi();
+                return null;
+            }
             ImageBuffer image = new ImageBuffer(width, height);
-            if (image.IsEmpty) return null;
-            // The JPEG encoder reads RGB and ignores GDI's undefined high byte.
-            NativeMemory.Copy(image.Pixels, bits, width * height * 4);
+            if (image.IsEmpty) { return null; }
+            NativeMemory.Copy(image.Pixels, gdiBits, width * height * 4);
             return image;
         } finally {
-            if (previous != 0 && previous != (nint)-1) Frames.SelectObject(dc, previous);
-            if (dc != 0) Frames.DeleteDC(dc);
-            if (bitmap != 0) Frames.DeleteObject(bitmap);
             Frames.ReleaseDC(0, screen);
         }
     }

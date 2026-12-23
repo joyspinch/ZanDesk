@@ -94,11 +94,12 @@ public class MouseOutput {
         #endif
     }
 
-    public static bool TypeText(string text) {
+    public static bool TypeText(string? text) {
         #if WINDOWS || MACOS || (LINUX && !ANDROID && !OHOS)
-        if (text == null || text.Length == 0 || text.Length > MouseOutput.MaxTextBytes) { return false; }
-        int[] points = new int[text.Length];
-        int count = MouseOutput.DecodeText(text, points);
+        if (text == null || text!.Length == 0 || text!.Length > MouseOutput.MaxTextBytes) { return false; }
+        string content = text!;
+        int[] points = new int[content.Length];
+        int count = MouseOutput.DecodeText(content, points);
         if (count == 0) { return false; }
         #if WINDOWS
         return MouseOutput.TypeWindows(points, count);
@@ -453,11 +454,11 @@ public class MouseOutput {
     private int height;
 
     private bool Open() {
-        string name = Environment.GetEnvironmentVariable("DISPLAY");
-        string wayland = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
+        string? name = Environment.GetEnvironmentVariable("DISPLAY");
+        string? wayland = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
         if (sizeof(nint) != 8 || !MouseOutput.LocalDisplay(name)
             || Environment.GetEnvironmentVariable("XDG_SESSION_TYPE") == "wayland"
-            || (wayland != null && wayland.Length != 0)) { return false; }
+            || (wayland != null && wayland!.Length != 0)) { return false; }
         this.x11 = Interop.Load("libX11.so.6");
         this.xtst = Interop.Load("libXtst.so.6");
         this.xrandr = Interop.Load("libXrandr.so.2");
@@ -475,7 +476,7 @@ public class MouseOutput {
         if (open == 0 || defaultScreen == 0 || defaultRoot == 0 || queryTest == 0 || queryRandr == 0
             || getMonitors == 0 || freeMonitors == 0 || this.xClose == 0
             || this.fakeMotion == 0 || this.fakeButton == 0) { return false; }
-        this.display = NativeMemory.InvokeWithCC<nint>("c", open, name);
+        this.display = NativeMemory.InvokeWithCC<nint>("c", open, name!);
         if (this.display == 0) { return false; }
         byte[] version = new byte[16];
         nint p = (nint)version;
@@ -488,12 +489,13 @@ public class MouseOutput {
         return this.FindMonitor(root, getMonitors, freeMonitors);
     }
 
-    private static bool LocalDisplay(string name) {
-        if (name == null || name.Length < 2 || name[0] != ':') { return false; }
+    private static bool LocalDisplay(string? name) {
+        if (name == null || name!.Length < 2 || name![0] != ':') { return false; }
+        string s = name!;
         bool dot = false;
-        for (int i = 1; i < name.Length; i = i + 1) {
-            int ch = name[i];
-            if (ch == '.' && !dot && i > 1 && i + 1 < name.Length) { dot = true; }
+        for (int i = 1; i < s.Length; i = i + 1) {
+            int ch = s[i];
+            if (ch == '.' && !dot && i > 1 && i + 1 < s.Length) { dot = true; }
             else if (ch < '0' || ch > '9') { return false; }
         }
         return true;

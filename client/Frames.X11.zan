@@ -7,6 +7,130 @@ public partial class Frames {
     [DllImport("crt", EntryPoint = "free")]
     private static extern void FreeX11Reply(nint reply);
 
+    private nint xcbLib;
+    private nint randrLib;
+    private nint xcbConn;
+    private nint xcbDisconnectFn;
+    private nint xcbErrorFn;
+    private nint xcbGetImageFn;
+    private nint xcbImageReplyFn;
+    private uint xcbRoot;
+    private uint xcbVisual;
+    private int xcbMonX;
+    private int xcbMonY;
+    private int xcbMonW;
+    private int xcbMonH;
+    private int xcbMonRefreshTicks;
+
+    private void ReleaseX11() {
+        if (xcbConn != 0 && xcbDisconnectFn != 0) {
+            NativeMemory.InvokeVoidWithCC("c", xcbDisconnectFn, xcbConn);
+        }
+        xcbConn = 0;
+        xcbDisconnectFn = 0;
+        xcbErrorFn = 0;
+        xcbGetImageFn = 0;
+        xcbImageReplyFn = 0;
+        xcbRoot = 0;
+        xcbVisual = 0;
+        xcbMonW = 0;
+        xcbMonH = 0;
+        xcbMonRefreshTicks = 0;
+        if (randrLib != 0) { Interop.Unload(randrLib); randrLib = 0; }
+        if (xcbLib != 0) { Interop.Unload(xcbLib); xcbLib = 0; }
+    }
+
+    private ImageBuffer? CaptureX11Image(int maxWidth, int maxHeight) {
+        if (!this.EnsureX11Session()) { return null; }
+        if (xcbMonW <= 0 || xcbMonH <= 0 || xcbMonRefreshTicks >= 60) {
+            if (!Frames.ReadX11Monitor(randrLib, xcbConn, xcbRoot, out xcbMonX, out xcbMonY, out xcbMonW, out xcbMonH)) {
+                this.ReleaseX11();
+                return null;
+            }
+            xcbMonRefreshTicks = 0;
+        }
+        xcbMonRefreshTicks++;
+        const int ZPixmap = 2;
+        uint cookie = NativeMemory.InvokeWithCC<uint>("c", xcbGetImageFn, xcbConn, ZPixmap, xcbRoot,
+            xcbMonX, xcbMonY, xcbMonW, xcbMonH, 0x00FFFFFFU);
+        nint reply = NativeMemory.InvokeWithCC<nint>("c", xcbImageReplyFn, xcbConn, cookie, (nint)0);
+        if (reply == 0) {
+            // Monitor hot-plug or resize race: re-query geometry once before failing.
+            xcbMonRefreshTicks = 60;
+            if (!Frames.ReadX11Monitor(randrLib, xcbConn, xcbRoot, out xcbMonX, out xcbMonY, out xcbMonW, out xcbMonH)) {
+                this.ReleaseX11();
+                return null;
+            }
+            xcbMonRefreshTicks = 0;
+            cookie = NativeMemory.InvokeWithCC<uint>("c", xcbGetImageFn, xcbConn, ZPixmap, xcbRoot,
+                xcbMonX, xcbMonY, xcbMonW, xcbMonH, 0x00FFFFFFU);
+            reply = NativeMemory.InvokeWithCC<nint>("c", xcbImageReplyFn, xcbConn, cookie, (nint)0);
+            if (reply == 0) { this.ReleaseX11(); return null; }
+        }
+        try {
+            if (Frames.X11Byte(reply, 1) != 24 || Frames.X11UInt(reply, 8) != xcbVisual
+                || Frames.X11UInt(reply, 4) != (uint)(xcbMonW * xcbMonH)) {
+                this.ReleaseX11();
+                return null;
+            }
+            return Frames.ResizeX11Image(reply + (nint)32, xcbMonW, xcbMonH, maxWidth, maxHeight);
+        } finally {
+            Frames.FreeX11Reply(reply);
+        }
+    }
+
+    private bool EnsureX11Session() {
+        if (xcbConn != 0 && xcbErrorFn != 0) {
+            if (NativeMemory.InvokeWithCC<int>("c", xcbErrorFn, xcbConn) == 0) { return true; }
+            this.ReleaseX11();
+        }
+        string display = Environment.GetEnvironmentVariable("DISPLAY");
+        if (display == null || !display.StartsWith(":")) return false;
+        string wayland = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
+        if ((wayland != null && wayland.Length > 0) || Environment.GetEnvironmentVariable("XDG_SESSION_TYPE") == "wayland") return false;
+
+        try {
+            xcbLib = Interop.Load("libxcb.so.1");
+            if (xcbLib == 0) { this.ReleaseX11(); return false; }
+            randrLib = Interop.Load("libxcb-randr.so.0");
+            if (randrLib == 0) { this.ReleaseX11(); return false; }
+            nint connect = Interop.Symbol(xcbLib, "xcb_connect");
+            xcbDisconnectFn = Interop.Symbol(xcbLib, "xcb_disconnect");
+            xcbErrorFn = Interop.Symbol(xcbLib, "xcb_connection_has_error");
+            nint getSetup = Interop.Symbol(xcbLib, "xcb_get_setup");
+            xcbGetImageFn = Interop.Symbol(xcbLib, "xcb_get_image");
+            xcbImageReplyFn = Interop.Symbol(xcbLib, "xcb_get_image_reply");
+            if (connect == 0 || xcbDisconnectFn == 0 || xcbErrorFn == 0 || getSetup == 0
+                || xcbGetImageFn == 0 || xcbImageReplyFn == 0) {
+                this.ReleaseX11();
+                return false;
+            }
+            int[] screen = new int[1];
+            nint displayName = Marshal.StringToHGlobalUtf8(display);
+            if (displayName == 0) { this.ReleaseX11(); return false; }
+            try {
+                xcbConn = NativeMemory.InvokeWithCC<nint>("c", connect, displayName, (nint)screen);
+            } finally {
+                Marshal.FreeHGlobal(displayName);
+            }
+            if (xcbConn == 0 || NativeMemory.InvokeWithCC<int>("c", xcbErrorFn, xcbConn) != 0) {
+                this.ReleaseX11();
+                return false;
+            }
+            nint setup = NativeMemory.InvokeWithCC<nint>("c", getSetup, xcbConn);
+            if (!Frames.ReadX11Screen(setup, screen[0], out xcbRoot, out xcbVisual)
+                || !Frames.ReadX11Monitor(randrLib, xcbConn, xcbRoot, out xcbMonX, out xcbMonY, out xcbMonW, out xcbMonH)) {
+                this.ReleaseX11();
+                return false;
+            }
+            xcbMonRefreshTicks = 0;
+            return true;
+        } catch (Exception) {
+            this.ReleaseX11();
+            return false;
+        }
+    }
+
     private static bool TryX11(bool capture, int maxWidth, int maxHeight, out ImageBuffer? image) {
         image = null;
         string display = Environment.GetEnvironmentVariable("DISPLAY");
@@ -65,7 +189,7 @@ public partial class Frames {
             } finally {
                 Frames.FreeX11Reply(reply);
             }
-        } catch (Exception error) {
+        } catch (Exception) {
             return false;
         } finally {
             if (connection != 0) NativeMemory.InvokeVoidWithCC("c", disconnect, connection);
@@ -193,7 +317,7 @@ public partial class Frames {
         try {
             const int AreaFilter = 2;
             if (ImageCodec.ResizeArgb(pixels, sourceWidth, sourceHeight, image.Pixels, width, height, AreaFilter)) return image;
-        } catch (Exception error) {
+        } catch (Exception) {
             image.Dispose();
             throw;
         }

@@ -14,8 +14,8 @@ public class Pairing {
     BigInt generator;
     BigInt multiplier;
     BigInt exponent;
-    BigInt verifier;
-    byte[] identity;
+    BigInt? verifier;
+    byte[] identity = new byte[0];
     byte[] local;
     public byte[] offer;
 
@@ -94,9 +94,11 @@ public class Pairing {
         if (host) {
             byte[] salt = persistent ? Convert.FromHexString(saved.Substring(0, 32)) : Pairing.RandomBytes(16);
             Array.Copy(salt, 0, offer, 4 + Pairing.Width, 16);
-            if (persistent) { verifier = Pairing.Integer(Convert.FromHexString(saved.Substring(32))); }
-            else { verifier = BigInt.ModPow(generator, Pairing.Integer(Pairing.HashPair(salt, identity)), modulus); }
-            value = BigInt.Mod(BigInt.Add(value, BigInt.Mul(multiplier, verifier)), modulus);
+            BigInt hostVerifier = persistent
+                ? Pairing.Integer(Convert.FromHexString(saved.Substring(32)))
+                : BigInt.ModPow(generator, Pairing.Integer(Pairing.HashPair(salt, identity)), modulus);
+            verifier = hostVerifier;
+            value = BigInt.Mod(BigInt.Add(value, BigInt.Mul(multiplier, hostVerifier)), modulus);
         }
         local = value.ToBytesBE(Pairing.Width);
         Array.Copy(local, 0, offer, 4, Pairing.Width);
@@ -114,7 +116,8 @@ public class Pairing {
         if (u.IsZero()) { return null; }
         BigInt? shared = null;
         if (host) {
-            BigInt factor = BigInt.ModPow(verifier, u, modulus);
+            if (verifier == null) { return null; }
+            BigInt factor = BigInt.ModPow(verifier!, u, modulus);
             shared = BigInt.ModPow(BigInt.Mul(other, factor), exponent, modulus);
         } else {
             byte[] salt = new byte[16];

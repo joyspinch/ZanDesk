@@ -772,7 +772,7 @@ public partial class DeskDesktop : AppLoopParticipant {
     }
 
     private void ToggleControl() {
-        if (session.State() != DeskDesktop.Connected || !session.Host() || !session.CanControl()) { return; }
+        if (session.State() != DeskDesktop.Connected || !session.Host()) { return; }
         notice = "";
         session.ToggleControl();
         this.Refresh();
@@ -994,11 +994,11 @@ public partial class DeskDesktop : AppLoopParticipant {
         FileDialogOptions options = new FileDialogOptions();
         options.Owner = window!.WindowHandle();
         if (accept) {
-            options.Title = "接收可信文件 · 请另存为新文件";
-            options.DefaultName = "ZanDesk-" + session.FileName();
+            options.Title = "选择保存位置 · 同路径未完成文件将自动断点续传";
+            options.DefaultName = session.FileName();
             FileDialog.SaveFile(options, this.FileChosen);
         } else {
-            options.Title = "选择要发送的文件 · 最大 64 MiB";
+            options.Title = "选择要发送的文件 · 支持大文件与断点续传";
             FileDialog.OpenFile(options, this.FileChosen);
         }
 #endif
@@ -1014,7 +1014,7 @@ public partial class DeskDesktop : AppLoopParticipant {
 #endif
     private void SendFile() {
         if (filePath == "" || session.FileBusy()) { return; }
-        fileHint = session.SendFile(fileSession, filePath) ? "" : "请选择可读取的单个本地文件，大小 1 字节到 64 MiB。";
+        fileHint = session.SendFile(fileSession, filePath) ? "" : "请选择可读取的单个本地文件。";
         filePath = "";
     }
     private void CancelFile() {
@@ -1022,9 +1022,9 @@ public partial class DeskDesktop : AppLoopParticipant {
         session.CancelFile();
     }
     private void RefreshFiles(bool visible, bool control) {
-        if (!visible || control || fileSession != session.FileSession() || session.FileBusy()) { filePath = ""; fileHint = ""; }
+        if (!visible || fileSession != session.FileSession() || session.FileBusy()) { filePath = ""; fileHint = ""; }
         bool enabled = visible && session.FileSession() > 0;
-        this.SetShown(document!.Find("file-tools"), enabled || (visible && control && !DeskDesktop.MobileDevice()));
+        this.SetShown(document!.Find("file-tools"), enabled);
         if (!visible) { return; }
         bool picking = enabled && filePath == "" && !session.FileBusy();
         this.SetShown(document!.Find("file-paste"), picking);
@@ -1033,8 +1033,7 @@ public partial class DeskDesktop : AppLoopParticipant {
         this.SetShown(document!.Find("file-accept"), enabled && session.FileOffer() > 0);
         this.SetShown(document!.Find("file-cancel"), enabled && !picking);
         string info = filePath != "" ? "即将发送 · " + filePath : (fileHint != "" ? fileHint : session.FileStatus());
-        if (control) { info = "传文件前请先撤销键鼠权限。"; }
-        DeskDesktop.SetLabel((Label)document!.Find("file-info"), info == "" ? "单个文件 · 最大 64 MiB，接收方确认后传输。" : info);
+        DeskDesktop.SetLabel((Label)document!.Find("file-info"), info == "" ? "单个文件 · 支持大文件与断点续传，接收方确认后传输。" : info);
     }
 
     private void SendClipboard() {
@@ -1339,8 +1338,13 @@ public partial class DeskDesktop : AppLoopParticipant {
         DeskDesktop.SetText(pause, session.Paused() ? "恢复共享" : "暂停共享");
         Button quality = (Button)document!.Find("display-quality");
         this.SetShown(quality, !host && ready && session.QualityReady());
-        if (!host && toolsOpen && ready) { DeskDesktop.SetText(quality, "切换画质 · " + session.Quality()); }
-        this.SetShown(toggleControl, !suspended && host && session.CanControl() && !session.FileBusy());
+        if (!host && ready && session.QualityReady()) { DeskDesktop.SetText(quality, session.Quality()); }
+#if MACOS
+        bool showControlBtn = !suspended && host;
+#else
+        bool showControlBtn = !suspended && host && session.CanControl();
+#endif
+        this.SetShown(toggleControl, showControlBtn);
         this.SetShown(immersiveToggle, connected && !host);
         DeskDesktop.SetText(immersiveToggle, immersive ? "退出沉浸" : "沉浸");
         this.SetSelected(immersiveToggle, immersive);
@@ -1358,8 +1362,10 @@ public partial class DeskDesktop : AppLoopParticipant {
         DeskDesktop.SetText(clipboardTab, clipboardLabel);
         DeskDesktop.SetText(keyboardTab, panel == "keyboard" ? "关闭键盘" : "键盘");
         DeskDesktop.SetText(clickMode, rightMode ? "切换为单击" : "切换为右击");
-        DeskDesktop.SetText(toggleControl, ready ? (control ? "撤销键鼠权限" : "授权键鼠操作")
-            : (control ? "撤销鼠标权限" : "授权鼠标操作"));
+        string controlBtnText = !session.CanControl()
+            ? "重新检测辅助功能"
+            : (ready ? (control ? "撤销键鼠权限" : "授权键鼠操作") : (control ? "撤销鼠标权限" : "授权鼠标操作"));
+        DeskDesktop.SetText(toggleControl, controlBtnText);
         DeskDesktop.SetText(dragToggle, dragArmed ? "结束拖动" : "开始拖动");
         this.SetSelected(pointerTab, panel == "pointer");
         this.SetSelected(keyboardTab, panel == "keyboard");
@@ -1369,12 +1375,10 @@ public partial class DeskDesktop : AppLoopParticipant {
         this.SetSelected(dragToggle, dragArmed);
         DeskDesktop.SetLabel(viewerHint, (tabs.Local(lanMode) ? "局域网 · " : (session.Relayed() ? "加密中继 · " : "")) + (host ? "正在共享屏幕" : (!control ? "仅观看 · 键鼠未授权"
             : (legacy ? (rightMode ? "鼠标已授权 · 右击" : "鼠标已授权 · 单击") : (trackpad ? "触控板" : "直接点按")))));
-        DeskDesktop.SetLabel(hostPermissionNote, control
-            ? (ready ? "对方已获键鼠操作权限。" : "对方已获鼠标单击和右击权限。")
-            : "对方目前只能观看屏幕。");
-        if (host && control) {
-            DeskDesktop.SetLabel(hostPermissionNote, "操作授权剩余 " + Convert.ToString(session.SecondsLeft(true)) + " 秒");
-        }
+        string permNote = control
+            ? (ready ? "对方已获键鼠操作权限，可随时撤销。" : "对方已获鼠标操作权限，可随时撤销。")
+            : (session.CanControl() ? "对方目前只能观看屏幕。" : "未获辅助功能权限，对方仅可观看。在系统设置授权后点击右侧按钮即可生效。");
+        DeskDesktop.SetLabel(hostPermissionNote, permNote);
         if (host && session.EmergencyKey()) {
             DeskDesktop.SetLabel(viewerHint, "正在共享 · Ctrl+Alt+F11 紧急结束");
         }
@@ -1459,19 +1463,23 @@ public partial class DeskDesktop : AppLoopParticipant {
         if (idle) {
             this.SetFeedback(setupNotice, notice != "" ? notice : (message != initialStatus ? message : ""));
         } else if (!connected) {
+            bool hostCanCtrl = session.CanControl();
+            DeskDesktop.SetText(approve, hostCanCtrl ? "同意并允许控制" : "同意仅观看");
             string heading = host
-                ? (confirm ? "对方请求查看你的屏幕" : (ready ? "等待对方连接" : (session.Paired() ? "正在建立安全连接" : "正在创建共享邀请")))
+                ? (confirm ? "对方请求协助你的电脑" : (ready ? "等待对方连接" : (session.Paired() ? "正在建立安全连接" : "正在创建共享邀请")))
                 : (confirm ? "等待对方同意" : "正在连接设备");
-            string detail = host ? (confirm ? "请核实对方身份，关闭私密内容。同意后对方可查看整个主屏，暂时无法操作。涉及转账、验证码或陌生客服，请拒绝共享。"
-                : (ready ? "请将设备 ID 和控制密码分别告诉信任的人。5 分钟内有效，查看屏幕需你确认。" : message))
-                : (confirm ? "请提醒对方点击「同意查看屏幕」。" : message);
+            string detail = host ? (confirm ? (hostCanCtrl
+                    ? "请核实对方身份，关闭私密内容。同意后对方可查看并控制你的电脑，可随时撤销权限或结束协助。涉及转账、验证码或陌生客服，请拒绝。"
+                    : "请核实对方身份，关闭私密内容。当前未开启辅助功能权限，同意后对方仅可观看屏幕。")
+                : (ready ? "请将设备 ID 和控制密码分别告诉信任的人。5 分钟内有效，建立协助需你确认。" : message))
+                : (confirm ? "请提醒对方点击确认同意。" : message);
             if (session.Relayed() && confirm && host) { detail = "本次使用加密中继。" + detail; }
             if (tabs.Local(lanMode)) {
                 heading = "局域网直连 · " + heading;
                 if (ready) { detail = "邀请 5 分钟内有效。请让对方也选择局域网直连，自动发现失败时可填写下方 IP。"; }
             }
 #if MACOS
-            if (host && ready && !session.CanControl()) { detail += " 需要键鼠控制时，请先在系统设置中允许辅助功能并重新邀请。"; }
+            if (host && (ready || confirm) && !hostCanCtrl) { detail += " 需要键鼠控制时，请在系统设置 → 隐私与安全性 → 辅助功能中勾选 ZanDesk。"; }
 #endif
             DeskDesktop.SetLabel(activeTitle, heading);
             this.SetFeedback(activeDetail, detail);

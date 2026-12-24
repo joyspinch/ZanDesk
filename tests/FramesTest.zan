@@ -22,9 +22,9 @@ public class FramesTest {
         FramesTest.CheckFit(1600, 900, 1024, 576);
         FramesTest.CheckFit(600, 1200, 360, 720);
         FramesTest.CheckFit(1, 1440, 1, 720);
-        FramesTest.CheckFit(1920, 1080, 1920, 1080, 3);
-        FramesTest.CheckFit(1920, 1080, 1280, 720, 2);
-        FramesTest.CheckFit(1920, 1080, 800, 450, 1);
+        FramesTest.CheckFit(1920, 1080, 1920, 1080, 2);
+        FramesTest.CheckFit(1920, 1080, 1280, 720, 1);
+        FramesTest.CheckFitV2(3840, 2160, 3840, 2160, 3);
         FramesTest.CheckBudget();
         FramesTest.Check(Frames.Encode(null) == null, "null image");
         using (ImageBuffer empty = new ImageBuffer(0, 0)) {
@@ -281,6 +281,28 @@ public class FramesTest {
         }
     }
 
+    private static void CheckFitV2(int width, int height, int expectedWidth, int expectedHeight, int mode) {
+        using (Frames host = new Frames()) {
+            using (Frames viewer = new Frames()) {
+                using (ImageBuffer input = new ImageBuffer(width, height)) {
+                    input.Clear(0xFF4080C0);
+                    bool unchanged = false;
+                    byte[]? pkt = host.CompressStream(input, mode, Frames.CodecDirtyStrip, 1, 0, false, out unchanged);
+                    FramesTest.Check(pkt != null && !unchanged && pkt!.Length <= Frames.MaxV2Bytes, "V2 4K frame fits budget");
+                    bool wantPli = false;
+                    ImageBuffer? result = viewer.DecodeStream(pkt, 1, out wantPli);
+                    FramesTest.Check(result != null && !wantPli, "V2 4K frame decodes");
+                    if (result != null) {
+                        using (result!) {
+                            FramesTest.Check(result!.Width == expectedWidth && result!.Height == expectedHeight, "V2 4K aspect fit");
+                            FramesTest.CheckColor(result!.GetPixel(result!.Width / 2, result!.Height / 2), 64, 128, 192);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private static void CheckBudget() {
         using (ImageBuffer input = new ImageBuffer(1024, 720)) {
             Span<uint> pixels = new Span<uint>(input.Pixels, input.Width * input.Height);
@@ -330,8 +352,8 @@ public class FramesTest {
         int dht = FramesTest.FindSegment(jpeg, 0xC4);
         FramesTest.Check(sof >= 0 && sos >= 0 && dht >= 0, "baseline segments present");
         FramesTest.CheckChange(jpeg, sof + 1, 0xC2, "progressive marker rejected");
-        FramesTest.CheckChange(jpeg, sof + 5, 5, "height greater than 1080 rejected");
-        FramesTest.CheckChange(jpeg, sof + 7, 8, "width greater than 1920 rejected");
+        FramesTest.CheckChange(jpeg, sof + 5, 9, "height greater than 2160 rejected");
+        FramesTest.CheckChange(jpeg, sof + 7, 16, "width greater than 3840 rejected");
         FramesTest.CheckChange(jpeg, sof + 8, 0, "zero width rejected");
         FramesTest.CheckChange(jpeg, sof + 3, 255, "invalid segment length rejected");
         FramesTest.CheckChange(jpeg, sof + 11, 0x22, "subsampled components rejected");

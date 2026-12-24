@@ -1,34 +1,44 @@
 using System;
 using System.IO;
 using System.Text;
+using Zan.Security.Cryptography;
 
 // One explicitly accepted transfer per session. Only the local chooser supplies
 // paths. Each data packet has its own AEAD tag, sequence and checked offset.
-// Supports a 192-chunk (211 KiB) sliding window with out-of-order staging & 30-bit SACK
-// while preserving 100% wire compatibility with legacy 16-chunk (17.6 KiB) peers.
+// V2 uses 64-bit file sizes (up to 1 TiB), 32-bit chunk indices, deterministic
+// .zandesk.part + .zandesk.part.meta resume, and 30-bit SACK while staying
+// wire-compatible with V1 peers.
 public class FileTransfer {
-    public const int Limit = 67108864;
+    public const long Limit = 1099511627776L;
+    public const int LegacyLimit = 67108864;
     const int LegacyAckStride = 17600;
     const int StageSlots = 256;
     const int DirectWindowChunks = 192;
     const int RelayWindowChunks = 48;
     const int BurstChunks = 48;
     const int RetransmitMs = 180;
+    const int OfferTimeoutMs = 300000;
+    const int ActiveTimeoutMs = 60000;
+    const int FingerprintSample = 65536;
     const int Waiting = -2;
     const int Refused = -1;
 
     public bool supported;
     public string message = "";
     public string name = "";
-    public int size;
-    public int offset;
+    public long size;
+    public long offset;
     public int id;
     public bool sending;
     public bool accepted;
+    public bool resumed;
+    bool v2;
+    int totalChunks;
+    long fingerprint;
     int serial;
     int lastOffer;
     int lastReply = -1;
-    int lastAckMilestone;
+    long lastAckMilestone;
     int stopId;
     long expires;
     long retry;
@@ -39,15 +49,16 @@ public class FileTransfer {
     long[]? txSentAt;
     bool[]? txAcked;
     byte[] txChunkScratch = new byte[PeerLink.Chunk];
-    int readCursor;
-    int sendCursor;
+    long readCursor;
+    long sendCursor;
     byte[]? rxStageBuf;
     int[]? rxStageLen;
     string temp = "";
+    string meta = "";
     string destination = "";
 
     public static bool SafeName(string text) {
-        if (text == null || text.Length < 1 || text.Length > 180 || text.StartsWith(".") || text.EndsWith(".") || text.Trim() != text) { return false; }
+        if (text == null || text.Length < 1 || text.Length > 240 || text == "." || text == ".." || text.EndsWith(".") || text.Trim() != text) { return false; }
         if (!AssistTools.ValidText(text) || text.Contains("/") || text.Contains("\\") || text.Contains(":") || text.Contains("*") ||
             text.Contains("?") || text.Contains("\"") || text.Contains("<") || text.Contains(">") || text.Contains("|")) { return false; }
         for (int i = 0; i + 2 < text.Length; i++) {
@@ -57,75 +68,182 @@ public class FileTransfer {
         return true;
     }
 
-    public void Close(string result) {
-        if (stream != null) { try { stream!.Close(); } catch (Exception) {} stream = null; }
-        if (temp != "") { try { if (File.Exists(temp)) { File.Delete(temp); } } catch (Exception) {} }
-        temp = ""; destination = "";
+    static void WriteBe64(byte[] buf, int pos, long val) {
+        buf[pos] = (byte)((val >> 56) & 255L);
+        buf[pos + 1] = (byte)((val >> 48) & 255L);
+        buf[pos + 2] = (byte)((val >> 40) & 255L);
+        buf[pos + 3] = (byte)((val >> 32) & 255L);
+        buf[pos + 4] = (byte)((val >> 24) & 255L);
+        buf[pos + 5] = (byte)((val >> 16) & 255L);
+        buf[pos + 6] = (byte)((val >> 8) & 255L);
+        buf[pos + 7] = (byte)(val & 255L);
+    }
+
+    static long ReadBe64(byte[] buf, int pos) {
+        long hi = (long)(((buf[pos] & 255) << 24) | ((buf[pos + 1] & 255) << 16)
+            | ((buf[pos + 2] & 255) << 8) | (buf[pos + 3] & 255));
+        long lo = (long)(((buf[pos + 4] & 255) << 24) | ((buf[pos + 5] & 255) << 16)
+            | ((buf[pos + 6] & 255) << 8) | (buf[pos + 7] & 255));
+        return (hi << 32) | (lo & 0xFFFFFFFFL);
+    }
+
+    static long ComputeFingerprint(FileStream s, long length) {
+        int headLen = (int)Math.Min((long)FileTransfer.FingerprintSample, length);
+        int tailLen = length > (long)FileTransfer.FingerprintSample
+            ? (int)Math.Min((long)FileTransfer.FingerprintSample, length - (long)headLen)
+            : 0;
+        byte[] sample = new byte[headLen + tailLen + 8];
+        s.Seek(0L, 0);
+        if (headLen > 0 && s.ReadBytes(sample, 0, headLen) != headLen) {
+            throw new IOException("Fingerprint head read failed");
+        }
+        if (tailLen > 0) {
+            s.Seek(length - (long)tailLen, 0);
+            if (s.ReadBytes(sample, headLen, tailLen) != tailLen) {
+                throw new IOException("Fingerprint tail read failed");
+            }
+        }
+        FileTransfer.WriteBe64(sample, headLen + tailLen, length);
+        s.Seek(0L, 0);
+        byte[] hash = Sha256.Hash(sample);
+        return FileTransfer.ReadBe64(hash, 0);
+    }
+
+    public static string FileMeta(string path) {
+        using (FileStream? s = FileStream.OpenRead(path)) {
+            if (s == null) { return ""; }
+            long len = s!.Length();
+            return Convert.ToString(len) + ":" + Convert.ToString(FileTransfer.ComputeFingerprint(s!, len));
+        }
+    }
+
+    public void Close(string result, bool deleteTemp = false) {
+        if (stream != null) {
+            try { stream!.Flush(); } catch (Exception) {}
+            try { stream!.Close(); } catch (Exception) {}
+            stream = null;
+        }
+        if (deleteTemp) {
+            if (temp != "") { try { if (File.Exists(temp)) { File.Delete(temp); } } catch (Exception) {} }
+            if (meta != "") { try { if (File.Exists(meta)) { File.Delete(meta); } } catch (Exception) {} }
+        }
+        temp = ""; meta = ""; destination = "";
         offerBlock = null;
         txRing = null; txSentAt = null; txAcked = null;
         rxStageBuf = null; rxStageLen = null;
         readCursor = 0; sendCursor = 0; lastAckMilestone = 0; nextDupAckAt = 0;
-        accepted = false; sending = false; id = 0; name = ""; offset = 0; size = 0;
+        accepted = false; sending = false; resumed = false; v2 = false;
+        id = 0; name = ""; offset = 0; size = 0; totalChunks = 0; fingerprint = 0;
         message = result;
     }
 
     public void Cancel() {
         if (id == 0) { return; }
+        bool hadProgress = !sending && accepted && offset > 0L && temp != "";
         if (sending) { stopId = id; } else { lastReply = FileTransfer.Refused; retry = 0; }
-        this.Close("已取消文件传输。");
+        this.Close(hadProgress ? "已取消传输，未完成进度已保留，再次接收同位置可续传。" : "已取消文件传输。", false);
     }
 
     public bool Offer(string source) {
-        if (!supported || id != 0 || !FileTransfer.SafeName(Path.GetFileName(source))) { return false; }
+        if (!supported || id != 0 || source == null || source == "" || !FileTransfer.SafeName(Path.GetFileName(source))) { return false; }
         try {
             if (!File.Exists(source) || Directory.Exists(source)) { return false; }
             stream = FileStream.OpenRead(source);
             if (stream == null) { return false; }
             long length = stream!.Length();
-            if (length < 1 || length > FileTransfer.Limit) { this.Close("请选择 1 字节到 64 MiB 的文件。"); return false; }
-            size = (int)length;
-            name = Path.GetFileName(source);
-            offerBlock = Encoding.GetBytes(name);
+            if (length < 1L || length > FileTransfer.Limit) {
+                this.Close("请选择 1 字节到 1 TiB 的文件。", false);
+                return false;
+            }
+            long chunks = (length + (long)PeerLink.Chunk - 1L) / (long)PeerLink.Chunk;
+            if (chunks < 1L || chunks > 2147483647L) {
+                this.Close("文件过大，超出分片上限。", false);
+                return false;
+            }
+            long fp = FileTransfer.ComputeFingerprint(stream!, length);
+            string fileName = Path.GetFileName(source);
+            byte[] nameBytes = Encoding.GetBytes(fileName);
+            byte[] payload = new byte[16 + nameBytes.Length];
+            FileTransfer.WriteBe64(payload, 0, length);
+            FileTransfer.WriteBe64(payload, 8, fp);
+            Buffer.BlockCopy(nameBytes, 0, payload, 16, nameBytes.Length);
+
+            size = length;
+            totalChunks = (int)chunks;
+            fingerprint = fp;
+            v2 = true;
+            name = fileName;
+            offerBlock = payload;
             serial++;
             id = serial;
             sending = true;
+            resumed = false;
             retry = 0;
             readCursor = 0;
             sendCursor = 0;
-            expires = Stopwatch.GetMilliseconds() + 90000;
+            expires = Stopwatch.GetMilliseconds() + FileTransfer.OfferTimeoutMs;
             message = "等待对方确认接收。";
             return true;
-        } catch (Exception) { this.Close("无法读取所选文件。"); return false; }
+        } catch (Exception) { this.Close("无法读取所选文件。", false); return false; }
     }
 
     public bool Accept(int offer, string path) {
         if (offer <= 0 || id != offer || sending || accepted || path == null || path == "") { return false; }
         try {
-            if (File.Exists(path) || Directory.Exists(path) || !FileTransfer.SafeName(Path.GetFileName(path))) {
-                message = "请另选一个尚未使用的文件名。"; return false;
+            if (Directory.Exists(path) || !FileTransfer.SafeName(Path.GetFileName(path))) {
+                message = "文件名无效，请重新选择保存位置。"; return false;
             }
-            string draft = Path.Combine(Path.GetDirectoryName(path), ".zandesk-" + Pairing.Number(40) + ".part");
-            if (File.Exists(draft)) { return false; }
-            stream = FileStream.OpenWrite(draft);
-            temp = draft;
+            string partPath = path + ".zandesk.part";
+            string metaPath = path + ".zandesk.part.meta";
+            string expectedMeta = Convert.ToString(size) + ":" + Convert.ToString(fingerprint);
+            long resumeOffset = 0L;
+
+            if (v2 && File.Exists(partPath) && File.Exists(metaPath)) {
+                try {
+                    string savedMeta = File.ReadAllText(metaPath).Trim();
+                    if (savedMeta == expectedMeta) {
+                        long existingLen = File.GetSize(partPath);
+                        if (existingLen > 0L && existingLen < size) {
+                            resumeOffset = (existingLen / (long)PeerLink.Chunk) * (long)PeerLink.Chunk;
+                        }
+                    }
+                } catch (Exception) { resumeOffset = 0L; }
+            }
+
+            if (resumeOffset > 0L) {
+                stream = FileStream.Open(partPath, "r+b");
+                if (stream == null) { resumeOffset = 0L; }
+                else { stream!.Seek(resumeOffset, 0); }
+            }
+            if (resumeOffset == 0L) {
+                stream = FileStream.OpenWrite(partPath);
+                if (stream == null) { message = "无法写入，请选择其他位置。"; return false; }
+                if (v2) {
+                    try { File.WriteAllText(metaPath, expectedMeta); } catch (Exception) {}
+                }
+            }
+
+            temp = partPath;
+            meta = metaPath;
             destination = path;
+            offset = resumeOffset;
+            resumed = resumeOffset > 0L;
             rxStageBuf = new byte[FileTransfer.StageSlots * PeerLink.Chunk];
             rxStageLen = new int[FileTransfer.StageSlots];
             accepted = true;
             retry = 0;
-            lastAckMilestone = 0;
+            lastAckMilestone = offset;
             nextDupAckAt = 0;
-            expires = Stopwatch.GetMilliseconds() + 15000;
-            lastReply = 0;
-            message = "正在接收文件…";
+            expires = Stopwatch.GetMilliseconds() + FileTransfer.ActiveTimeoutMs;
+            lastReply = v2 ? (int)(offset / (long)PeerLink.Chunk) : (int)offset;
+            message = resumed ? "已检测到未完成文件，正在断点续传…" : "正在接收文件…";
             return true;
         } catch (Exception) { message = "无法写入，请选择其他位置。"; return false; }
     }
 
     int BuildSackBitmap() {
         if (!accepted || sending || rxStageLen == null || offset >= size) { return 0; }
-        int baseChunk = offset / PeerLink.Chunk;
-        int totalChunks = (size + PeerLink.Chunk - 1) / PeerLink.Chunk;
+        int baseChunk = (int)(offset / (long)PeerLink.Chunk);
         int mask = 0;
         int[] stageLengths = rxStageLen!;
         for (int bit = 0; bit < 30; bit++) {
@@ -149,8 +267,6 @@ public class FileTransfer {
         txRing = new byte[FileTransfer.StageSlots * PeerLink.Chunk];
         txSentAt = new long[FileTransfer.StageSlots];
         txAcked = new bool[FileTransfer.StageSlots];
-        readCursor = 0;
-        sendCursor = 0;
     }
 
     // For FileReply, parameter b carries the receiver's 30-bit SACK bitmap (0 from legacy peers).
@@ -158,48 +274,122 @@ public class FileTransfer {
         if (number <= 0 || !supported) { return; }
         if (kind == PeerLink.FileOffer) {
             if (number == lastOffer) { this.Respond(link, now); return; }
-            if (number < lastOffer || id != 0 || a < 1 || a > FileTransfer.Limit || b != 0 || body.Length > PeerLink.Header + 180) {
+            if (number < lastOffer || id != 0) {
                 link.Send(PeerLink.FileReply, number, FileTransfer.Refused, 0); return;
             }
-            string title = Encoding.GetString(body, PeerLink.Header, body.Length - PeerLink.Header);
-            if (!FileTransfer.SafeName(title)) { link.Send(PeerLink.FileReply, number, FileTransfer.Refused, 0); return; }
-            name = title; size = a; id = number; lastOffer = number;
-            lastReply = FileTransfer.Waiting;
-            expires = now + 90000;
-            message = "收到文件请求，请核实来源并选择保存位置。";
-            this.Respond(link, now);
+            if (b == 1) {
+                int payloadLen = body.Length - PeerLink.Header;
+                if (payloadLen <= 16 || payloadLen > 16 + 240) {
+                    link.Send(PeerLink.FileReply, number, FileTransfer.Refused, 0); return;
+                }
+                long fileSize = FileTransfer.ReadBe64(body, PeerLink.Header);
+                long fp = FileTransfer.ReadBe64(body, PeerLink.Header + 8);
+                long expectedChunks = (fileSize + (long)PeerLink.Chunk - 1L) / (long)PeerLink.Chunk;
+                string title = Encoding.GetString(body, PeerLink.Header + 16, payloadLen - 16);
+                if (fileSize < 1L || fileSize > FileTransfer.Limit || expectedChunks != (long)a || !FileTransfer.SafeName(title)) {
+                    link.Send(PeerLink.FileReply, number, FileTransfer.Refused, 0); return;
+                }
+                name = title;
+                size = fileSize;
+                totalChunks = a;
+                fingerprint = fp;
+                v2 = true;
+                id = number;
+                lastOffer = number;
+                lastReply = FileTransfer.Waiting;
+                expires = now + FileTransfer.OfferTimeoutMs;
+                message = "收到文件请求，请选择保存位置（同位置未完成文件将自动续传）。";
+                this.Respond(link, now);
+            } else if (b == 0) {
+                if (a < 1 || a > FileTransfer.LegacyLimit || body.Length > PeerLink.Header + 240) {
+                    link.Send(PeerLink.FileReply, number, FileTransfer.Refused, 0); return;
+                }
+                string title = Encoding.GetString(body, PeerLink.Header, body.Length - PeerLink.Header);
+                if (!FileTransfer.SafeName(title)) { link.Send(PeerLink.FileReply, number, FileTransfer.Refused, 0); return; }
+                name = title;
+                size = (long)a;
+                totalChunks = (a + PeerLink.Chunk - 1) / PeerLink.Chunk;
+                fingerprint = 0;
+                v2 = false;
+                id = number;
+                lastOffer = number;
+                lastReply = FileTransfer.Waiting;
+                expires = now + FileTransfer.OfferTimeoutMs;
+                message = "收到文件请求，请核实来源并选择保存位置。";
+                this.Respond(link, now);
+            } else {
+                link.Send(PeerLink.FileReply, number, FileTransfer.Refused, 0);
+            }
         } else if (kind == PeerLink.FileStop && !sending && id == number) {
+            bool hadProgress = accepted && offset > 0L && temp != "";
             lastReply = FileTransfer.Refused;
-            this.Close("对方取消了文件传输。");
+            this.Close(hadProgress ? "对方取消了传输，已接收进度已保留，可稍后续传。" : "对方取消了文件传输。", false);
         } else if (kind == PeerLink.FileReply && sending && number == id) {
-            if (a == FileTransfer.Refused) { this.Close("对方未接收或取消了传输。"); return; }
-            if (!accepted && a == 0) {
-                accepted = true;
-                offerBlock = null;
-                this.InitSenderRing();
-                retry = 0;
-                expires = now + 15000;
-                message = "正在发送文件…";
-            } else if (accepted && a >= offset && a <= readCursor && (a == size || (a % PeerLink.Chunk) == 0)) {
+            if (a == FileTransfer.Refused) { this.Close("对方未接收或取消了传输。", false); return; }
+            if (a == FileTransfer.Waiting) {
+                expires = now + FileTransfer.OfferTimeoutMs;
+                return;
+            }
+            if (!accepted) {
+                if (v2) {
+                    if (a < 0 || a > totalChunks) { return; }
+                    if (a == totalChunks) {
+                        this.Close("文件已送达，对方已保存。", false);
+                        return;
+                    }
+                    long startOff = (long)a * (long)PeerLink.Chunk;
+                    try {
+                        if (stream == null) { throw new IOException("Closed source"); }
+                        if (startOff > 0L) { stream!.Seek(startOff, 0); }
+                    } catch (Exception) { this.Cancel(); message = "定位续传位置失败。"; return; }
+                    offset = startOff;
+                    readCursor = startOff;
+                    sendCursor = startOff;
+                    resumed = startOff > 0L;
+                    accepted = true;
+                    offerBlock = null;
+                    this.InitSenderRing();
+                    retry = 0;
+                    expires = now + FileTransfer.ActiveTimeoutMs;
+                    message = resumed ? "已断点续传，正在发送…" : "正在发送文件…";
+                } else if (a == 0) {
+                    accepted = true;
+                    offerBlock = null;
+                    offset = 0;
+                    readCursor = 0;
+                    sendCursor = 0;
+                    this.InitSenderRing();
+                    retry = 0;
+                    expires = now + FileTransfer.ActiveTimeoutMs;
+                    message = "正在发送文件…";
+                }
+            } else {
+                long ackOff = v2
+                    ? (a >= totalChunks ? size : (long)a * (long)PeerLink.Chunk)
+                    : (long)a;
+                bool validAck = v2
+                    ? (a >= 0 && a <= totalChunks && ackOff >= offset && ackOff <= readCursor)
+                    : (ackOff >= offset && ackOff <= readCursor && (ackOff == size || (ackOff % (long)PeerLink.Chunk) == 0L));
+                if (!validAck) { return; }
                 int sackMask = b;
-                if (a > offset && txSentAt != null && txAcked != null) {
-                    int oldChunk = offset / PeerLink.Chunk;
-                    int newChunk = (a + PeerLink.Chunk - 1) / PeerLink.Chunk;
+                if (ackOff > offset && txSentAt != null && txAcked != null) {
+                    int oldChunk = (int)(offset / (long)PeerLink.Chunk);
+                    int newChunk = (int)((ackOff + (long)PeerLink.Chunk - 1L) / (long)PeerLink.Chunk);
                     for (int c = oldChunk; c < newChunk; c++) {
                         int slot = c & (FileTransfer.StageSlots - 1);
                         txSentAt![slot] = 0;
                         txAcked![slot] = false;
                     }
-                    offset = a;
-                    expires = now + 15000;
+                    offset = ackOff;
+                    expires = now + FileTransfer.ActiveTimeoutMs;
                     if (offset == size) {
-                        this.Close("文件已送达，对方已保存。");
+                        this.Close("文件已送达，对方已保存。", false);
                         return;
                     }
                 }
                 if (sackMask > 0 && txAcked != null) {
-                    int baseChunk = offset / PeerLink.Chunk;
-                    int maxChunk = (readCursor + PeerLink.Chunk - 1) / PeerLink.Chunk;
+                    int baseChunk = (int)(offset / (long)PeerLink.Chunk);
+                    int maxChunk = (int)((readCursor + (long)PeerLink.Chunk - 1L) / (long)PeerLink.Chunk);
                     for (int bit = 0; bit < 30; bit++) {
                         if (((sackMask >> bit) & 1) != 0) {
                             int sIdx = baseChunk + 1 + bit;
@@ -208,38 +398,47 @@ public class FileTransfer {
                             }
                         }
                     }
+                    expires = now + FileTransfer.ActiveTimeoutMs;
                 }
                 retry = 0;
             }
         } else if (kind == PeerLink.FileData && number == lastOffer) {
-            if (number != id || sending || !accepted || a != size || b < 0 || b >= size || (b % PeerLink.Chunk) != 0) {
+            if (number != id || sending || !accepted) {
                 this.Respond(link, now);
                 return;
             }
-            int count = Math.Min(PeerLink.Chunk, size - b);
+            long pktOff = 0L;
+            if (v2) {
+                if (b != totalChunks || a < 0 || a >= totalChunks) { this.Respond(link, now); return; }
+                pktOff = (long)a * (long)PeerLink.Chunk;
+            } else {
+                if ((long)a != size || b < 0 || (long)b >= size || (b % PeerLink.Chunk) != 0) { this.Respond(link, now); return; }
+                pktOff = (long)b;
+            }
+            int count = (int)Math.Min((long)PeerLink.Chunk, size - pktOff);
             if (count <= 0 || body.Length != PeerLink.Header + count) { return; }
-            if (b < offset) {
+            if (pktOff < offset) {
                 if (now >= nextDupAckAt) {
                     nextDupAckAt = now + 20;
-                    lastReply = offset;
+                    lastReply = v2 ? (int)(offset / (long)PeerLink.Chunk) : (int)offset;
                     this.Respond(link, now);
                 }
                 return;
             }
             try {
-                if (b > offset) {
-                    int deltaChunks = (b - offset) / PeerLink.Chunk;
-                    if (deltaChunks > 0 && deltaChunks < FileTransfer.StageSlots && rxStageBuf != null && rxStageLen != null) {
-                        int slot = (b / PeerLink.Chunk) & (FileTransfer.StageSlots - 1);
+                if (pktOff > offset) {
+                    long deltaChunks = (pktOff - offset) / (long)PeerLink.Chunk;
+                    if (deltaChunks > 0L && deltaChunks < (long)FileTransfer.StageSlots && rxStageBuf != null && rxStageLen != null) {
+                        int slot = (int)((pktOff / (long)PeerLink.Chunk) & (long)(FileTransfer.StageSlots - 1));
                         if (rxStageLen![slot] == 0) {
                             Buffer.BlockCopy(body, PeerLink.Header, rxStageBuf!, slot * PeerLink.Chunk, count);
                             rxStageLen![slot] = count;
-                            expires = now + 15000;
+                            expires = now + FileTransfer.ActiveTimeoutMs;
                         }
                     }
                     if (now >= nextDupAckAt) {
                         nextDupAckAt = now + 20;
-                        lastReply = offset;
+                        lastReply = v2 ? (int)(offset / (long)PeerLink.Chunk) : (int)offset;
                         this.Respond(link, now);
                     }
                     return;
@@ -248,51 +447,57 @@ public class FileTransfer {
                 if (stream == null || stream!.WriteBytes(body, PeerLink.Header, count) != count) {
                     throw new IOException("Short write");
                 }
-                offset += count;
+                offset += (long)count;
 
                 // Drain any contiguous out-of-order chunks that were staged earlier.
                 if (rxStageBuf != null && rxStageLen != null) {
                     while (offset < size) {
-                        int slot = (offset / PeerLink.Chunk) & (FileTransfer.StageSlots - 1);
+                        int slot = (int)((offset / (long)PeerLink.Chunk) & (long)(FileTransfer.StageSlots - 1));
                         int stagedLen = rxStageLen![slot];
                         if (stagedLen <= 0) { break; }
                         rxStageLen![slot] = 0;
                         if (stream!.WriteBytes(rxStageBuf!, slot * PeerLink.Chunk, stagedLen) != stagedLen) {
                             throw new IOException("Short staged write");
                         }
-                        offset += stagedLen;
+                        offset += (long)stagedLen;
                     }
                 }
 
-                expires = now + 15000;
+                expires = now + FileTransfer.ActiveTimeoutMs;
                 if (offset == size) {
                     if (stream == null) { throw new IOException("Closed destination"); }
                     stream!.Flush(); stream!.Close(); stream = null;
                     if (File.GetSize(temp) != size) { throw new IOException("Incomplete write"); }
-                    File.Move(temp, destination, false);
+                    File.Move(temp, destination, true);
+                    if (meta != "") { try { if (File.Exists(meta)) { File.Delete(meta); } } catch (Exception) {} }
                     temp = "";
-                    lastReply = size;
-                    this.Close("已保存文件 · " + destination);
+                    meta = "";
+                    lastReply = v2 ? totalChunks : (int)size;
+                    this.Close("已保存文件 · " + destination, false);
                     this.Respond(link, now);
-                } else if ((offset / FileTransfer.LegacyAckStride) > (lastAckMilestone / FileTransfer.LegacyAckStride)) {
+                } else if ((offset / (long)FileTransfer.LegacyAckStride) > (lastAckMilestone / (long)FileTransfer.LegacyAckStride)) {
                     lastAckMilestone = offset;
-                    lastReply = offset;
+                    lastReply = v2 ? (int)(offset / (long)PeerLink.Chunk) : (int)offset;
                     this.Respond(link, now);
                 }
-            } catch (Exception) { this.Cancel(); message = "保存失败，请检查可用空间和文件名。"; }
+            } catch (Exception) { this.Cancel(); message = "保存失败，请检查可用空间和写入权限。"; }
         }
     }
 
     public void Flush(PeerLink link, long now) {
         if (stopId != 0) { link.Send(PeerLink.FileStop, stopId, 0, 0); stopId = 0; }
-        if (id != 0 && now >= expires) { this.Cancel(); message = "文件传输超时，请核对接收结果。"; }
+        if (id != 0 && now >= expires) {
+            bool hadProgress = !sending && accepted && offset > 0L && temp != "";
+            this.Cancel();
+            message = hadProgress ? "传输超时，已保留进度，可重新发送以断点续传。" : "文件传输超时，请核对接收结果。";
+        }
         if (now < retry) { return; }
         if (!sending) {
             if (id != 0 || (lastOffer > 0 && retry == 0)) { this.Respond(link, now); }
             return;
         }
         if (!accepted) {
-            link.SendTool(PeerLink.FileOffer, id, size, 0, offerBlock, 0);
+            link.SendTool(PeerLink.FileOffer, id, v2 ? totalChunks : (int)size, v2 ? 1 : 0, offerBlock, 0);
             retry = now + 1000;
             return;
         }
@@ -301,48 +506,48 @@ public class FileTransfer {
                 throw new IOException("Missing sender ring");
             }
             int winChunks = link.relayed ? FileTransfer.RelayWindowChunks : FileTransfer.DirectWindowChunks;
-            int targetRead = Math.Min(size, offset + winChunks * PeerLink.Chunk);
+            long targetRead = Math.Min(size, offset + (long)winChunks * (long)PeerLink.Chunk);
             while (readCursor < targetRead) {
-                int chunkIdx = readCursor / PeerLink.Chunk;
+                int chunkIdx = (int)(readCursor / (long)PeerLink.Chunk);
                 int slot = chunkIdx & (FileTransfer.StageSlots - 1);
-                int toRead = Math.Min(PeerLink.Chunk, size - readCursor);
+                int toRead = (int)Math.Min((long)PeerLink.Chunk, size - readCursor);
                 int ringOff = slot * PeerLink.Chunk;
                 if (stream!.ReadBytes(txRing!, ringOff, toRead) != toRead) {
                     throw new IOException("Short read");
                 }
                 txSentAt![slot] = 0;
                 txAcked![slot] = false;
-                readCursor += toRead;
+                readCursor += (long)toRead;
             }
 
             int packetsSent = 0;
-            int baseChunk = offset / PeerLink.Chunk;
-            int sentEndChunk = (sendCursor + PeerLink.Chunk - 1) / PeerLink.Chunk;
+            int baseChunk = (int)(offset / (long)PeerLink.Chunk);
+            int sentEndChunk = (int)((sendCursor + (long)PeerLink.Chunk - 1L) / (long)PeerLink.Chunk);
 
             // 1. Retransmit timed-out un-ACKed chunks that were not SACKed.
             for (int c = baseChunk; c < sentEndChunk && packetsSent < FileTransfer.BurstChunks; c++) {
                 int slot = c & (FileTransfer.StageSlots - 1);
                 if (txAcked![slot]) { continue; }
                 if (txSentAt![slot] > 0 && now - txSentAt![slot] < FileTransfer.RetransmitMs) { continue; }
-                int chunkByteOff = c * PeerLink.Chunk;
-                int len = Math.Min(PeerLink.Chunk, size - chunkByteOff);
+                long chunkByteOff = (long)c * (long)PeerLink.Chunk;
+                int len = (int)Math.Min((long)PeerLink.Chunk, size - chunkByteOff);
                 byte[] sendSlice = len == PeerLink.Chunk ? txChunkScratch : new byte[len];
                 Buffer.BlockCopy(txRing!, slot * PeerLink.Chunk, sendSlice, 0, len);
-                link.SendTool(PeerLink.FileData, id, size, chunkByteOff, sendSlice, 0);
+                link.SendTool(PeerLink.FileData, id, v2 ? c : (int)size, v2 ? totalChunks : (int)chunkByteOff, sendSlice, 0);
                 txSentAt![slot] = now;
                 packetsSent++;
             }
 
             // 2. Transmit fresh chunks inside the sliding window.
             while (sendCursor < readCursor && packetsSent < FileTransfer.BurstChunks) {
-                int c = sendCursor / PeerLink.Chunk;
+                int c = (int)(sendCursor / (long)PeerLink.Chunk);
                 int slot = c & (FileTransfer.StageSlots - 1);
-                int len = Math.Min(PeerLink.Chunk, size - sendCursor);
+                int len = (int)Math.Min((long)PeerLink.Chunk, size - sendCursor);
                 byte[] sendSlice = len == PeerLink.Chunk ? txChunkScratch : new byte[len];
                 Buffer.BlockCopy(txRing!, slot * PeerLink.Chunk, sendSlice, 0, len);
-                link.SendTool(PeerLink.FileData, id, size, sendCursor, sendSlice, 0);
+                link.SendTool(PeerLink.FileData, id, v2 ? c : (int)size, v2 ? totalChunks : (int)sendCursor, sendSlice, 0);
                 txSentAt![slot] = now;
-                sendCursor += len;
+                sendCursor += (long)len;
                 packetsSent++;
             }
 

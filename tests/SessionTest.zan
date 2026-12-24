@@ -54,7 +54,7 @@ class SessionTest {
         for (int i = 0; i < 220 && (sender.FileSession() == 0 || receiver.FileSession() == 0); i++) { Thread.Sleep(10); }
         int serial = sender.FileSession();
         int target = receiver.FileSession();
-        SessionTest.Check(serial != 0 && target != 0 && !FileTransfer.SafeName("../a") && !FileTransfer.SafeName("D:abc"), "File negotiation");
+        SessionTest.Check(serial != 0 && target != 0 && FileTransfer.SafeName(".env") && !FileTransfer.SafeName(".") && !FileTransfer.SafeName("..") && !FileTransfer.SafeName("../a") && !FileTransfer.SafeName("D:abc"), "File negotiation");
         byte[] bytes = new byte[204903];
         for (int i = 0; i < bytes.Length; i++) { bytes[i] = (byte)(i % 251); }
         File.WriteAllBytes("sample.bin", bytes);
@@ -66,13 +66,29 @@ class SessionTest {
         SessionTest.Check(!sender.FileBusy() && sender.SendFile(serial, "sample.bin"), "Retry after refusal");
         for (int i = 0; i < 200 && receiver.FileOffer() == 0; i++) { Thread.Sleep(10); }
         int offer = receiver.FileOffer();
-        SessionTest.Check(offer > 0 && !receiver.AcceptFile(target, offer - 1, "saved.bin") && !receiver.AcceptFile(target, offer, "sample.bin"), "Stale or overwrite");
+        SessionTest.Check(offer > 0 && !receiver.AcceptFile(target, offer - 1, "saved.bin"), "Stale offer rejected");
         SessionTest.Check(receiver.AcceptFile(target, offer, Path.GetFullPath("saved.bin")), "File acceptance: " + receiver.FileStatus());
         for (int i = 0; i < 500 && sender.FileBusy(); i++) { Thread.Sleep(10); }
         SessionTest.Check(!sender.FileBusy() && File.Exists("saved.bin"), "Delivery: " + sender.FileStatus() + receiver.FileStatus());
         byte[] result = File.ReadAllBytes("saved.bin");
         SessionTest.Check(result.Length == bytes.Length, "Length");
         for (int i = 0; i < bytes.Length; i++) { if (bytes[i] != result[i]) { throw new Exception("Content"); } }
+        // Verify resumable transfer from an existing .zandesk.part + .zandesk.part.meta and overwrite.
+        string resumeDest = Path.GetFullPath("saved.bin");
+        byte[] partial = new byte[66000];
+        Buffer.BlockCopy(bytes, 0, partial, 0, partial.Length);
+        File.WriteAllBytes(resumeDest + ".zandesk.part", partial);
+        File.WriteAllText(resumeDest + ".zandesk.part.meta", FileTransfer.FileMeta("sample.bin"));
+        SessionTest.Check(sender.SendFile(serial, "sample.bin"), "Resume offer");
+        for (int i = 0; i < 200 && receiver.FileOffer() == 0; i++) { Thread.Sleep(10); }
+        int resumeOffer = receiver.FileOffer();
+        SessionTest.Check(resumeOffer > 0 && receiver.AcceptFile(target, resumeOffer, resumeDest), "Resume accept: " + receiver.FileStatus());
+        SessionTest.Check(receiver.FileStatus().Contains("续传"), "Resume status: " + receiver.FileStatus());
+        for (int i = 0; i < 500 && sender.FileBusy(); i++) { Thread.Sleep(10); }
+        SessionTest.Check(!sender.FileBusy() && !File.Exists(resumeDest + ".zandesk.part") && !File.Exists(resumeDest + ".zandesk.part.meta"), "Resume cleanup");
+        byte[] resumedBytes = File.ReadAllBytes(resumeDest);
+        SessionTest.Check(resumedBytes.Length == bytes.Length, "Resumed length");
+        for (int i = 0; i < bytes.Length; i++) { if (bytes[i] != resumedBytes[i]) { throw new Exception("Resumed content"); } }
     }
 
     static void Fallback(DeskSession host, DeskSession guest) {
@@ -86,10 +102,9 @@ class SessionTest {
         host.Approve();
         SessionTest.WaitState(guest, 3);
         SessionTest.WaitFrame(guest, "Relayed frame");
-        SessionTest.Check(host.Relayed() && guest.Relayed() && !guest.Control(), "Encrypted fallback, view only");
+        SessionTest.WaitControl(guest, true);
+        SessionTest.Check(host.Relayed() && guest.Relayed() && guest.Control(), "Encrypted fallback with default control");
         if (File.Exists("test-outage")) {
-            host.ToggleControl();
-            SessionTest.WaitControl(guest, true);
             File.WriteAllText("outage", "start");
             for (int i = 0; i < 450 && (!host.Interrupted() || !guest.Interrupted()); i++) { Thread.Sleep(10); }
             SessionTest.Check(host.Interrupted() && guest.Interrupted() && !host.Control() && !guest.Key(13), "Outage revokes control");
@@ -130,7 +145,8 @@ class SessionTest {
                 host.Approve();
                 SessionTest.WaitState(peer, 3);
                 SessionTest.WaitFrame(peer);
-                SessionTest.Check(!peer.Key(13) && !peer.Control(), "View only");
+                SessionTest.WaitControl(peer, true);
+                SessionTest.Check(peer.Control(), "Default control on approve");
                 SessionTest.Check(tabs.Select(-1) && tabs.Current() == tabs.home && !tabs.CanShare(), "Return to setup");
                 tabs.Share(host.ServerIp(), host.ServerPort(), false, false);
                 SessionTest.Check(!tabs.home.Running() && tabs.Connect(host.Code(), host.Password(), host.ServerIp(), host.ServerPort(), false, "") != "", "Host and duplicate blocked");
@@ -146,7 +162,6 @@ class SessionTest {
             File.WriteAllText("sample.txt", "synthetic");
             SessionTest.Check(serial > 0 && tabs.Select(1) && a.FileSession() == 0 && !a.SendFile(serial, "sample.txt"), "Background file rejected");
             SessionTest.Check(tabs.Select(0) && tabs.Revision() != revision && a.FileSession() == serial, "Stale file selection");
-            hosts[0].ToggleControl(); hosts[1].ToggleControl();
             SessionTest.WaitControl(a, true); SessionTest.WaitControl(b, true);
             SessionTest.Check(a.Key(13) && !b.Key(323) && !b.SendClipboard("wrong") && b.TakeImage() == null, "Only foreground accepts input");
             for (int i = 0; i < 150 && !File.Exists("events"); i++) { Thread.Sleep(10); }
@@ -266,9 +281,12 @@ class SessionTest {
             for (int i = 0; i < 150 && assisted == ""; i++) { assisted = guest.TakeAssistedDevice(out address); Thread.Sleep(10); }
             SessionTest.Check(assisted == "0000000100234567", "Approved device ID");
             SessionTest.Check(address == (local ? "127.0.0.1" : ""), "Local endpoint isolation");
-            SessionTest.Check(!guest.Control(), "Should be view-only");
+            SessionTest.WaitControl(guest, true);
+            SessionTest.Check(guest.Control(), "Default control on approve");
             SessionTest.Check(host.ToolsReady() && guest.ToolsReady(), "Tools negotiation");
-            SessionTest.Check(!guest.Move(0, 0) && !guest.Key(13) && !guest.TypeText("early"), "View-only input");
+            host.ToggleControl();
+            SessionTest.WaitControl(guest, false);
+            SessionTest.Check(!guest.Move(0, 0) && !guest.Key(13) && !guest.TypeText("early"), "View-only input after revoke");
             if (local && File.Exists("manual")) {
                 int before = Frames.captures;
                 Thread.Sleep(2000);
@@ -280,13 +298,16 @@ class SessionTest {
             SessionTest.Check(DeskSession.FrameInterval(2, 12000, false, 0, true) == 33 &&
                 DeskSession.FrameInterval(2, 200000, true, 0, true) >= 150, "Direct and relay pacing");
             if (local && File.Exists("manual")) {
-                SessionTest.Check(guest.Quality().Contains("均衡"), "Display negotiation");
+                SessionTest.Check(guest.Quality().Contains("原画"), "Display negotiation: " + guest.Quality());
+                guest.CycleQuality();
+                for (int i = 0; i < 180 && !guest.Quality().Contains("流畅"); i++) { Thread.Sleep(10); }
+                SessionTest.Check(guest.Quality().Contains("流畅"), "Display mode cycle to 720p");
                 guest.CycleQuality();
                 for (int i = 0; i < 180 && !guest.Quality().Contains("高清"); i++) { Thread.Sleep(10); }
-                SessionTest.Check(guest.Quality().Contains("高清"), "Display mode ack");
+                SessionTest.Check(guest.Quality().Contains("高清"), "Display mode cycle to 1080p");
                 host.ToggleControl();
                 SessionTest.WaitControl(guest, true);
-                SessionTest.Check(host.SecondsLeft(true) > 290, "Grant countdown");
+                SessionTest.Check(host.SecondsLeft(true) > 1700, "Full session grant duration");
                 host.TogglePause();
                 for (int i = 0; i < 180 && !guest.Paused(); i++) { Thread.Sleep(10); }
                 int count = Frames.captures;
@@ -299,7 +320,6 @@ class SessionTest {
                 SessionTest.Check(!guest.Paused() && !guest.Control() && !host.Control(), "Resume as view only");
                 Console.WriteLine("PASS quality negotiation, pause, revoked grant and view-only resume");
             }
-            SessionTest.FileTest(guest, host);
             string block = "12345678";
             for (int i = 0; i < 12; i++) { block += block; }
             string sample = "  中文\t\r\n🙂 ";
@@ -312,7 +332,8 @@ class SessionTest {
             guest.Click(1, 2, false);
             host.ToggleControl();
             SessionTest.WaitControl(guest, true);
-            SessionTest.Check(guest.FileSession() == 0 && host.FileSession() == 0 && !host.SendFile(1, "sample.bin"), "File while controlled");
+            SessionTest.Check(guest.FileSession() != 0 && host.FileSession() != 0, "File allowed while controlled");
+            SessionTest.FileTest(guest, host);
             guest.Click(510, 9900, true);
             for (int i = 0; i < 200 && !File.Exists("clicked"); i++) { Thread.Sleep(10); }
             SessionTest.Check(File.Exists("clicked"), "Authorized click missing");

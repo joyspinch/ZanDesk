@@ -57,6 +57,20 @@ public class MouseOutput {
         #endif
     }
 
+    public static bool RequestControlAccess() {
+        #if MACOS
+        lock (MouseOutput.inputLock) {
+            if (MouseOutput.EnsureMac() != null) { return true; }
+            if (MouseOutput.sharedMac != null) {
+                return MouseOutput.sharedMac!.RequestMacPostAccess();
+            }
+            return false;
+        }
+        #else
+        return MouseOutput.Supported();
+        #endif
+    }
+
     public static bool Click(int x, int y, bool right) {
         return MouseOutput.Pointer(right ? MouseAction.RightClick : MouseAction.LeftClick, x, y, 0, 0);
     }
@@ -441,11 +455,13 @@ public class MouseOutput {
     }
     #elif MACOS
     private static MouseOutput? sharedMac;
+    private static bool macPostRequested;
     private nint cg;
     private nint cf;
     private nint mainDisplayFn;
     private nint displayBoundsFn;
     private nint preflightFn;
+    private nint requestPostFn;
     private nint createMouse;
     private nint postEvent;
     private nint release;
@@ -479,6 +495,7 @@ public class MouseOutput {
         this.mainDisplayFn = Interop.Symbol(this.cg, "CGMainDisplayID");
         this.displayBoundsFn = Interop.Symbol(this.cg, "CGDisplayBounds");
         this.preflightFn = Interop.Symbol(this.cg, "CGPreflightPostEventAccess");
+        this.requestPostFn = Interop.Symbol(this.cg, "CGRequestPostEventAccess");
         this.createMouse = Interop.Symbol(this.cg, "CGEventCreateMouseEvent");
         this.postEvent = Interop.Symbol(this.cg, "CGEventPost");
         this.release = Interop.Symbol(this.cf, "CFRelease");
@@ -489,6 +506,19 @@ public class MouseOutput {
         this.setUnicodeFn = Interop.Symbol(this.cg, "CGEventKeyboardSetUnicodeString");
         return this.mainDisplayFn != 0 && this.displayBoundsFn != 0 && this.preflightFn != 0
             && this.createMouse != 0 && this.postEvent != 0 && this.release != 0;
+    }
+
+    private bool RequestMacPostAccess() {
+        if (this.preflightFn != 0 && NativeMemory.InvokeWithCC<byte>("c", this.preflightFn) != 0) {
+            return this.RefreshMacAccessAndBounds();
+        }
+        if (!MouseOutput.macPostRequested && this.requestPostFn != 0) {
+            MouseOutput.macPostRequested = true;
+            if (NativeMemory.InvokeWithCC<byte>("c", this.requestPostFn) != 0) {
+                return this.RefreshMacAccessAndBounds();
+            }
+        }
+        return this.RefreshMacAccessAndBounds();
     }
 
     private bool RefreshMacAccessAndBounds() {

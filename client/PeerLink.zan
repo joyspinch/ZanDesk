@@ -129,7 +129,7 @@ public class PeerLink {
     public const int Header = 17;
     public const int Chunk = 1100;
     public const int MaxFrame = 200000;
-    public const int MaxV2Frame = 524288;
+    public const int MaxV2Frame = 1048576;
     public const int FecGroupSize = 8;
     public const int FecParityFlag = 0x40000000;
     const string Context = "ZanDesk/2";

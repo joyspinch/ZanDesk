@@ -15,7 +15,7 @@ public class DeskSession {
     const int ConnectMs = 20000;
     const int IdleMs = 10000;
     const int SessionMs = 1800000;
-    const int GrantMs = 300000;
+    const int GrantMs = DeskSession.SessionMs;
     const int DefaultTargetFps = 144;
     const int RelayTargetFps = 60;
     bool hotkey;
@@ -75,7 +75,7 @@ public class DeskSession {
     public string Quality() {
         lock (this) {
             if (remoteMode == 0) { return "兼容模式"; }
-            string tier = remoteMode == 1 ? "流畅" : (remoteMode == 2 ? "均衡" : "高清");
+            string tier = remoteMode == 1 ? "流畅" : (remoteMode == 2 ? "高清" : "原画");
             string codecTag = activeCodec > Frames.CodecLegacy ? (" · " + Frames.CodecName(activeCodec)) : "";
             return tier + codecTag + " · " + Convert.ToString(fps) + " fps";
         }
@@ -166,22 +166,30 @@ public class DeskSession {
     bool negotiated;
     FileTransfer files = new FileTransfer();
     int sessionSerial;
-    public int FileSession() { lock (this) { return foreground && state == 3 && !paused && !interrupted && negotiated && files.supported && permission == 0 ? sessionSerial : 0; } }
+    public int FileSession() { lock (this) { return foreground && state == 3 && !paused && !interrupted && negotiated && files.supported ? sessionSerial : 0; } }
     public int FileOffer() { lock (this) { return files.sending || files.accepted ? 0 : files.id; } }
     public bool FileBusy() { lock (this) { return files.id > 0; } }
     public string FileName() { lock (this) { return files.name; } }
+    static string FormatBytes(long bytes) {
+        if (bytes < 1024L) { return Convert.ToString(bytes) + " B"; }
+        if (bytes < 1048576L) { return Convert.ToString((bytes + 1023L) / 1024L) + " KiB"; }
+        if (bytes < 1073741824L) { return Convert.ToString((bytes * 10L + 524288L) / 1048576L / 10L) + "." + Convert.ToString(((bytes * 10L + 524288L) / 1048576L) % 10L) + " MiB"; }
+        long g10 = (bytes * 10L + 536870912L) / 1073741824L;
+        return Convert.ToString(g10 / 10L) + "." + Convert.ToString(g10 % 10L) + " GiB";
+    }
     public string FileStatus() {
         lock (this) {
             if (files.id == 0) { return files.message; }
-            string progress = files.accepted ? " · " + Convert.ToString((int)((long)files.offset * 100 / files.size)) + "%" : "";
-            return files.name + " · " + Convert.ToString((files.size + 1023) / 1024) + " KiB" + progress + "  " + files.message;
+            string progress = files.accepted && files.size > 0L ? " · " + Convert.ToString((int)(files.offset * 100L / files.size)) + "%" : "";
+            string resumeTag = files.resumed ? "（续传）" : "";
+            return files.name + " · " + DeskSession.FormatBytes(files.size) + progress + resumeTag + "  " + files.message;
         }
     }
     public bool SendFile(int serial, string path) {
-        lock (this) { return foreground && serial > 0 && serial == sessionSerial && state == 3 && !paused && !interrupted && permission == 0 && negotiated && files.Offer(path); }
+        lock (this) { return foreground && serial > 0 && serial == sessionSerial && state == 3 && !paused && !interrupted && negotiated && files.Offer(path); }
     }
     public bool AcceptFile(int serial, int offer, string path) {
-        lock (this) { return foreground && serial > 0 && serial == sessionSerial && state == 3 && !paused && !interrupted && permission == 0 && negotiated && files.Accept(offer, path); }
+        lock (this) { return foreground && serial > 0 && serial == sessionSerial && state == 3 && !paused && !interrupted && negotiated && files.Accept(offer, path); }
     }
     public void CancelFile() { lock (this) { files.Cancel(); } }
     // Only a new viewer explicitly requesting device history receives an ID.
@@ -305,7 +313,18 @@ public class DeskSession {
     public string Password() { lock (this) { return host && inviteReady ? localPassword : ""; } }
     public bool InviteReady() { lock (this) { return inviteReady && state == 1; } }
     public bool CanHost() { return canHost; }
-    public bool CanControl() { return canControl; }
+    public bool CanControl() { lock (this) { return canControl; } }
+    public bool RefreshControlAccess(bool requestPrompt = false) {
+        lock (this) {
+            if (!canHost) { canControl = false; return false; }
+#if MACOS && !ZANDESK_LAN_TEST
+            canControl = requestPrompt ? MouseOutput.RequestControlAccess() : MouseOutput.Supported();
+#else
+            canControl = MouseOutput.Supported();
+#endif
+            return canControl;
+        }
+    }
     public ImageBuffer? TakeImage() {
         lock (this) {
             ImageBuffer? next = image;
@@ -337,11 +356,11 @@ public class DeskSession {
             }
 #if MACOS && !ZANDESK_LAN_TEST
             if (sharing && !Frames.MacPermission()) { status = "请在系统设置的隐私与安全性中允许屏幕录制，再重新打开 ZanDesk。"; return; }
-            if (sharing) { canControl = MouseOutput.Supported(); }
+            if (sharing) { canControl = MouseOutput.RequestControlAccess(); }
 #endif
             routeSummary = local ? "局域网匹配阶段" : "服务登记阶段";
             paired = false;
-            requestedMode = 2;
+            requestedMode = 3;
             remoteMode = 0;
             activeCodec = Frames.CodecLegacy;
             peerCodecMask = 0;
@@ -404,19 +423,39 @@ public class DeskSession {
 
     public void Approve() {
         lock (this) {
-            if (host && state == 2) { approved = true; }
+            if (host && state == 2) {
+#if MACOS && !ZANDESK_LAN_TEST
+                if (!canControl) { canControl = MouseOutput.Supported(); }
+#endif
+                approved = true;
+                if (canControl) {
+                    generation++;
+                    permission = generation;
+                    grantUntil = Stopwatch.GetMilliseconds() + DeskSession.GrantMs;
+                }
+            }
         }
     }
 
     public void ToggleControl() {
         lock (this) {
-            if (!host || !canControl || state != 3 || paused || interrupted || files.id != 0) { return; }
+            if (!host || state != 3 || paused || interrupted) { return; }
+#if MACOS && !ZANDESK_LAN_TEST
+            if (!canControl) {
+                canControl = MouseOutput.RequestControlAccess();
+                if (!canControl) {
+                    status = "请先在系统设置 → 隐私与安全性 → 辅助功能中勾选 ZanDesk，然后再次点击授权。";
+                    return;
+                }
+            }
+#endif
+            if (!canControl) { return; }
             generation++;
             permission = permission == 0 ? generation : 0;
             grantUntil = Stopwatch.GetMilliseconds() + DeskSession.GrantMs;
             if (permission == 0) { tools.Reset(); }
             status = permission == 0 ? "操作权限已撤销，仅共享主屏。" :
-                (negotiated ? "已允许键盘和鼠标操作，5 分钟后自动撤销。" : "允许对方单击主屏，5 分钟后自动撤销。");
+                (negotiated ? "已允许键盘和鼠标操作。" : "已允许对方操作鼠标。");
         }
     }
 
@@ -607,8 +646,7 @@ public class DeskSession {
             if (kind >= PeerLink.FileReady) {
 #if WINDOWS || LINUX || MACOS
                 if (kind == PeerLink.FileReady) { files.supported = id == 1; }
-                else if (permission == 0) { files.Receive(link, kind, id, a, b, body, Stopwatch.GetMilliseconds()); }
-                else if (kind == PeerLink.FileOffer) { link.Send(PeerLink.FileReply, id, -1, 0); }
+                else { files.Receive(link, kind, id, a, b, body, Stopwatch.GetMilliseconds()); }
 #endif
                 return;
             }
@@ -654,7 +692,6 @@ public class DeskSession {
                 if (kind == PeerLink.View) { requireView = false; }
                 int next = !requireView && !paused && kind == PeerLink.Grant && epoch > 0 ? epoch : 0;
                 if (next != permission && permission > 0) { action = 0; tools.Reset(); }
-                if (next > 0 && files.id > 0) { files.Cancel(); }
                 permission = next;
                 status = (relayed ? "加密中继 · " : "已直连 · ") + (next == 0 ? "仅观看" : (negotiated ? "已授权键鼠" : "点按画面可操作鼠标"));
             }
@@ -733,7 +770,9 @@ public class DeskSession {
                 kind = PeerLink.Waiting;
                 if (state == 2 && approved) {
                     state = 3;
-                    status = "正在共享主屏 · 仅观看";
+                    status = permission > 0
+                        ? (negotiated ? "正在共享主屏 · 已允许键鼠操作" : "正在共享主屏 · 已允许鼠标操作")
+                        : "正在共享主屏 · 仅观看";
                 }
                 if (state == 3) {
                     if (permission > 0 && now >= grantUntil) {
@@ -1058,7 +1097,7 @@ public class DeskSession {
                 lock (this) {
                     if (state == 3 && !paused && !interrupted && negotiated) {
                         tools.Flush(link, now, foreground ? permission : 0);
-                        if (permission == 0 && files.supported) { files.Flush(link, now); }
+                        if (files.supported) { files.Flush(link, now); }
                     }
                 }
                 if (!host && !negotiated) { this.SendClick(link); }
@@ -1088,9 +1127,9 @@ public class DeskSession {
                 long nowUs = Stopwatch.GetMicroseconds();
                 if (host && nowUs >= nextFrameUs && this.MayStream(epoch)) {
                     int lag = frameId - acked;
-                    int lagLimit = codec > Frames.CodecLegacy ? 32 : 12;
+                    int lagLimit = codec > Frames.CodecLegacy ? 48 : 16;
                     bool behind = mode > 0 && lag > lagLimit;
-                    int captureMode = behind ? 1 : mode;
+                    int captureMode = behind ? Math.Max(1, mode - 1) : mode;
 
                     if (codec > Frames.CodecLegacy && captureMode > 0) {
                         int candidateId = frameId + 1;

@@ -421,7 +421,7 @@
             </flex>
             <label id="active-notice" class="desk-caption desk-notice"></label>
             <flex class="desk-row desk-actions">
-                <button id="approve-share" class="large primary" data-on-click="approve-share">同意查看屏幕</button>
+                <button id="approve-share" class="large primary" data-on-click="approve-share">同意并允许控制</button>
                 <button id="rotate" class="large" data-on-click="rotate">更换随机密码</button>
                 <button id="stop-session" class="large text error" data-on-click="stop-session">结束协助</button>
             </flex>
@@ -431,6 +431,7 @@
     <flex id="viewer" class="desk-column desk-viewer desk-fill">
         <flex class="desk-row desk-actions desk-tool-row">
             <label id="viewer-hint" class="desk-caption desk-toolbar-label desk-fill"></label>
+            <button id="display-quality" class="small text desk-tool" data-on-click="display-quality">画质</button>
             <button id="immersive-toggle" class="small text desk-tool" data-on-click="immersive-toggle">沉浸</button>
             <button id="tools-toggle" class="small text desk-tool" data-on-click="tools-toggle">展开工具</button>
             <button id="stop-viewer" class="small error desk-tool" data-on-click="stop-session">结束协助</button>
@@ -441,7 +442,6 @@
             <button id="toggle-control" class="small desk-tool" data-on-click="toggle-control">授权键鼠操作</button>
         </flex>
         <flex id="tools" class="desk-column desk-toolbar">
-            <button id="display-quality" class="small desk-tool" data-on-click="display-quality">画质</button>
             <flex id="tool-tabs" class="desk-row desk-actions desk-tool-row">
                 <button id="pointer-tab" class="small text desk-tool" data-on-click="tool-tab" data-arg="pointer">鼠标</button>
                 <button id="keyboard-tab" class="small text desk-tool" data-on-click="tool-tab" data-arg="keyboard">键盘</button>

@@ -322,7 +322,7 @@ public partial class Frames {
             mfEncAsync = Frames.UnlockAsyncMft(mfEncoder, out mfEncEvents);
             mfEncCodecApi = Frames.QueryComInterface(mfEncoder, "901db4c7-31ce-41a2-85dc-8fa0bf41b8da");
 
-            int bps = mode == 3 ? 12000000 : (mode == 2 ? 6000000 : 2500000);
+            int bps = mode == 3 ? 24000000 : (mode == 2 ? 12000000 : 5000000);
             // CODECAPI_AVLowLatencyMode = 9c27891a-ed7a-40e1-88e8-b22727a024ee
             Frames.SetCodecApiBool(mfEncCodecApi, "9c27891a-ed7a-40e1-88e8-b22727a024ee", true);
             // CODECAPI_AVEncMPVDefaultBPictureCount = 8d390aac-dc5c-4200-b57f-814d04babab2 -> 0 B-frames
@@ -406,7 +406,7 @@ public partial class Frames {
             mfEncNeedInput = dummy;
         }
 
-        byte[]? bitstream = Frames.PullMfOutputBytes(mfEncoder, 262144, out bool cleanPoint);
+        byte[]? bitstream = Frames.PullMfOutputBytes(mfEncoder, 524288, out bool cleanPoint);
         isKeyframe = cleanPoint || forceKey;
         return bitstream;
     }

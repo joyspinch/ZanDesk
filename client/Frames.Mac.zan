@@ -568,7 +568,7 @@ public partial class Frames {
         if (kReorder != 0 && cfFalse != 0) {
             NativeMemory.InvokeWithCC<int>("c", Frames.vtSetPropSym, vtCompSession, kReorder, cfFalse);
         }
-        int bps = mode == 3 ? 12000000 : (mode == 2 ? 6000000 : 2500000);
+        int bps = mode == 3 ? 24000000 : (mode == 2 ? 12000000 : 5000000);
         nint brNum = Frames.CreateCfInt32(bps);
         if (brNum != 0) {
             if (kBitrate != 0) {
@@ -899,6 +899,7 @@ public partial class Frames {
             nint getHeight = Interop.Symbol(lib, "CGImageGetHeight");
             nint color = Interop.Symbol(lib, "CGColorSpaceCreateDeviceRGB");
             nint bitmap = Interop.Symbol(lib, "CGBitmapContextCreate");
+            nint setInterp = Interop.Symbol(lib, "CGContextSetInterpolationQuality");
             nint draw = Interop.Symbol(lib, "CGContextDrawImage");
             releaseImage = Interop.Symbol(lib, "CGImageRelease");
             releaseSpace = Interop.Symbol(lib, "CGColorSpaceRelease");
@@ -922,6 +923,9 @@ public partial class Frames {
             // RGB, little-endian 32-bit, skip first alpha channel (BGRA memory).
             context = NativeMemory.InvokeWithCC<nint>("c", bitmap, image.Pixels, (long)width, (long)height, 8L, (long)image.Stride, space, 0x2006);
             if (context == 0) { image.Dispose(); return null; }
+            if (setInterp != 0) {
+                NativeMemory.InvokeWithCC<void>("c", setInterp, context, 3);
+            }
             DeskCaptureRect rect = new DeskCaptureRect();
             rect.width = (double)width; rect.height = (double)height;
             NativeMemory.InvokeWithCC<void>("c", draw, context, rect, screen);

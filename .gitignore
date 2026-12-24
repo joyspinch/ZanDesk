@@ -17,3 +17,4 @@ tls-key.pem
 tools/__pycache__/
 tests/__pycache__/
 *.DS_Store
+.zan-packages/

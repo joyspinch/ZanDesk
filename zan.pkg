@@ -1,0 +1,15 @@
+name = "ZanDesk"
+version = "1.0.1"
+description = "Cross-platform remote desktop client and unified relay/directory server built on Zan"
+license = "LicenseRef-Zan-MIT-Custom"
+capabilities = ["Clipboard", "File", "Native", "Net", "Process"]
+
+[dependencies]
+Zan.Data = { version = "^1.0.0", source = "github:joyspinch/zan-data#main" }
+Zan.Desktop = { version = "^1.0.0", source = "github:joyspinch/zan-desktop#main" }
+Zan.Drawing = { version = "^1.0.0", source = "github:joyspinch/zan-drawing#main" }
+Zan.Gui = { version = "^1.0.0", source = "github:joyspinch/zan-gui#main" }
+Zan.Gui.Markup = { version = "^1.0.0", source = "github:joyspinch/zan-gui-markup#main" }
+Zan.Json = { version = "^1.0.0", source = "github:joyspinch/zan-json#main" }
+Zan.Net = { version = "^1.0.0", source = "github:joyspinch/zan-net#main" }
+Zan.Security = { version = "^1.0.0", source = "github:joyspinch/zan-security#main" }
